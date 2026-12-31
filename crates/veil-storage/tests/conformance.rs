@@ -97,7 +97,7 @@ impl Drop for TempRoot {
 }
 
 fn opaque_partition(workspace_id: &WorkspaceId) -> String {
-    format!("ws_{}", workspace_id.as_str())
+    veil_storage::local::opaque_partition_name(workspace_id)
 }
 
 fn local_factory() -> BackendFactory<LocalStorageBackend> {
@@ -408,8 +408,8 @@ fn check_address_validation() -> veil_storage::Result<()> {
         "blob_550E8400-E29B-41D4-A716-446655440000.vblob".to_owned(), // uppercase hex
         "blob_550e8400-e29b-11d4-a716-446655440000.vblob".to_owned(), // non-v4 UUID
         "blob_550e8400-e29b-41d4-0716-446655440000.vblob".to_owned(), // non-RFC4122 variant
-        "blob_550e8400-e29b-41d4-a716-44665544000/vblob".to_owned(),  // path separator
-        "blob_550e8400-e29b-41d4-a716-44665544000\\vlblob".to_owned(), // backslash
+        "blob_550e8400-e29b-41d4-a716-44665544000/vblob.vblob".to_owned(), // path separator
+        "blob_550e8400-e29b-41d4-a716-44665544000\\vlblob.vblob".to_owned(), // backslash
         "blob_550e8400-e29b-41d4-a716-44665544000\u{0}.vblob".to_owned(), // NUL
         "blob_550e8400-e29b-41d4-a716-44665544000\u{1}.vblob".to_owned(), // control char
         "..".to_owned(),
@@ -436,8 +436,8 @@ fn check_address_validation() -> veil_storage::Result<()> {
 // ---------------------------------------------------------------------------
 
 fn check_local_symlink_rejected() -> veil_storage::Result<()> {
-    let root = fresh_root("symlink")?;
-    let backend = LocalStorageBackend::new(&root)?;
+    let root = TempRoot::new("symlink")?;
+    let backend = LocalStorageBackend::new(root.path())?;
     let runtime = rt()?;
     let addr = address(&random_blob_name()?)?;
 
@@ -445,6 +445,7 @@ fn check_local_symlink_rejected() -> veil_storage::Result<()> {
 
     // Replace the blob with a symlink pointing outside the root.
     let blob_path = root
+        .path()
         .join(opaque_partition(addr.workspace_id()))
         .join(addr.blob_id().as_str());
     std::fs::remove_file(&blob_path)?;
@@ -462,8 +463,12 @@ fn check_local_symlink_rejected() -> veil_storage::Result<()> {
         runtime.block_on(backend.delete_blob(&addr)) == Err(StorageError::PathTraversal),
         "symlinked blob must be rejected on delete",
     )?;
-    let _ = std::fs::remove_file(&blob_path);
-    let _ = std::fs::remove_dir_all(&root);
+    // A symlinked blob named like a canonical blob is excluded from listings.
+    let listed = runtime.block_on(backend.list_blobs(addr.workspace_id()))?;
+    check(
+        listed.is_empty(),
+        "symlinked blob must be excluded from listing",
+    )?;
     Ok(())
 }
 
@@ -559,13 +564,14 @@ fn check_local_symlinked_root_rejected() -> veil_storage::Result<()> {
 }
 
 fn check_local_fifo_rejected() -> veil_storage::Result<()> {
-    let root = fresh_root("fifo")?;
-    let backend = LocalStorageBackend::new(&root)?;
+    let root = TempRoot::new("fifo")?;
+    let backend = LocalStorageBackend::new(root.path())?;
     let runtime = rt()?;
     let addr = address(&random_blob_name()?)?;
 
     runtime.block_on(backend.put_blob(&addr, WriteCondition::IfNotExists, b"real"))?;
     let blob_path = root
+        .path()
         .join(opaque_partition(addr.workspace_id()))
         .join(addr.blob_id().as_str());
     std::fs::remove_file(&blob_path)?;
@@ -583,18 +589,16 @@ fn check_local_fifo_rejected() -> veil_storage::Result<()> {
         runtime.block_on(backend.blob_exists(&addr)) == Err(StorageError::PathTraversal),
         "FIFO must be rejected on exists",
     )?;
-    let _ = std::fs::remove_file(&blob_path);
-    let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
 
 fn check_local_read_paths_never_create_directories() -> veil_storage::Result<()> {
-    let root = fresh_root("nomkdir")?;
-    let backend = LocalStorageBackend::new(&root)?;
+    let root = TempRoot::new("nomkdir")?;
+    let backend = LocalStorageBackend::new(root.path())?;
     let runtime = rt()?;
     let addr = address(&random_blob_name()?)?;
 
-    check(!root.exists(), "fresh root must not exist")?;
+    check(!root.path().exists(), "fresh root must not exist")?;
     check(
         runtime.block_on(backend.get_blob(&addr)) == Err(StorageError::NotFound),
         "get on missing root -> NotFound",
@@ -614,27 +618,28 @@ fn check_local_read_paths_never_create_directories() -> veil_storage::Result<()>
         "list on missing root -> empty",
     )?;
     check(
-        !root.exists(),
+        !root.path().exists(),
         "read/exists/delete/list paths must never create the tree",
     )
 }
 
 fn check_local_permissions_0700_0600() -> veil_storage::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let root = fresh_root("perms")?;
-    let backend = LocalStorageBackend::new(&root)?;
+    let root = TempRoot::new("perms")?;
+    let backend = LocalStorageBackend::new(root.path())?;
     let runtime = rt()?;
     let addr = address(&random_blob_name()?)?;
 
     runtime.block_on(backend.put_blob(&addr, WriteCondition::IfNotExists, b"x"))?;
-    let dir_mode = std::fs::metadata(root.join(opaque_partition(addr.workspace_id())))
+    let dir_mode = std::fs::metadata(root.path().join(opaque_partition(addr.workspace_id())))
         .map_err(StorageError::from)?
         .permissions()
         .mode()
         & 0o777;
     check(dir_mode == 0o700, "partition dir must be 0o700")?;
     let file_mode = std::fs::metadata(
-        root.join(opaque_partition(addr.workspace_id()))
+        root.path()
+            .join(opaque_partition(addr.workspace_id()))
             .join(addr.blob_id().as_str()),
     )
     .map_err(StorageError::from)?
@@ -642,20 +647,20 @@ fn check_local_permissions_0700_0600() -> veil_storage::Result<()> {
     .mode()
         & 0o777;
     check(file_mode == 0o600, "blob file must be 0o600")?;
-    let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
 
 fn check_local_get_bounds_on_oversized_file() -> veil_storage::Result<()> {
     // A pre-existing oversized file on disk (written out-of-band) must fail
     // closed on read at the exact limit + 1 boundary.
-    let root = fresh_root("bounds")?;
-    let backend = LocalStorageBackend::with_bounds(&root, ResponseBounds::new(4, 64, BODY_LIMIT)?)?;
+    let root = TempRoot::new("bounds")?;
+    let backend =
+        LocalStorageBackend::with_bounds(root.path(), ResponseBounds::new(4, 64, BODY_LIMIT)?)?;
     let runtime = rt()?;
     let addr = address(&random_blob_name()?)?;
 
     // Write an exactly-at-limit file directly into the partition.
-    let dir = root.join(opaque_partition(addr.workspace_id()));
+    let dir = root.path().join(opaque_partition(addr.workspace_id()));
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join(addr.blob_id().as_str()), vec![1u8; BODY_LIMIT])?;
     check(
@@ -679,7 +684,6 @@ fn check_local_get_bounds_on_oversized_file() -> veil_storage::Result<()> {
         matches!(err, StorageError::BoundsExceeded { limit, .. } if limit == BODY_LIMIT),
         "oversized read must be BoundsExceeded",
     )?;
-    let _ = std::fs::remove_dir_all(&root);
     Ok(())
 }
 
@@ -699,6 +703,66 @@ fn check_local_traversal_workspace_id_rejected() -> veil_storage::Result<()> {
         "ws/escape must be rejected",
     )?;
     Ok(())
+}
+
+fn check_local_partition_name_is_case_and_colon_safe() -> veil_storage::Result<()> {
+    // Distinct workspace ids that would collide on a case-insensitive
+    // filesystem (APFS/NTFS) or fail on NTFS (`:` = alternate data stream)
+    // must map to distinct, opaque `ws_<64 lowercase hex>` partitions.
+    let ids: &[&str] = &["ws-Case", "ws-case", "ws:colon"];
+    let mut partitions = Vec::with_capacity(ids.len());
+    for raw in ids {
+        let ws = WorkspaceId::new(raw).map_err(StorageError::from)?;
+        let partition = veil_storage::local::opaque_partition_name(&ws);
+        check(
+            partition.starts_with("ws_") && partition.len() == 3 + 64,
+            "partition name must be `ws_` plus 64 hex chars",
+        )?;
+        check(
+            partition
+                .chars()
+                .skip(3)
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+            "partition suffix must be strictly lowercase hex",
+        )?;
+        partitions.push(partition);
+    }
+    partitions.sort();
+    let distinct = partitions.windows(2).all(|w| w[0] != w[1]);
+    check(
+        distinct,
+        "case- and colon-varying ids must map to distinct partitions",
+    )?;
+
+    // End-to-end isolation: writes under one workspace id are invisible to the
+    // others, and every partition directory is a distinct on-disk directory.
+    let root = TempRoot::new("casecolon")?;
+    let backend = LocalStorageBackend::new(root.path())?;
+    let runtime = rt()?;
+    let mut dirs = Vec::with_capacity(ids.len());
+    for raw in ids {
+        let ws = WorkspaceId::new(raw).map_err(StorageError::from)?;
+        let addr = BlobAddress::parse(raw, &random_blob_name()?)?;
+        runtime.block_on(backend.put_blob(&addr, WriteCondition::IfNotExists, raw.as_bytes()))?;
+        check(
+            runtime.block_on(backend.get_blob(&addr))? == raw.as_bytes(),
+            "each workspace must read back its own payload",
+        )?;
+        let listed = runtime.block_on(backend.list_blobs(&ws))?;
+        check(
+            listed.len() == 1,
+            "each partition must hold exactly one blob",
+        )?;
+        dirs.push(
+            root.path()
+                .join(veil_storage::local::opaque_partition_name(&ws)),
+        );
+    }
+    dirs.sort();
+    check(
+        dirs.windows(2).all(|w| w[0] != w[1]),
+        "each workspace must own a distinct on-disk partition directory",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -793,4 +857,9 @@ fn local_conformance_get_bounds_on_oversized_file() -> veil_storage::Result<()> 
 #[test]
 fn local_conformance_traversal_workspace_id_rejected() -> veil_storage::Result<()> {
     check_local_traversal_workspace_id_rejected()
+}
+
+#[test]
+fn local_conformance_partition_name_case_and_colon_safe() -> veil_storage::Result<()> {
+    check_local_partition_name_is_case_and_colon_safe()
 }

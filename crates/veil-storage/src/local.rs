@@ -1,6 +1,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use veil_core::WorkspaceId;
 use veil_crypto::blob_stream::OpaqueBlobName;
 
@@ -242,7 +243,7 @@ impl LocalStorageBackend {
         match std::fs::symlink_metadata(dir) {
             Ok(meta) if meta.is_dir() => Ok(()),
             Ok(_) => Err(StorageError::PathTraversal),
-            Err(err) => Err(err.into()),
+            Err(err) => Err(map_partition_error(err)),
         }
     }
 
@@ -260,6 +261,9 @@ impl LocalStorageBackend {
         condition: WriteCondition,
         data: &[u8],
     ) -> Result<()> {
+        // Reject oversized payloads BEFORE any heap copy: the bounds check runs
+        // on the borrowed length, so an oversized buffer never triggers an
+        // unbounded allocation.
         self.bounds.check_total(data.len())?;
         // Reuse the verified partition directory from the (root-verifying)
         // create path instead of resolving it a second time.
@@ -336,7 +340,7 @@ impl LocalStorageBackend {
                 Ok(true)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err.into()),
+            Err(err) => Err(map_partition_error(err)),
         }
     }
 
@@ -364,11 +368,16 @@ impl LocalStorageBackend {
         let read_dir = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(map_partition_error(err)),
         };
         let mut names: Vec<String> = Vec::new();
         for entry in read_dir {
             let entry = entry.map_err(StorageError::Io)?;
+            // Only regular files are ever surfaced: symlinks, FIFOs, devices,
+            // and directories are deterministically excluded.
+            if !entry.file_type().map_err(StorageError::Io)?.is_file() {
+                continue;
+            }
             let name = entry.file_name();
             // Only canonical opaque blob names are ever surfaced; anything else
             // (temp staging files, foreign entries) is ignored.
@@ -396,8 +405,13 @@ impl StorageBackend for LocalStorageBackend {
     ) -> impl std::future::Future<Output = Result<()>> + Send {
         let backend = self.clone();
         let addr = addr.clone();
-        let data = data.to_vec();
-        async move { backend.put_blob_impl(&addr, condition, &data) }
+        // Enforce response bounds on the borrowed length BEFORE the heap copy:
+        // an oversized buffer must never trigger an unbounded allocation.
+        let staged = self.bounds.check_total(data.len()).map(|()| data.to_vec());
+        async move {
+            let data = staged?;
+            backend.put_blob_impl(&addr, condition, &data)
+        }
     }
 
     /// Fetch a blob as a bounded, regular-file-only read.
@@ -442,9 +456,27 @@ impl StorageBackend for LocalStorageBackend {
 }
 
 /// Opaque on-disk partition name for a workspace id: a fixed `ws_` prefix plus
-/// the canonical hex of the id, never a plaintext folder name.
-fn opaque_partition_name(workspace_id: &WorkspaceId) -> String {
-    format!("ws_{}", workspace_id.as_str())
+/// the lowercase hex SHA-256 of the canonical id (67 bytes total).
+///
+/// Hashing (instead of embedding the raw id) guarantees:
+/// - Case-insensitive filesystems (APFS/NTFS) cannot collapse `ws-Case` and
+///   `ws-case` into one partition;
+/// - Windows NTFS cannot reinterpret a `:`-bearing id as an alternate data
+///   stream;
+/// - Trailing dots (silently stripped on some filesystems) cannot collide.
+///
+/// The output is strictly `[0-9a-f]` after the prefix, so the partition name is
+/// always a safe, opaque filesystem component. This is the single source of
+/// truth shared with the conformance suite.
+pub fn opaque_partition_name(workspace_id: &WorkspaceId) -> String {
+    let digest = Sha256::digest(workspace_id.as_str().as_bytes());
+    let mut hex = String::with_capacity(64);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in digest {
+        hex.push(HEX[usize::from(byte >> 4)] as char);
+        hex.push(HEX[usize::from(byte & 0x0F)] as char);
+    }
+    format!("ws_{hex}")
 }
 
 /// Resolve the on-disk partition directory for a workspace id, rejecting
@@ -457,7 +489,7 @@ fn resolve_partition_dir(root: &Path, workspace_id: &WorkspaceId) -> Result<Path
         Ok(meta) if meta.is_dir() => Ok(dir),
         Ok(_) => Err(StorageError::PathTraversal),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(dir),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(map_partition_error(err)),
     }
 }
 
@@ -515,16 +547,52 @@ fn open_blob_read(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+/// Windows NTFS `FILE_FLAG_OPEN_REPARSE_POINT`: open the reparse point itself
+/// instead of following it, so a symlink/junction is rejected deterministically
+/// rather than transparently dereferenced.
+#[cfg(windows)]
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Open a blob for reading on non-Unix targets, rejecting symlinks/reparse
+/// points and non-regular files deterministically.
+///
+/// Windows opens with `FILE_FLAG_OPEN_REPARSE_POINT` and rejects any target
+/// whose post-open metadata reports a symlink or a non-file. Generic targets
+/// pre-check with `symlink_metadata` (never following the final component) and
+/// verify the post-open metadata is a regular file.
 #[cfg(not(unix))]
 fn open_blob_read(path: &Path) -> Result<std::fs::File> {
     use std::fs::OpenOptions;
-    let file = match OpenOptions::new().read(true).open(path) {
+    // Reject a symlink/reparse point before opening: `symlink_metadata` never
+    // follows the final component, so a link is classified without dereferencing.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => return Err(StorageError::PathTraversal),
+        Ok(_) => {}
+        Err(err) => return Err(map_open_error(err)),
+    }
+    let mut open = OpenOptions::new().read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open = open.custom_flags(OPEN_REPARSE_POINT);
+    }
+    let file = match open.open(path) {
         Ok(file) => file,
         Err(err) => return Err(map_open_error(err)),
     };
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(StorageError::PathTraversal);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.is_symlink() || !meta.is_file() {
+            return Err(StorageError::PathTraversal);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if !meta.is_file() {
+            return Err(StorageError::PathTraversal);
+        }
     }
     Ok(file)
 }
@@ -577,17 +645,18 @@ fn verify_root_dir(root: &Path) -> Result<()> {
     match std::fs::symlink_metadata(root) {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => Err(StorageError::PathTraversal),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(map_partition_error(err)),
     }
 }
 
-/// Map a partition-directory error: `ELOOP`/`ENOTDIR` -> `PathTraversal`.
+/// Map a partition-directory error: `ELOOP`/`ENOTDIR`/`EISDIR` -> `PathTraversal`.
+/// Cross-platform: on non-Unix targets the errno classifier reports no traversal
+/// hazards, so every error maps to `StorageError::Io`.
 fn map_partition_error(err: std::io::Error) -> StorageError {
-    match err.raw_os_error() {
-        Some(code) if code == eloop_errno() || code == enotdir_errno() => {
-            StorageError::PathTraversal
-        }
-        _ => StorageError::Io(err),
+    if is_path_traversal_errno(&err) {
+        StorageError::PathTraversal
+    } else {
+        StorageError::Io(err)
     }
 }
 
@@ -602,7 +671,6 @@ fn map_open_error(err: std::io::Error) -> StorageError {
 }
 
 /// Map a blob-file delete error with the same classification as [`map_open_error`].
-#[cfg(unix)]
 fn map_delete_error(err: std::io::Error) -> StorageError {
     map_open_error(err)
 }
@@ -633,7 +701,7 @@ fn is_eexist(err: &std::io::Error) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`StorageError::InvalidBlobName`] when the OS CSPRNG is unavailable.
+/// Returns [`StorageError::Io`] when the OS CSPRNG is unavailable.
 fn temp_path_for(dir: &Path) -> Result<PathBuf> {
     let random = OpaqueBlobName::random()?;
     Ok(dir.join(format!("tmp_{}.tmp", random.as_str())))
