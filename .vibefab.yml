@@ -51,7 +51,7 @@ sandbox:
   backend: docker
   dockerfile: .vibefab/Dockerfile
   network: bridge
-  xvfb: true
+  xvfb: false
   cpus: 8.0
   memory: 16g
   pids_limit: 2048
