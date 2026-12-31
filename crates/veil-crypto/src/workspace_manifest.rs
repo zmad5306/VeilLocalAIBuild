@@ -17,7 +17,7 @@ use std::fmt;
 use aes_gcm::aead::{array::Array, Aead, KeyInit, Payload};
 use aes_gcm::Aes256Gcm;
 use veil_core::{ResourceId, WorkspaceId, MAX_ID_LEN};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::blob_stream::OpaqueBlobName;
 use crate::error::{CryptoError, Result};
@@ -47,8 +47,9 @@ pub const MAX_FOLDER_DEPTH: usize = 64;
 pub const MAX_PATH_LEN: usize = 4096;
 /// Hard cap on a single path segment byte length.
 pub const MAX_SEGMENT_LEN: usize = 255;
-/// Hard cap on a folder ID or folder name byte length.
-pub const MAX_FOLDER_ID_LEN: usize = 128;
+/// Hard cap on a folder ID or folder name byte length. Delegates to the shared
+/// canonical identifier cap so it can never drift from `veil_core::validate`.
+pub const MAX_FOLDER_ID_LEN: usize = MAX_ID_LEN;
 /// Hard cap on a folder display name byte length.
 pub const MAX_FOLDER_NAME_LEN: usize = 255;
 /// Hard cap on attribute key length in bytes.
@@ -86,25 +87,19 @@ impl ManifestContext {
 pub struct FolderId(String);
 
 impl FolderId {
-    /// Validate and construct a folder identifier.
+    /// Validate and construct a folder identifier by delegating to the shared
+    /// canonical identifier validator [`veil_core::validate`], which rejects
+    /// empty, overlong, ASCII control characters, whitespace, path separators
+    /// (`/` and `\`), degenerate all-dot identifiers (`.`, `..`), and Unicode
+    /// Cf/Zl/Zp/Cc characters (zero-width, bidi-override, BOM).
     ///
     /// # Errors
     ///
-    /// Rejects empty, overlong, whitespace, control characters, `/` and `\`.
+    /// Returns [`CryptoError::InvalidManifest`] when the shared validator
+    /// rejects the raw candidate.
     pub fn new(raw: &str) -> Result<Self> {
-        if raw.is_empty() || raw.len() > MAX_FOLDER_ID_LEN {
-            return Err(CryptoError::InvalidManifest(
-                "folder_id length out of bounds",
-            ));
-        }
-        if raw
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
-        {
-            return Err(CryptoError::InvalidManifest(
-                "invalid character in folder_id",
-            ));
-        }
+        veil_core::validate("FolderId", raw)
+            .map_err(|_| CryptoError::InvalidManifest("invalid folder_id"))?;
         Ok(Self(raw.to_owned()))
     }
 
@@ -124,9 +119,33 @@ impl fmt::Display for FolderId {
 /// Validated normalized relative virtual path.
 ///
 /// Rejects leading/trailing `/`, empty segments (`//`), `.`, `..`, Windows `\`
-/// separators, NUL, and control characters.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// separators, NUL, control characters, and Unicode invisible/bidi-override
+/// spoofing characters.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VirtualPath(String);
+
+impl Drop for VirtualPath {
+    fn drop(&mut self) {
+        // Zeroize the plaintext path backing buffer on drop.
+        self.0.zeroize();
+    }
+}
+
+/// Returns `true` for Unicode code points that are invisible, zero-width,
+/// bidi-override, or line/paragraph-direction characters that could enable
+/// terminal/log injection or display spoofing in downstream consumers.
+///
+/// Covers:
+/// - `\u{200B}..=\u{200F}` — zero-width space/joiner, ZWNJ/ZWJ, LRM/RLM marks
+/// - `\u{202A}..=\u{202E}` — bidi embedding/override controls
+/// - `\u{2066}..=\u{2069}` — bidi isolate controls
+/// - `\u{FEFF}` — byte-order mark / zero-width no-break space
+fn is_invisible_or_bidi(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{FEFF}')
+}
 
 impl VirtualPath {
     /// Validate and construct a virtual path.
@@ -144,8 +163,13 @@ impl VirtualPath {
         if raw.contains('\\') {
             return Err(CryptoError::InvalidManifest("backslash separator in path"));
         }
-        if raw.chars().any(|c| c.is_control()) {
-            return Err(CryptoError::InvalidManifest("control character in path"));
+        if raw
+            .chars()
+            .any(|c| c.is_control() || is_invisible_or_bidi(c))
+        {
+            return Err(CryptoError::InvalidManifest(
+                "control or invisible/bidi character in path",
+            ));
         }
         if raw.starts_with('/') || raw.ends_with('/') {
             return Err(CryptoError::InvalidManifest(
@@ -199,6 +223,14 @@ pub struct FolderEntry {
     pub name: String,
 }
 
+impl Drop for FolderEntry {
+    fn drop(&mut self) {
+        // Zeroize the plaintext display name on drop (mirrors
+        // `DocumentMetadata` in `blob_stream`).
+        self.name.zeroize();
+    }
+}
+
 impl fmt::Debug for FolderEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FolderEntry")
@@ -226,6 +258,23 @@ pub struct FileEntry {
     pub path: VirtualPath,
     /// Bounded key/value attributes (e.g. direct share refs).
     pub attributes: BTreeMap<String, String>,
+}
+
+impl Drop for FileEntry {
+    fn drop(&mut self) {
+        // Zeroize every plaintext attribute key and value on drop (mirrors
+        // `DocumentMetadata` in `blob_stream`). Draining the map drops the
+        // old (all-zeroed) strings; the taken strings are scrubbed in place.
+        let taken = std::mem::take(&mut self.attributes);
+        self.attributes = taken
+            .into_iter()
+            .map(|(mut k, mut v)| {
+                k.zeroize();
+                v.zeroize();
+                (k, v)
+            })
+            .collect();
+    }
 }
 
 impl fmt::Debug for FileEntry {
@@ -290,8 +339,11 @@ impl WorkspaceManifest {
                 MAX_FOLDER_NAME_LEN,
                 "folder name",
                 false,
-                true,
+                false,
             )?;
+            if folder.name == "." || folder.name == ".." {
+                return Err(CryptoError::InvalidManifest("degenerate folder name"));
+            }
             if !seen_ids.insert(folder.id.as_str()) {
                 return Err(CryptoError::InvalidManifest("duplicate folder id"));
             }
@@ -373,8 +425,10 @@ impl WorkspaceManifest {
                 return Err(CryptoError::CapExceeded("file attributes count"));
             }
             for (k, v) in &file.attributes {
-                validate_plain_text(k, MAX_ATTR_KEY_LEN, "attribute key", false, false)?;
-                validate_plain_text(v, MAX_ATTR_VAL_LEN, "attribute value", true, true)?;
+                // Attribute keys must reject path separators; attribute values
+                // legitimately carry `/` (e.g. share refs) and must not.
+                validate_plain_text(k, MAX_ATTR_KEY_LEN, "attribute key", false, true)?;
+                validate_plain_text(v, MAX_ATTR_VAL_LEN, "attribute value", true, false)?;
             }
         }
 
@@ -395,9 +449,12 @@ fn validate_plain_text(
     if value.len() > max_len {
         return Err(CryptoError::CapExceeded(field));
     }
-    if value.chars().any(|c| c.is_control()) {
+    if value
+        .chars()
+        .any(|c| c.is_control() || is_invisible_or_bidi(c))
+    {
         return Err(CryptoError::InvalidManifest(
-            "control character in manifest",
+            "control or invisible/bidi character in manifest field",
         ));
     }
     if reject_path_separators && (value.contains('/') || value.contains('\\')) {
@@ -431,9 +488,78 @@ fn write_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Compute the exact encoded plaintext length of a validated manifest WITHOUT
+/// allocating, so [`encode_manifest`] can pre-size its `Zeroizing` buffer to
+/// the final length and never leave unzeroized reallocation copies of the
+/// plaintext on the heap.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::CapExceeded`] on any arithmetic overflow or when the
+/// exact length exceeds [`MAX_MANIFEST_PLAINTEXT_LEN`].
+fn encoded_manifest_len(manifest: &WorkspaceManifest) -> Result<usize> {
+    // Fail closed if either collection cannot be represented as a u32 count.
+    if manifest.folders.len() > u32::MAX as usize || manifest.files.len() > u32::MAX as usize {
+        return Err(CryptoError::CapExceeded("manifest count"));
+    }
+
+    let mut total: usize = 4 + 4; // folder_count + file_count (u32 each)
+    for folder in &manifest.folders {
+        // len(4) + id bytes + parent_flag(1) + optional len(4) + parent bytes
+        // + len(4) + name bytes
+        let parent_bytes = folder
+            .parent_id
+            .as_ref()
+            .map_or(0, |pid| 4 + pid.as_str().len());
+        let folder_len = 4usize
+            .checked_add(folder.id.as_str().len())
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| v.checked_add(parent_bytes))
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(folder.name.len()))
+            .ok_or(CryptoError::CapExceeded("manifest plaintext size"))?;
+        total = total
+            .checked_add(folder_len)
+            .ok_or(CryptoError::CapExceeded("manifest plaintext size"))?;
+    }
+    for file in &manifest.files {
+        // len(4)+res + len(4)+blob + folder_flag(1) + optional len(4)+folder
+        // + len(4)+path + attr_count(4) + per-attr len(4)+key + len(4)+val
+        let folder_bytes = file
+            .folder_id
+            .as_ref()
+            .map_or(0, |fid| 4 + fid.as_str().len());
+        let mut file_len: usize = 4usize
+            .checked_add(file.resource_id.as_str().len())
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(file.opaque_blob_id.as_str().len()))
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| v.checked_add(folder_bytes))
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(file.path.as_str().len()))
+            .and_then(|v| v.checked_add(4))
+            .ok_or(CryptoError::CapExceeded("manifest plaintext size"))?;
+        for (k, v) in &file.attributes {
+            file_len = file_len
+                .checked_add(8 + k.len() + v.len())
+                .ok_or(CryptoError::CapExceeded("manifest plaintext size"))?;
+        }
+        total = total
+            .checked_add(file_len)
+            .ok_or(CryptoError::CapExceeded("manifest plaintext size"))?;
+    }
+    if total > MAX_MANIFEST_PLAINTEXT_LEN {
+        return Err(CryptoError::CapExceeded("manifest plaintext size"));
+    }
+    Ok(total)
+}
+
 fn encode_manifest(manifest: &WorkspaceManifest) -> Result<Zeroizing<Vec<u8>>> {
     manifest.validate()?;
-    let mut out = Zeroizing::new(Vec::new());
+    // Pre-size the buffer to the exact final length so no reallocation ever
+    // abandons an unzeroized copy of the plaintext on the heap.
+    let exact_len = encoded_manifest_len(manifest)?;
+    let mut out = Zeroizing::new(Vec::with_capacity(exact_len));
     let folder_count = u32::try_from(manifest.folders.len())
         .map_err(|_| CryptoError::CapExceeded("folder count"))?;
     out.extend_from_slice(&folder_count.to_be_bytes());
@@ -472,7 +598,7 @@ fn encode_manifest(manifest: &WorkspaceManifest) -> Result<Zeroizing<Vec<u8>>> {
         }
     }
 
-    if out.len() > MAX_MANIFEST_PLAINTEXT_LEN {
+    if out.len() != exact_len || out.len() > MAX_MANIFEST_PLAINTEXT_LEN {
         return Err(CryptoError::CapExceeded("manifest plaintext size"));
     }
     Ok(out)
@@ -639,7 +765,9 @@ pub fn seal_manifest(
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| CryptoError::RngFailure)?;
     let aad = build_manifest_aad(&nonce, ctx)?;
-    let cipher = Aes256Gcm::new(&Array::from(*wkek));
+    // Derive the AEAD cipher directly from the key slice (no `Array` stack
+    // copy of the WKEK).
+    let cipher = Aes256Gcm::new_from_slice(wkek).map_err(|_| CryptoError::KeyDerivationFailed)?;
     let ct = cipher
         .encrypt(
             &Array::from(nonce),
@@ -691,7 +819,9 @@ pub fn open_manifest(
         .map_err(|_| CryptoError::InvalidManifest("invalid nonce length"))?;
     let ct = &sealed[PREAMBLE_LEN..];
     let aad = build_manifest_aad(&nonce, expected_ctx)?;
-    let cipher = Aes256Gcm::new(&Array::from(*wkek));
+    // Derive the AEAD cipher directly from the key slice (no `Array` stack
+    // copy of the WKEK).
+    let cipher = Aes256Gcm::new_from_slice(wkek).map_err(|_| CryptoError::KeyDerivationFailed)?;
     let plain = Zeroizing::new(
         cipher
             .decrypt(&Array::from(nonce), Payload { msg: ct, aad: &aad })
@@ -940,6 +1070,119 @@ mod tests {
             deep.validate(),
             Err(CryptoError::CapExceeded("folder depth"))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_bidi_zero_width_and_bom_in_paths_and_plain_text() -> Result<()> {
+        // Each range: zero-width/bidi marks, bidi embedding/override, bidi
+        // isolates, and the BOM must be rejected in virtual paths.
+        let spoofed = [
+            "a\u{200B}b/c.txt", // zero-width space
+            "a\u{200E}b/c.txt", // left-to-right mark
+            "a\u{202E}b/c.txt", // bidi override
+            "a\u{2067}b/c.txt", // bidi isolate
+            "a\u{FEFF}b/c.txt", // BOM
+        ];
+        for raw in spoofed {
+            assert!(
+                VirtualPath::parse(raw).is_err(),
+                "accepted invisible/bidi path: {raw:?}"
+            );
+        }
+
+        // Folder IDs are ASCII-only via veil_core::validate, so the same
+        // spoofing characters must be rejected there too.
+        for bad_id in [
+            "f\u{200B}1",
+            "f\u{202E}1",
+            "f\u{2066}1",
+            "f\u{FEFF}1",
+            ".",
+            "..",
+        ] {
+            assert!(
+                FolderId::new(bad_id).is_err(),
+                "accepted invalid folder id: {bad_id:?}"
+            );
+        }
+
+        // validate_plain_text enforces the same invisible/bidi rejection.
+        assert!(validate_plain_text("a\u{200B}b", 64, "field", true, false).is_err());
+        assert!(validate_plain_text("a\u{202E}b", 64, "field", true, false).is_err());
+        assert!(validate_plain_text("a\u{2066}b", 64, "field", true, false).is_err());
+        assert!(validate_plain_text("a\u{FEFF}b", 64, "field", true, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_degenerate_folder_names_and_enforces_attribute_separator_policy() -> Result<()> {
+        // "." and ".." are rejected as folder names (path-traversal hazards).
+        for name in [".", ".."] {
+            let manifest = WorkspaceManifest {
+                folders: vec![FolderEntry {
+                    id: FolderId::new("f1")?,
+                    parent_id: None,
+                    name: name.to_owned(),
+                }],
+                files: vec![],
+            };
+            assert!(
+                manifest.validate().is_err(),
+                "accepted degenerate folder name: {name:?}"
+            );
+        }
+
+        // Attribute keys reject path separators; attribute values legitimately
+        // carry them (e.g. share refs like "team/finance").
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("share/path".to_owned(), "team/finance".to_owned());
+        let manifest = WorkspaceManifest {
+            folders: vec![],
+            files: vec![FileEntry {
+                resource_id: ResourceId::new("res-1")?,
+                opaque_blob_id: OpaqueBlobName::random()?,
+                folder_id: None,
+                path: VirtualPath::parse("file.txt")?,
+                attributes: attrs,
+            }],
+        };
+        assert!(
+            manifest.validate().is_err(),
+            "accepted `/` in attribute key"
+        );
+
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("share-ref".to_owned(), "team/finance/2026".to_owned());
+        let manifest = WorkspaceManifest {
+            folders: vec![],
+            files: vec![FileEntry {
+                resource_id: ResourceId::new("res-1")?,
+                opaque_blob_id: OpaqueBlobName::random()?,
+                folder_id: None,
+                path: VirtualPath::parse("file.txt")?,
+                attributes: attrs,
+            }],
+        };
+        manifest.validate()?;
+
+        // Attribute keys also reject Windows separators.
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("share\\path".to_owned(), "value".to_owned());
+        let manifest = WorkspaceManifest {
+            folders: vec![],
+            files: vec![FileEntry {
+                resource_id: ResourceId::new("res-1")?,
+                opaque_blob_id: OpaqueBlobName::random()?,
+                folder_id: None,
+                path: VirtualPath::parse("file.txt")?,
+                attributes: attrs,
+            }],
+        };
+        assert!(
+            manifest.validate().is_err(),
+            "accepted `\\` in attribute key"
+        );
         Ok(())
     }
 

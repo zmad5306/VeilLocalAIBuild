@@ -500,7 +500,8 @@ fn aead_encrypt(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>> {
-    let key_arr = Array::from(*key);
+    // Derive the AEAD cipher directly from the key slice so no `Array` stack
+    // copy of the DEK is materialized.
     let nonce_arr = Array::from(*nonce);
     let payload = Payload {
         msg: plaintext,
@@ -508,13 +509,15 @@ fn aead_encrypt(
     };
     match algorithm {
         AeadAlgorithm::Aes256Gcm => {
-            let cipher = Aes256Gcm::new(&key_arr);
+            let cipher =
+                Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::AuthenticationFailed)?;
             cipher
                 .encrypt(&nonce_arr, payload)
                 .map_err(|_| CryptoError::AuthenticationFailed)
         }
         AeadAlgorithm::ChaCha20Poly1305 => {
-            let cipher = ChaCha20Poly1305::new(&key_arr);
+            let cipher = ChaCha20Poly1305::new_from_slice(key)
+                .map_err(|_| CryptoError::AuthenticationFailed)?;
             cipher
                 .encrypt(&nonce_arr, payload)
                 .map_err(|_| CryptoError::AuthenticationFailed)
@@ -529,7 +532,8 @@ fn aead_decrypt(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let key_arr = Array::from(*key);
+    // Derive the AEAD cipher directly from the key slice so no `Array` stack
+    // copy of the DEK is materialized.
     let nonce_arr = Array::from(*nonce);
     let payload = Payload {
         msg: ciphertext,
@@ -537,13 +541,15 @@ fn aead_decrypt(
     };
     let plain = match algorithm {
         AeadAlgorithm::Aes256Gcm => {
-            let cipher = Aes256Gcm::new(&key_arr);
+            let cipher =
+                Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError::AuthenticationFailed)?;
             cipher
                 .decrypt(&nonce_arr, payload)
                 .map_err(|_| CryptoError::AuthenticationFailed)?
         }
         AeadAlgorithm::ChaCha20Poly1305 => {
-            let cipher = ChaCha20Poly1305::new(&key_arr);
+            let cipher = ChaCha20Poly1305::new_from_slice(key)
+                .map_err(|_| CryptoError::AuthenticationFailed)?;
             cipher
                 .decrypt(&nonce_arr, payload)
                 .map_err(|_| CryptoError::AuthenticationFailed)?

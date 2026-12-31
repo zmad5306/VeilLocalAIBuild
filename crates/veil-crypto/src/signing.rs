@@ -17,7 +17,7 @@
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
-use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, MAX_ID_LEN};
 
 use crate::blob_stream::OpaqueBlobName;
 use crate::error::{CryptoError, Result};
@@ -53,11 +53,21 @@ pub const SHA256_LEN: usize = 32;
 const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Algorithm-agile signature algorithm identifier.
+///
+/// **Separation requirement:** each algorithm tag MUST bind exactly one
+/// signature scheme, and a signature produced under one tag MUST NEVER be
+/// accepted under another. When `Ed25519MlDsa65` (tag 2) is implemented, its
+/// verifier must require `pq_signature.is_some()` (the inverse of the
+/// `Ed25519` rule enforced by [`SignatureEnvelope::validate`] and
+/// [`SignatureEnvelope::decode_from`]) and must verify the ML-DSA-65 leg
+/// against the PQ slot — cross-tag substitution must fail closed with
+/// [`CryptoError::UnexpectedPqSignature`] or a malformed-statement error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureAlgorithm {
     /// Classical strict Ed25519 (`pq_signature` MUST be `None`).
     Ed25519 = 1,
-    /// Reserved hybrid Ed25519 + ML-DSA-65 identifier.
+    /// Reserved hybrid Ed25519 + ML-DSA-65 identifier (`pq_signature` MUST be
+    /// `Some` once implemented; see the separation requirement above).
     Ed25519MlDsa65 = 2,
 }
 
@@ -128,10 +138,14 @@ impl SignatureEnvelope {
         let pq_signature = match pq_flag {
             0 => None,
             1 => {
-                let pq = read_bytes_bounded(cursor, MAX_PQ_SIGNATURE_LEN, "pq_signature")?;
+                // Reject the forbidden PQ slot for classical Ed25519 BEFORE
+                // reading the bounded blob, so even an oversized declared
+                // length fails closed with `UnexpectedPqSignature` (never a
+                // length/cap error).
                 if alg == SignatureAlgorithm::Ed25519 {
                     return Err(CryptoError::UnexpectedPqSignature);
                 }
+                let pq = read_bytes_bounded(cursor, MAX_PQ_SIGNATURE_LEN, "pq_signature")?;
                 Some(pq.to_vec())
             }
             _ => return Err(CryptoError::MalformedStatement("invalid pq_signature flag")),
@@ -547,7 +561,7 @@ impl CanonicalStatement for DeviceRosterStatement {
     fn decode_canonical_transcript(bytes: &[u8]) -> Result<Self> {
         let mut cursor = bytes;
         expect_tag(&mut cursor, Self::DOMAIN_TAG)?;
-        let user_id = UserId::new(&read_str_bounded(&mut cursor, 128, "user_id")?)?;
+        let user_id = UserId::new(&read_str_bounded(&mut cursor, MAX_ID_LEN, "user_id")?)?;
         let root_generation = read_u64(&mut cursor)?;
         let roster_seq = read_u64(&mut cursor)?;
         let count = usize::try_from(read_u32(&mut cursor)?)
@@ -563,7 +577,8 @@ impl CanonicalStatement for DeviceRosterStatement {
         }
         let mut devices = Vec::with_capacity(count);
         for _ in 0..count {
-            let device_id = DeviceId::new(&read_str_bounded(&mut cursor, 128, "device_id")?)?;
+            let device_id =
+                DeviceId::new(&read_str_bounded(&mut cursor, MAX_ID_LEN, "device_id")?)?;
             let x25519_pk = read_arr::<X25519_KEY_LEN>(&mut cursor)?;
             let ml_kem_ek = read_arr::<ML_KEM_768_EK_LEN>(&mut cursor)?;
             let ed25519_dpk = read_arr::<ED25519_PK_LEN>(&mut cursor)?;
@@ -615,7 +630,8 @@ impl CanonicalStatement for WorkspaceAuthorityStatement {
     fn decode_canonical_transcript(bytes: &[u8]) -> Result<Self> {
         let mut cursor = bytes;
         expect_tag(&mut cursor, Self::DOMAIN_TAG)?;
-        let workspace_id = WorkspaceId::new(&read_str_bounded(&mut cursor, 128, "workspace_id")?)?;
+        let workspace_id =
+            WorkspaceId::new(&read_str_bounded(&mut cursor, MAX_ID_LEN, "workspace_id")?)?;
         let authority_seq = read_u64(&mut cursor)?;
         let genesis_wk_version = read_u64(&mut cursor)?;
         let count = usize::try_from(read_u32(&mut cursor)?)
@@ -630,7 +646,7 @@ impl CanonicalStatement for WorkspaceAuthorityStatement {
         }
         let mut members = Vec::with_capacity(count);
         for _ in 0..count {
-            let user_id = UserId::new(&read_str_bounded(&mut cursor, 128, "user_id")?)?;
+            let user_id = UserId::new(&read_str_bounded(&mut cursor, MAX_ID_LEN, "user_id")?)?;
             let role = WorkspaceRole::from_wire(read_u8(&mut cursor)?)?;
             members.push(WorkspaceMember { user_id, role });
         }
@@ -665,7 +681,8 @@ impl CanonicalStatement for WkekEpochCommitment {
     fn decode_canonical_transcript(bytes: &[u8]) -> Result<Self> {
         let mut cursor = bytes;
         expect_tag(&mut cursor, Self::DOMAIN_TAG)?;
-        let workspace_id = WorkspaceId::new(&read_str_bounded(&mut cursor, 128, "workspace_id")?)?;
+        let workspace_id =
+            WorkspaceId::new(&read_str_bounded(&mut cursor, MAX_ID_LEN, "workspace_id")?)?;
         let wk_version = read_u64(&mut cursor)?;
         let authority_seq = read_u64(&mut cursor)?;
         let wkek_key_commitment = read_arr::<SHA256_LEN>(&mut cursor)?;
@@ -709,20 +726,32 @@ impl CanonicalStatement for BlobFreshnessCommitment {
     fn decode_canonical_transcript(bytes: &[u8]) -> Result<Self> {
         let mut cursor = bytes;
         expect_tag(&mut cursor, Self::DOMAIN_TAG)?;
-        let workspace_id = WorkspaceId::new(&read_str_bounded(&mut cursor, 128, "workspace_id")?)?;
-        let resource_id = ResourceId::new(&read_str_bounded(&mut cursor, 128, "resource_id")?)?;
+        let workspace_id =
+            WorkspaceId::new(&read_str_bounded(&mut cursor, MAX_ID_LEN, "workspace_id")?)?;
+        let resource_id =
+            ResourceId::new(&read_str_bounded(&mut cursor, MAX_ID_LEN, "resource_id")?)?;
         let revision = read_u64(&mut cursor)?;
         let key_version = read_u64(&mut cursor)?;
-        let opaque_blob_id =
-            OpaqueBlobName::parse(&read_str_bounded(&mut cursor, 64, "opaque_blob_id")?)?;
+        let opaque_blob_id = OpaqueBlobName::parse(&read_str_bounded(
+            &mut cursor,
+            crate::blob_stream::BLOB_NAME_LEN,
+            "opaque_blob_id",
+        )?)?;
         let blob_sha256 = read_arr::<SHA256_LEN>(&mut cursor)?;
         let prev_blob_sha256 = read_arr::<SHA256_LEN>(&mut cursor)?;
         let authority_seq = read_u64(&mut cursor)?;
-        let signer_user_id = UserId::new(&read_str_bounded(&mut cursor, 128, "signer_user_id")?)?;
+        let signer_user_id = UserId::new(&read_str_bounded(
+            &mut cursor,
+            MAX_ID_LEN,
+            "signer_user_id",
+        )?)?;
         let signer_root_generation = read_u64(&mut cursor)?;
         let signer_roster_seq = read_u64(&mut cursor)?;
-        let signer_device_id =
-            DeviceId::new(&read_str_bounded(&mut cursor, 128, "signer_device_id")?)?;
+        let signer_device_id = DeviceId::new(&read_str_bounded(
+            &mut cursor,
+            MAX_ID_LEN,
+            "signer_device_id",
+        )?)?;
         if !cursor.is_empty() {
             return Err(CryptoError::MalformedStatement(
                 "trailing bytes in BlobFreshnessCommitment",
@@ -856,6 +885,27 @@ mod tests {
         assert_statement_round_trip_and_pq_reject(sample_authority()?)?;
         assert_statement_round_trip_and_pq_reject(sample_wkek()?)?;
         assert_statement_round_trip_and_pq_reject(sample_freshness()?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_forbidden_pq_slot_with_unexpected_pq_signature() -> Result<()> {
+        // Craft a raw envelope: Ed25519 alg tag, pq_flag = 1, and a declared
+        // PQ length that exceeds `MAX_PQ_SIGNATURE_LEN`. The decoder MUST
+        // return `UnexpectedPqSignature` (not a length/cap error) because the
+        // algorithm/PQ-slot check happens before bounded reading.
+        let mut crafted = Vec::new();
+        crafted.push(SignatureAlgorithm::Ed25519.to_wire());
+        crafted.extend_from_slice(&[0u8; ED25519_SIG_LEN]);
+        crafted.push(1); // pq_flag = 1
+        let oversized_len = MAX_PQ_SIGNATURE_LEN + 1;
+        crafted.extend_from_slice(&(oversized_len as u32).to_be_bytes());
+        crafted.extend_from_slice(&[0u8; 64]);
+        let mut cursor = crafted.as_slice();
+        assert_eq!(
+            SignatureEnvelope::decode_from(&mut cursor),
+            Err(CryptoError::UnexpectedPqSignature)
+        );
         Ok(())
     }
 

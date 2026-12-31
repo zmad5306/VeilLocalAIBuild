@@ -141,8 +141,11 @@ impl HybridRecipientKeypair {
         let x25519_sk = X25519StaticSecret::from(*self.x25519_sk);
         let x25519_pk = X25519PublicKey::from(&x25519_sk).to_bytes();
 
-        let seed = Seed::from(*self.ml_kem_seed);
+        let mut seed = Seed::from(*self.ml_kem_seed);
         let dk = DecapsulationKey::<MlKem768>::from_seed(seed);
+        // `Seed` is a `Copy` type that does NOT implement `Zeroize`; scrub the
+        // stack copy immediately so no unzeroized ML-KEM seed remnant survives.
+        seed.as_mut_slice().zeroize();
         let ek_bytes = dk.encapsulation_key().to_bytes();
         let ml_kem_ek: [u8; ML_KEM_768_EK_LEN] = ek_bytes
             .as_slice()
@@ -445,8 +448,11 @@ pub fn wrap_key(
 
     let mut ml_kem_rand = Zeroizing::new([0u8; 32]);
     getrandom::fill(ml_kem_rand.as_mut()).map_err(|_| CryptoError::RngFailure)?;
-    let m: B32 = KemArray::from(*ml_kem_rand);
-    let (ct, shared_pq_arr) = ek.encapsulate_deterministic(&m);
+    let mut m: B32 = KemArray::from(*ml_kem_rand);
+    let (ct, mut shared_pq_arr) = ek.encapsulate_deterministic(&m);
+    // Scrub the deterministic-KEM randomness and the shared secret stack copy
+    // immediately: both are `Copy` types without `Zeroize` implementations.
+    m.as_mut_slice().zeroize();
 
     let ml_kem_ct: [u8; ML_KEM_768_CT_LEN] = ct
         .as_slice()
@@ -454,6 +460,7 @@ pub fn wrap_key(
         .map_err(|_| CryptoError::MalformedEnvelope("ML-KEM ciphertext width mismatch"))?;
     let mut shared_pq = Zeroizing::new([0u8; 32]);
     shared_pq.copy_from_slice(shared_pq_arr.as_slice());
+    shared_pq_arr.as_mut_slice().zeroize();
 
     let kek = derive_hybrid_kek(
         &shared_x_bytes,
@@ -476,7 +483,10 @@ pub fn wrap_key(
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| CryptoError::RngFailure)?;
 
-    let cipher = Aes256Gcm::new(&Array::from(*kek));
+    // Derive the AEAD cipher directly from the key slice so no `Array`
+    // stack copy of the KEK is materialized.
+    let cipher =
+        Aes256Gcm::new_from_slice(kek.as_slice()).map_err(|_| CryptoError::KeyDerivationFailed)?;
     let ct_vec = cipher
         .encrypt(
             &Array::from(nonce),
@@ -547,7 +557,10 @@ pub fn unwrap_key(
                 context_aad,
             )?;
             let aad = build_legacy_aad(*version, eph_x25519_pk, &local_x25519_pk, context_aad)?;
-            let cipher = Aes256Gcm::new(&Array::from(*kek));
+            // Derive the AEAD cipher directly from the key slice (no `Array`
+            // stack copy of the KEK).
+            let cipher = Aes256Gcm::new_from_slice(kek.as_slice())
+                .map_err(|_| CryptoError::KeyDerivationFailed)?;
             let mut plain = Zeroizing::new(
                 cipher
                     .decrypt(
@@ -581,8 +594,11 @@ pub fn unwrap_key(
             let x25519_sk = X25519StaticSecret::from(*recipient.x25519_sk);
             let local_x25519_pk = X25519PublicKey::from(&x25519_sk).to_bytes();
 
-            let seed = Seed::from(*recipient.ml_kem_seed);
+            let mut seed = Seed::from(*recipient.ml_kem_seed);
             let dk = DecapsulationKey::<MlKem768>::from_seed(seed);
+            // `Seed` is a `Copy` type that does NOT implement `Zeroize`; scrub
+            // the stack copy immediately (see `public_key`).
+            seed.as_mut_slice().zeroize();
             let local_ek_bytes = dk.encapsulation_key().to_bytes();
             let local_ml_kem_ek: [u8; ML_KEM_768_EK_LEN] = local_ek_bytes
                 .as_slice()
@@ -602,9 +618,12 @@ pub fn unwrap_key(
             let shared_x_bytes = Zeroizing::new(shared_x.to_bytes());
 
             let ct_arr: Ciphertext<MlKem768> = KemArray::from(**ml_kem_ct);
-            let shared_pq_arr = dk.decapsulate(&ct_arr);
+            let mut shared_pq_arr = dk.decapsulate(&ct_arr);
             let mut shared_pq = Zeroizing::new([0u8; 32]);
             shared_pq.copy_from_slice(shared_pq_arr.as_slice());
+            // Scrub the shared-secret stack copy returned by `decapsulate`
+            // (a `Copy` type without `Zeroize`).
+            shared_pq_arr.as_mut_slice().zeroize();
 
             // Bind the LOCALLY DERIVED recipient_ml_kem_ek into HKDF info and AEAD AAD.
             let kek = derive_hybrid_kek(
@@ -625,7 +644,10 @@ pub fn unwrap_key(
                 context_aad,
             )?;
 
-            let cipher = Aes256Gcm::new(&Array::from(*kek));
+            // Derive the AEAD cipher directly from the key slice (no `Array`
+            // stack copy of the KEK).
+            let cipher = Aes256Gcm::new_from_slice(kek.as_slice())
+                .map_err(|_| CryptoError::KeyDerivationFailed)?;
             let mut plain = Zeroizing::new(
                 cipher
                     .decrypt(
@@ -684,7 +706,10 @@ pub fn wrap_key_legacy_classical(
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| CryptoError::RngFailure)?;
 
-    let cipher = Aes256Gcm::new(&Array::from(*kek));
+    // Derive the AEAD cipher directly from the key slice (no `Array` stack
+    // copy of the KEK).
+    let cipher =
+        Aes256Gcm::new_from_slice(kek.as_slice()).map_err(|_| CryptoError::KeyDerivationFailed)?;
     let ct_vec = cipher
         .encrypt(
             &Array::from(nonce),

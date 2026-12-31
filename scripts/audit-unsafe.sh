@@ -17,8 +17,9 @@
 #   * any allowlisted file exists but contains no real unsafe construct
 #     (stale allowlist entry — remove it in the PR that drops the audited code);
 #   * allowlisted files exist on disk yet none carries a real unsafe construct;
-#   * any non-allowlisted crate root lacks `#![forbid(unsafe_code)]`
-#     (forbid cannot be overridden in-source, unlike deny + #![allow]).
+#   * any non-allowlisted crate root lacks an exact standalone
+#     `#![forbid(unsafe_code)]` line (forbid cannot be overridden; a
+#     commented-out or same-line mention never satisfies this check);
 #
 # Detection matches only real unsafe constructs: doc comments (`//!`, `///`,
 # `//`), block comments, and lint-attribute lines (`#![forbid(unsafe_code)]`,
@@ -77,8 +78,20 @@ strip_comments() {
 }
 
 has_real_unsafe() {
+    # Fail closed on ANY lint attribute that references the `unsafe_code` lint
+    # (including `#![allow(unsafe_code)]` / `#[allow(unsafe_code)]`): such a
+    # file is treated as carrying a real unsafe construct and must therefore be
+    # on the exact-file allowlist. Only exact standalone
+    # `#![forbid(unsafe_code)]` / `#![deny(unsafe_code)]` lines are excluded
+    # from the unsafe-keyword scan, so `#![allow(unsafe_code)]` alone can
+    # never mask a violation and `#![forbid(unsafe_code)] pub unsafe fn ...`
+    # on one line still trips the anchored `unsafe` keyword pattern.
+    if strip_comments "$1" \
+        | grep -qE '#!?\[[^]]*\ballow\([^]]*\bunsafe_code\b' 2>/dev/null; then
+        return 0
+    fi
     strip_comments "$1" \
-        | grep -vE '^\s*#!\[[^]]*\b(unsafe_code)\b[^]]*\]' 2>/dev/null \
+        | grep -vE '^[[:space:]]*#!\[(forbid|deny)\(unsafe_code\)\][[:space:]]*$' 2>/dev/null \
         | grep -qE '(^|[^_[:alnum:]])(unsafe[[:space:]]*(fn|impl|trait|extern|["{(])|unsafe([^_[:alnum:]]|$))' 2>/dev/null
 }
 
@@ -107,7 +120,8 @@ trap cleanup_audit_tmp EXIT INT TERM
 # Independent filesystem walk (propagates find's exit status; never swallows
 # errors) so the audit still works if git metadata is unavailable.
 find . \( -path ./target -o -path ./node_modules -o -path ./.git \) -prune -o \
-    -type f -name '*.rs' -print0 >"$AUDIT_TMP/fs.nul"
+    -type f -name '*.rs' -print0 \
+    | sed -z 's|^\./||' >"$AUDIT_TMP/fs.nul"
 sort -z -u "$AUDIT_TMP/src.nul" "$AUDIT_TMP/fs.nul" >"$AUDIT_TMP/all.nul"
 
 SRC_COUNT="$(tr -dc '\0' <"$AUDIT_TMP/all.nul" | wc -c | tr -d '[:space:]')"
@@ -165,21 +179,30 @@ if [ "$EXISTING_ALLOWLISTED" -gt 0 ] && [ "$LIVE_ALLOWLISTED" -eq 0 ]; then
 fi
 
 # ------------------------------- forbid(unsafe_code) on every crate root
-# Every crate that is NOT part of the unsafe allowlist must carry a
-# crate-level `#![forbid(unsafe_code)]` (forbid cannot be overridden).
+# Every crate that is NOT part of the unsafe allowlist must carry an exact
+# standalone `#![forbid(unsafe_code)]` line in its crate root (forbid cannot
+# be overridden). The allowlist check is scoped to the CURRENT crate prefix:
+# an allowlisted file in crate X never excuses crate Y's root. Commented-out
+# or same-line mentions never satisfy the requirement.
 while IFS= read -r -d '' entry; do
     rel="${entry#./}"
     case "$rel" in
         crates/*/src/lib.rs) ;;
         *) continue ;;
     esac
+    crate_dir="${rel%/src/lib.rs}/"
     allowlisted=0
     for a in "${ALLOWLIST[@]}"; do
-        if [ -f "$ROOT/$a" ]; then
-            allowlisted=1
-        fi
+        case "$a" in
+            "$crate_dir"*)
+                if [ -f "$ROOT/$a" ]; then
+                    allowlisted=1
+                fi
+                ;;
+        esac
     done
-    if [ "$allowlisted" -eq 0 ] && ! grep -qE '#!\[forbid\(unsafe_code\)\]' "$rel"; then
+    if [ "$allowlisted" -eq 0 ] && ! strip_comments "$rel" \
+        | grep -qE '^[[:space:]]*#!\[forbid\(unsafe_code\)\][[:space:]]*$'; then
         echo "audit-unsafe: VIOLATION: crate root $rel lacks #![forbid(unsafe_code)]" >&2
         VIOLATIONS=$((VIOLATIONS + 1))
     fi
@@ -244,8 +267,52 @@ if [ "${1:-}" = "--self-test" ]; then
     if ! bash "$OVERLAY/scripts/audit-unsafe.sh" >/dev/null 2>&1; then
         self_test_fail "unsafe fn at allowlisted path was wrongly rejected"
     fi
+
+    # Probe 4: `#![allow(unsafe_code)]` in a non-allowlisted file must fail
+    # closed (an allow attribute can never mask the unsafe boundary).
+    printf '%s\n' '#![allow(unsafe_code)]' 'pub fn probe() {}' \
+        >"$OVERLAY/$PROBE_UNSAFE_REL"
+    if bash "$OVERLAY/scripts/audit-unsafe.sh" >/dev/null 2>&1; then
+        self_test_fail "#![allow(unsafe_code)] in non-allowlisted file was not rejected"
+    fi
+    rm -f "$OVERLAY/$PROBE_UNSAFE_REL"
+
+    # Probe 5: `#[allow(unsafe_code)]` in a non-allowlisted file must fail
+    # closed (inner attribute form).
+    printf '%s\n' '#[allow(unsafe_code)]' 'pub fn probe() {}' \
+        >"$OVERLAY/$PROBE_UNSAFE_REL"
+    if bash "$OVERLAY/scripts/audit-unsafe.sh" >/dev/null 2>&1; then
+        self_test_fail "#[allow(unsafe_code)] in non-allowlisted file was not rejected"
+    fi
+    rm -f "$OVERLAY/$PROBE_UNSAFE_REL"
+
+    # Probe 6: same-line `#![forbid(unsafe_code)] pub unsafe fn ...` in a
+    # non-allowlisted file must fail closed (the forbid line may never be
+    # used to smuggle an unsafe construct past the scanner).
+    printf '%s\n' '#![forbid(unsafe_code)] pub unsafe fn probe() {}' \
+        >"$OVERLAY/$PROBE_UNSAFE_REL"
+    if bash "$OVERLAY/scripts/audit-unsafe.sh" >/dev/null 2>&1; then
+        self_test_fail "same-line forbid + unsafe fn was not rejected"
+    fi
+    rm -f "$OVERLAY/$PROBE_UNSAFE_REL"
+
+    # Probe 7: a non-allowlisted crate root must fail closed on a missing
+    # `#![forbid(unsafe_code)]` even when an allowlisted file (e.g.
+    # crates/veil-crypto/src/ffi.rs) exists elsewhere in the tree — the
+    # allowlist is scoped per-crate and never disables the check globally.
+    # The probe root itself carries a real unsafe construct so the failure is
+    # attributable to the missing forbid line, not merely to unsafe content.
+    PROBE_ROOT_REL="crates/veil-probe/src/lib.rs"
+    mkdir -p "$OVERLAY/$(dirname "$PROBE_ROOT_REL")"
+    printf '%s\n' '//! probe crate root without forbid' 'pub unsafe fn probe() {}' \
+        >"$OVERLAY/$PROBE_ROOT_REL"
+    if bash "$OVERLAY/scripts/audit-unsafe.sh" >/dev/null 2>&1; then
+        self_test_fail "crate root lacking #![forbid(unsafe_code)] was not rejected"
+    fi
+    rm -f "$OVERLAY/$PROBE_ROOT_REL"
+
     rm -rf "$OVERLAY"
-    echo "audit-unsafe: SELF-TEST: OK (non-allowlisted unsafe rejected, stale entry rejected, allowlist honoured)"
+    echo "audit-unsafe: SELF-TEST: OK (non-allowlisted unsafe rejected, stale entry rejected, allowlist honoured, allow/same-line/forbid probes fail closed)"
 fi
 
 if [ "$VIOLATIONS" -ne 0 ]; then
