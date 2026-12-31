@@ -1,0 +1,112 @@
+# VibeFab target repository contract for Veil (zmad5306/VeilLocalAIBuild)
+stack: rust
+
+timeouts:
+  command_seconds: 300
+
+# Greenfield-aware mandatory verification gates:
+# Once Cargo.toml, scripts/audit-unsafe.sh, or crates/veil-desktop/ui/package.json
+# exist on the branch, every corresponding gate runs fail-closed.
+commands:
+  lint: "(! test -f Cargo.toml || (cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings)) && (! test -f scripts/audit-unsafe.sh || bash scripts/audit-unsafe.sh) && (! test -f scripts/verify-macos-entitlements.sh || bash scripts/verify-macos-entitlements.sh --manifest-only)"
+  test: "(! test -f Cargo.toml || cargo test --workspace) && (! test -f crates/veil-desktop/ui/package.json || npm --prefix crates/veil-desktop/ui test)"
+  build: "(! test -f crates/veil-desktop/ui/package.json || (npm --prefix crates/veil-desktop/ui exec tsc -- --noEmit && npm --prefix crates/veil-desktop/ui run build))"
+
+# Frozen & protected security boundaries (matches AGENTS.md)
+protected_paths:
+  - crates/veil-desktop/tauri.conf.json
+  - crates/veil-desktop/capabilities/desktop-core.json
+  - scripts/audit-unsafe.sh
+  - deny.toml
+  - .cargo/audit.toml
+  - .github/workflows/**
+  - "**/migrations/**"
+  - docker-compose*.yml
+  - Dockerfile*
+  - .vibefab/Dockerfile
+  - .vibefab.yml
+
+# High-risk adversarial paths -> routes to Frontier Plan + consolidated Adversarial Security + Merge
+adversarial_security_paths:
+  - crates/veil-crypto/**
+  - crates/veil-sandbox/**
+  - crates/veil-lok-worker/**
+  - crates/veil-server/**
+  - crates/veil-storage/**
+  - crates/veil-cli/**
+  - crates/veil-desktop/src/**
+
+conformance_suites:
+  - "**/conformance*.rs"
+  - "**/tests/conformance/**"
+  - "**/conformance/**"
+
+ban_production_stubs: true
+
+verification_hygiene:
+  max_single_test_seconds: 15.0
+  strict_verification_hygiene: true
+
+sandbox:
+  backend: docker
+  dockerfile: .vibefab/Dockerfile
+  network: bridge
+  xvfb: true
+  cpus: 8.0
+  memory: 16g
+  pids_limit: 2048
+  mount_caches:
+    - cargo
+    - npm
+  # Sidecar services (PostgreSQL 16 + MinIO) for veil-server & veil-storage conformance suites.
+  # Enable once DockerWorkspaceRunner attaches `bridge` alongside the internal sidecar network
+  # (so `cargo fetch` / `npm ci` retain registry access while sidecars stay isolated):
+  # services:
+  #   postgres:
+  #     image: postgres:16-alpine
+  #     env:
+  #       POSTGRES_USER: veil
+  #       POSTGRES_PASSWORD: veil
+  #       POSTGRES_DB: veil_test
+  #     ports: [5432]
+  #     healthcheck_cmd: ["pg_isready", "-U", "veil", "-d", "veil_test"]
+  #     startup_timeout_seconds: 30
+  #     expose_env:
+  #       DATABASE_URL: postgres://veil:veil@postgres:5432/veil_test
+  #   minio:
+  #     image: minio/minio:latest
+  #     cmd: ["server", "/data"]
+  #     env:
+  #       MINIO_ROOT_USER: veilminio
+  #       MINIO_ROOT_PASSWORD: veilminiopassword
+  #     ports: [9000]
+  #     startup_timeout_seconds: 30
+  #     expose_env:
+  #       VEIL_S3_ENDPOINT: http://minio:9000
+  #       AWS_ENDPOINT_URL: http://minio:9000
+  #       AWS_ACCESS_KEY_ID: veilminio
+  #       AWS_SECRET_ACCESS_KEY: veilminiopassword
+
+refinement:
+  layer_order:
+    - crates/veil-core
+    - crates/veil-crypto
+    - crates/veil-storage
+    - crates/veil-server
+    - crates/veil-cli
+    - crates/veil-sandbox
+    - crates/veil-lok-worker
+    - crates/veil-desktop
+  frozen_boundaries:
+    - crates/veil-desktop/tauri.conf.json
+    - crates/veil-desktop/capabilities/desktop-core.json
+    - scripts/audit-unsafe.sh
+    - deny.toml
+    - .cargo/audit.toml
+    - .github/workflows/**
+  standing_invariants:
+    - "Zero-knowledge end-to-end: plaintexts, private keys, passphrases, WKEKs, DEKs, filenames, and folder trees exist strictly in client RAM and encrypted local vaults."
+    - "Active-adversary pre-decrypt verification before any decryption."
+    - "Immutable blind storage writes via lowercase canonical blob_<uuid-v4>.vblob with WriteCondition::IfNotExists."
+    - "Strict #![forbid(unsafe_code)] in veil-core, veil-storage, veil-server, veil-cli, and veil-desktop; zero production stubs (todo!/unimplemented!/unreachable!)."
+    - "Full behavioral parity between InMemory*Store and Postgres*Store with contiguous SQLx migrations and zero #[ignore] conformance carve-outs."
