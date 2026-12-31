@@ -18,7 +18,8 @@ Consult `docs/architecture/01..05*.md` and inspect existing crates before finali
   - Route changes: handler + `AppState`/`http.rs`/`main.rs` wiring + `docs/openapi/veil-server-v1.json`.
   - Storage drivers: backend implementation + shared `StorageBackend` conformance suite.
   - Desktop UI: backend IPC + `crates/veil-desktop/ui` TS/CSS + regression tests.
-- **Frozen Security Files:** Never include `tauri.conf.json`, `capabilities/desktop-core.json`, `scripts/audit-unsafe.sh`, `deny.toml`, or `.cargo/audit.toml` in `files_to_modify` unless the issue explicitly targets a hardening update.
+- **Frozen Security Files:** Never include `tauri.conf.json`, `capabilities/desktop-core.json`, `scripts/audit-unsafe.sh`, `deny.toml`, or `.cargo/audit.toml` in `files_to_modify` unless the issue explicitly targets a hardening update (or initially creates them on greenfield bootstrap).
+- **Greenfield Bootstrap:** If the workspace is not yet initialized, include `rust-toolchain.toml`, root `Cargo.toml` (`[workspace.lints]`), and `scripts/audit-unsafe.sh` in `files_to_modify` on the first Rust PR; do not add nonexistent future crates or UI paths.
 - **No Production Stubs:** Plan complete, error-typed implementations with zero `todo!()`, `unimplemented!()`, `unreachable!()`, or `#[allow(dead_code)]` placeholders.
 
 ## Risk Surface Tagging

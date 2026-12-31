@@ -12,7 +12,7 @@ Validate real behavior end-to-end against authoritative invariants in `docs/arch
 
 ## Verification Commands
 
-Run the relevant subset grounded in the repository's actual layout (do not skip missing-tool failures):
+Run every gate whose repository surface exists on the branch (skip UI, `docker compose`, or `scripts/*.sh` only while unbootstrapped; once a surface/script exists, missing tools or silent exit `0` is a hard failure):
 - **Format & Lint:** `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`
 - **Unsafe & Entitlement Audits:** `bash scripts/audit-unsafe.sh` and `bash scripts/verify-macos-entitlements.sh --manifest-only`
 - **Workspace Tests (with sidecars):** `cargo test --workspace` with `sandbox.services` (`postgres`, `minio`, `webdav`) enabled and `DATABASE_URL` exported for PostgreSQL 16.

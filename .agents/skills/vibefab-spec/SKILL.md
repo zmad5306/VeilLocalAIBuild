@@ -8,7 +8,7 @@ contract_version: '1.0'
 
 # Veil Spec Rules
 
-Read the relevant `docs/architecture/01..05*.md` spec before evaluating or refining any issue.
+Read the relevant `docs/architecture/01..05*.md` spec before evaluating or refining any issue. GitHub issues are intentionally written as business-level Product Owner user stories (without developer jargon); translate them into concrete technical ACs grounded in `docs/architecture/01..05*.md` rather than flagging missing technical terms as a blocker.
 
 ## Scope Boundaries
 

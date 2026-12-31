@@ -21,7 +21,7 @@ Verify the complete story against its Acceptance Criteria and `docs/architecture
   - Frozen security configs (`tauri.conf.json` CSP, `capabilities/desktop-core.json`, `deny.toml`, `.cargo/audit.toml`) remain intact.
   - No secrets, keys, tokens, or plaintext filenames appear in logs, errors, or WebView storage.
 - **Desktop UX & DLP (when UI touched):** Plain business copy (no crypto jargon), layout invariants intact (fixed Hub table, single modal scroll container, Split View compact header, Wiki scroll containment), neutral `View only` pill on viewer tabs, close button outside watermark host.
-- **Fail-Closed Verification:** Confirm no verification script silently exited `0` due to a missing tool (`valgrind`, LibreOfficeKit, Docker, `cargo-deny`, `cargo-audit`).
+- **Fail-Closed Verification:** Only omit gates whose repo surface is not yet bootstrapped (e.g., UI or scripts before creation); once a surface/script exists, confirm it ran and never silently exited `0` due to a missing tool (`valgrind`, LibreOfficeKit, Docker, `cargo-deny`, `cargo-audit`).
 
 ## Evidence Standards
 

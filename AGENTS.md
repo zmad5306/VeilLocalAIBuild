@@ -45,6 +45,8 @@ Never weaken or bypass these paths to make a feature or test pass:
 
 ## Fast Targeted & Mandatory Verification Commands
 
+**Greenfield Bootstrap Rule:** The first Rust workspace PR MUST establish `rust-toolchain.toml`, root `Cargo.toml` (`[workspace.lints]` per `01-system-architecture.md`), and `scripts/audit-unsafe.sh`. Run every verification gate below whose repository surface exists on the branch (e.g., UI commands once `crates/veil-desktop/ui/package.json` exists; `scripts/*.sh` once created; PostgreSQL/MinIO/WebDAV sidecars once those backends exist). Once a surface or script exists, its gate is strictly mandatory and fail-closed.
+
 Use targeted commands during iteration, and run full gates before handoff:
 - **Targeted Rust tests:** `cargo test -p <crate> --lib <filter>` or `cargo test -p <crate> --test <suite> <filter>`
 - **Targeted UI tests:** `npm --prefix crates/veil-desktop/ui test`
