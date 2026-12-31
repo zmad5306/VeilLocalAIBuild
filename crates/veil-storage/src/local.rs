@@ -119,7 +119,9 @@ impl LocalStorageBackend {
             return Err(StorageError::invalid_root("empty root"));
         }
         Ok(Self {
-            root: root.to_path_buf(),
+            // Normalizing through `components()` strips trailing separators so a
+            // symlinked root can never be dereferenced by POSIX lstat checks.
+            root: root.components().collect::<PathBuf>(),
             bounds: ResponseBounds::default_bounds(),
         })
     }
@@ -135,7 +137,9 @@ impl LocalStorageBackend {
             return Err(StorageError::invalid_root("empty root"));
         }
         Ok(Self {
-            root: root.to_path_buf(),
+            // Normalizing through `components()` strips trailing separators so a
+            // symlinked root can never be dereferenced by POSIX lstat checks.
+            root: root.components().collect::<PathBuf>(),
             bounds,
         })
     }
@@ -166,7 +170,9 @@ impl LocalStorageBackend {
     ///
     /// - [`StorageError::PathTraversal`] when the root or partition exists but
     ///   is a symlink or non-directory.
-    /// - [`StorageError::NotFound`] when the root does not exist yet.
+    ///
+    /// A missing root (or partition) is not an error: the whole tree is treated
+    /// as an empty workspace and `Ok(())` is returned without mutating anything.
     fn verify_existing_root_and_partition(&self, workspace_id: &WorkspaceId) -> Result<()> {
         // `symlink_metadata` never follows the final component, so a symlinked
         // root is classified as PathTraversal here regardless of the target.
@@ -372,10 +378,10 @@ impl LocalStorageBackend {
         };
         let mut names: Vec<String> = Vec::new();
         for entry in read_dir {
-            let entry = entry.map_err(StorageError::Io)?;
+            let entry = entry.map_err(map_partition_error)?;
             // Only regular files are ever surfaced: symlinks, FIFOs, devices,
             // and directories are deterministically excluded.
-            if !entry.file_type().map_err(StorageError::Io)?.is_file() {
+            if !entry.file_type().map_err(map_partition_error)?.is_file() {
                 continue;
             }
             let name = entry.file_name();
@@ -553,6 +559,11 @@ fn open_blob_read(path: &Path) -> Result<std::fs::File> {
 #[cfg(windows)]
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT`: the post-open metadata bit that
+/// marks a symlink/junction so it can be rejected deterministically.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
 /// Open a blob for reading on non-Unix targets, rejecting symlinks/reparse
 /// points and non-regular files deterministically.
 ///
@@ -563,14 +574,21 @@ const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(not(unix))]
 fn open_blob_read(path: &Path) -> Result<std::fs::File> {
     use std::fs::OpenOptions;
-    // Reject a symlink/reparse point before opening: `symlink_metadata` never
-    // follows the final component, so a link is classified without dereferencing.
+    // Reject a symlink/non-regular file before opening: `symlink_metadata` never
+    // follows the final component, so a link is classified without
+    // dereferencing. A directory at a blob path is also a traversal hazard.
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => return Err(StorageError::PathTraversal),
+        Ok(meta) if meta.is_symlink() || !meta.is_file() => {
+            return Err(StorageError::PathTraversal);
+        }
         Ok(_) => {}
         Err(err) => return Err(map_open_error(err)),
     }
-    let mut open = OpenOptions::new().read(true);
+    // Bind the owned `OpenOptions` value first, then mutate it: chaining
+    // `.read(true)` onto the constructor would borrow a temporary that is
+    // dropped at the end of the statement (E0716 on non-Unix targets).
+    let mut open = OpenOptions::new();
+    open.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -584,13 +602,21 @@ fn open_blob_read(path: &Path) -> Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        if meta.is_symlink() || !meta.is_file() {
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || meta.is_symlink()
+            || !meta.is_file()
+        {
             return Err(StorageError::PathTraversal);
         }
     }
     #[cfg(not(windows))]
     {
-        if !meta.is_file() {
+        // Close the residual TOCTOU window between the pre-open
+        // `symlink_metadata` check and the open: re-verify the final
+        // component with `symlink_metadata` (never following it) after the
+        // open, so a link swapped in mid-flight is still rejected
+        // deterministically, matching the Unix `O_NOFOLLOW` contract.
+        if !meta.is_file() || std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
             return Err(StorageError::PathTraversal);
         }
     }

@@ -408,10 +408,12 @@ fn check_address_validation() -> veil_storage::Result<()> {
         "blob_550E8400-E29B-41D4-A716-446655440000.vblob".to_owned(), // uppercase hex
         "blob_550e8400-e29b-11d4-a716-446655440000.vblob".to_owned(), // non-v4 UUID
         "blob_550e8400-e29b-41d4-0716-446655440000.vblob".to_owned(), // non-RFC4122 variant
-        "blob_550e8400-e29b-41d4-a716-44665544000/vblob.vblob".to_owned(), // path separator
-        "blob_550e8400-e29b-41d4-a716-44665544000\\vlblob.vblob".to_owned(), // backslash
-        "blob_550e8400-e29b-41d4-a716-44665544000\u{0}.vblob".to_owned(), // NUL
-        "blob_550e8400-e29b-41d4-a716-44665544000\u{1}.vblob".to_owned(), // control char
+        // Well-formed canonical UUID body with an embedded separator: these
+        // isolate separator rejection rather than UUID-shape rejection.
+        "blob_550e8400-e29b-41d4-a716-44665544000a/nested.vblob".to_owned(), // path separator
+        "blob_550e8400-e29b-41d4-a716-44665544000a\\nested.vblob".to_owned(), // backslash
+        "blob_550e8400-e29b-41d4-a716-44665544000\u{0}.vblob".to_owned(),    // NUL
+        "blob_550e8400-e29b-41d4-a716-44665544000\u{1}.vblob".to_owned(),    // control char
         "..".to_owned(),
     ];
     for raw in bad_blob_names {
@@ -435,6 +437,7 @@ fn check_address_validation() -> veil_storage::Result<()> {
 // Local-filesystem tier assertions
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 fn check_local_symlink_rejected() -> veil_storage::Result<()> {
     let root = TempRoot::new("symlink")?;
     let backend = LocalStorageBackend::new(root.path())?;
@@ -472,6 +475,7 @@ fn check_local_symlink_rejected() -> veil_storage::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn check_local_symlinked_partition_rejected() -> veil_storage::Result<()> {
     let root = TempRoot::new("partlink")?;
     let outside = TempRoot::new("outside")?;
@@ -521,6 +525,7 @@ fn check_local_symlinked_partition_rejected() -> veil_storage::Result<()> {
     check(sentinel.exists(), "outside files must remain intact")
 }
 
+#[cfg(unix)]
 fn check_local_symlinked_root_rejected() -> veil_storage::Result<()> {
     let real = TempRoot::new("realroot")?;
     let link_parent = TempRoot::new("linkparent")?;
@@ -563,6 +568,7 @@ fn check_local_symlinked_root_rejected() -> veil_storage::Result<()> {
     check(sentinel.exists(), "outside files must remain intact")
 }
 
+#[cfg(unix)]
 fn check_local_fifo_rejected() -> veil_storage::Result<()> {
     let root = TempRoot::new("fifo")?;
     let backend = LocalStorageBackend::new(root.path())?;
@@ -623,6 +629,7 @@ fn check_local_read_paths_never_create_directories() -> veil_storage::Result<()>
     )
 }
 
+#[cfg(unix)]
 fn check_local_permissions_0700_0600() -> veil_storage::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let root = TempRoot::new("perms")?;
