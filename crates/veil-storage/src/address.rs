@@ -90,7 +90,7 @@ impl FromStr for BlobAddress {
         // validated components; any additional separator inside either
         // component is rejected by the component parsers.
         let Some((workspace, blob)) = raw.split_once('/') else {
-            return Err(StorageError::invalid_root(
+            return Err(StorageError::InvalidBlobName(
                 "missing workspace/blob separator",
             ));
         };
@@ -183,6 +183,18 @@ mod tests {
         assert_eq!(parsed.blob_id().as_str(), valid_blob());
 
         assert!("no-separator".parse::<BlobAddress>().is_err());
+        match "no-separator".parse::<BlobAddress>() {
+            Err(StorageError::InvalidBlobName(_)) => {}
+            Err(other) => {
+                let rendered = format!("{other:?}");
+                return Err(StorageError::Io(std::io::Error::other(rendered)));
+            }
+            Ok(_) => {
+                return Err(StorageError::Io(std::io::Error::other(
+                    "unexpectedly parsed",
+                )))
+            }
+        }
         assert!("ws-1/blob_550E8400-e29b-41d4-a716-446655440000.vblob.vblob"
             .parse::<BlobAddress>()
             .is_err());

@@ -1,17 +1,15 @@
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use veil_core::WorkspaceId;
 use veil_crypto::blob_stream::OpaqueBlobName;
 
 use crate::backend::{StorageBackend, WriteCondition};
-use crate::bounds::{map_bound_exceeded, ResponseBounds};
+use crate::bounds::ResponseBounds;
 use crate::error::{Result, StorageError};
 
 use crate::address::BlobAddress;
 
-#[cfg(unix)]
-use std::fs::{DirBuilder, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
@@ -23,6 +21,20 @@ const DIR_MODE: u32 = 0o700;
 /// Permission mode for staged/published blob files.
 #[cfg(unix)]
 const FILE_MODE: u32 = 0o600;
+
+/// Directory mode applied atomically at create time. Unix applies the exact
+/// `0o700` mode via `DirBuilderExt::mode`; other platforms fall back to the
+/// default secure mode.
+fn dir_mode() -> u32 {
+    #[cfg(unix)]
+    {
+        DIR_MODE
+    }
+    #[cfg(not(unix))]
+    {
+        0o700
+    }
+}
 
 /// Raw `EEXIST` errno (kept here so the crate needs no extra libc surface).
 #[cfg(unix)]
@@ -42,6 +54,29 @@ fn enotdir_errno() -> i32 {
     libc::ENOTDIR
 }
 
+/// Raw `EISDIR` errno.
+#[cfg(unix)]
+fn eisdir_errno() -> i32 {
+    libc::EISDIR
+}
+
+/// Whether an I/O error carries one of the errno codes that deterministically
+/// signals a path-traversal hazard (`ELOOP`/`ENOTDIR`/`EISDIR`).
+fn is_path_traversal_errno(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            err.raw_os_error(),
+            Some(code) if code == eloop_errno() || code == enotdir_errno() || code == eisdir_errno()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 /// `O_NOFOLLOW` open flag: fail the open if the final component is a symlink.
 #[cfg(unix)]
 const NOFOLLOW: i32 = libc::O_NOFOLLOW;
@@ -53,7 +88,7 @@ const NONBLOCK: i32 = libc::O_NONBLOCK;
 /// A blind local-filesystem storage backend.
 ///
 /// On-disk layout is strictly opaque: `<root>/<opaque-workspace-partition>/
-/// <blob_<uuid-v4>.vlblob>`. No plaintext filename, folder path, or MIME hint
+/// <blob_<uuid-v4>.vblob>`. No plaintext filename, folder path, or MIME hint
 /// ever appears in a storage path or error string.
 ///
 /// Writes are atomic: `WriteCondition::IfNotExists` stages to a `0o600`
@@ -122,18 +157,58 @@ impl LocalStorageBackend {
         self.root.join(opaque_partition_name(workspace_id))
     }
 
+    /// Non-mutating ancestor check for read paths: verify the backend root and
+    /// the workspace partition are real directories, rejecting symlinked roots
+    /// and partitions deterministically without ever creating anything.
+    ///
+    /// # Errors
+    ///
+    /// - [`StorageError::PathTraversal`] when the root or partition exists but
+    ///   is a symlink or non-directory.
+    /// - [`StorageError::NotFound`] when the root does not exist yet.
+    fn verify_existing_root_and_partition(&self, workspace_id: &WorkspaceId) -> Result<()> {
+        // `symlink_metadata` never follows the final component, so a symlinked
+        // root is classified as PathTraversal here regardless of the target.
+        let root_missing = match std::fs::symlink_metadata(&self.root) {
+            Ok(meta) if meta.is_dir() => false,
+            Ok(_) => return Err(StorageError::PathTraversal),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(err) => return Err(map_partition_error(err)),
+        };
+        if root_missing {
+            // A missing root means the whole tree is absent: read/exists/list
+            // paths treat this as an empty workspace and never create anything.
+            return Ok(());
+        }
+
+        // A symlinked or non-directory partition is rejected deterministically
+        // without following it; a missing partition is an empty workspace.
+        let dir = self.partition_path(workspace_id);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err(StorageError::PathTraversal),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(map_partition_error(err)),
+        }
+    }
+
     /// Ensure the workspace partition directory exists with atomic 0o700 mode.
     ///
     /// Concurrent creators are idempotent: a racing `EEXIST` (or an
     /// `ErrorKind::AlreadyExists` mapping) is treated as success after
-    /// re-verifying the path is a real directory.
+    /// re-verifying the path is a real directory. Returns the verified
+    /// partition directory so callers never re-resolve it (closing the
+    /// resolve/create TOCTOU window).
     ///
     /// # Errors
     ///
-    /// - [`StorageError::PathTraversal`] when the partition path exists but is
-    ///   a symlink or non-directory (deterministic rejection).
+    /// - [`StorageError::PathTraversal`] when the root or partition path
+    ///   exists but is a symlink or non-directory (deterministic rejection).
     /// - [`StorageError::Io`] on other filesystem failures.
-    fn ensure_partition(&self, workspace_id: &WorkspaceId) -> Result<()> {
+    fn ensure_partition(&self, workspace_id: &WorkspaceId) -> Result<PathBuf> {
+        // Verify the root first: a symlinked or non-directory root must be
+        // rejected before any partition path is touched.
+        ensure_root_dir(&self.root)?;
         let dir = resolve_partition_dir(&self.root, workspace_id)?;
         match std::fs::symlink_metadata(&dir) {
             Ok(meta) => {
@@ -142,25 +217,22 @@ impl LocalStorageBackend {
                     // deterministically rather than following it.
                     return Err(StorageError::PathTraversal);
                 }
-                Ok(())
+                Ok(dir)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // Create the root first (0o700, atomic) so the partition create
-                // never races on a missing ancestor. `create_dir_all` on a
-                // pre-existing root is a no-op success.
-                ensure_root_dir(&self.root)?;
-                match DirBuilder::new().mode(DIR_MODE).create(&dir) {
-                    Ok(()) => Ok(()),
+                match create_root(&dir, dir_mode()) {
+                    Ok(()) => Ok(dir),
                     Err(err) if is_eexist(&err) => {
                         // A concurrent writer created the partition first:
                         // idempotent success. Re-verify it is a real directory
                         // (never a symlink) before accepting.
-                        self.verify_partition_dir(&dir)
+                        self.verify_partition_dir(&dir)?;
+                        Ok(dir)
                     }
                     Err(err) => Err(map_partition_error(err)),
                 }
             }
-            Err(err) => Err(err.into()),
+            Err(err) => Err(map_partition_error(err)),
         }
     }
 
@@ -189,9 +261,10 @@ impl LocalStorageBackend {
         data: &[u8],
     ) -> Result<()> {
         self.bounds.check_total(data.len())?;
-        self.ensure_partition(addr.workspace_id())?;
-        let dir = resolve_partition_dir(&self.root, addr.workspace_id())?;
-        let final_path = self.blob_path(addr);
+        // Reuse the verified partition directory from the (root-verifying)
+        // create path instead of resolving it a second time.
+        let dir = self.ensure_partition(addr.workspace_id())?;
+        let final_path = dir.join(addr.blob_id().as_str());
 
         // Stage to a unique, CSPRNG-named temp file, then publish. The temp
         // name is always random (fail closed on CSPRNG failure) so staging
@@ -228,19 +301,31 @@ impl LocalStorageBackend {
     }
 
     /// Read a blob as a bounded, regular-file-only stream.
+    ///
+    /// The non-mutating ancestor check runs first (rejecting symlinked roots
+    /// and partitions), then the file is opened with `O_NOFOLLOW | O_NONBLOCK`
+    /// and the declared size is pre-checked against the body cap before any
+    /// allocation.
     fn get_blob_impl(&self, addr: &BlobAddress) -> Result<Vec<u8>> {
+        self.verify_existing_root_and_partition(addr.workspace_id())?;
         let path = self.blob_path(addr);
         let mut file = open_blob_read(&path)?;
+        // Pre-check the on-disk size before allocating, so an oversized file
+        // fails closed without buffering. The bounded reader still catches
+        // concurrent growth past the cap.
+        let meta = file.metadata()?;
+        self.bounds.check_content_length(meta.len())?;
         let mut buf = Vec::new();
         let mut reader = self.bounds.take_body(&mut file);
         match reader.read_to_end(&mut buf) {
             Ok(_) => Ok(buf),
-            Err(err) => map_bound_exceeded(err, self.bounds.max_body_bytes()),
+            Err(err) => reader.map_io_error(err, self.bounds.max_body_bytes()),
         }
     }
 
     /// Check blob existence without ever mutating the tree.
     fn blob_exists_impl(&self, addr: &BlobAddress) -> Result<bool> {
+        self.verify_existing_root_and_partition(addr.workspace_id())?;
         let path = self.blob_path(addr);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -257,22 +342,24 @@ impl LocalStorageBackend {
 
     /// Delete a blob without ever creating directories.
     fn delete_blob_impl(&self, addr: &BlobAddress) -> Result<()> {
+        self.verify_existing_root_and_partition(addr.workspace_id())?;
         let path = self.blob_path(addr);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) => {
                 if !meta.is_file() {
                     return Err(StorageError::PathTraversal);
                 }
-                std::fs::remove_file(&path).map_err(|err| err.into())
+                std::fs::remove_file(&path).map_err(map_delete_error)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(StorageError::NotFound),
-            Err(err) => Err(err.into()),
+            Err(err) => Err(map_partition_error(err)),
         }
     }
 
     /// List the opaque blob names of a workspace partition. Never creates the
     /// partition directory.
     fn list_blobs_impl(&self, workspace_id: &WorkspaceId) -> Result<Vec<OpaqueBlobName>> {
+        self.verify_existing_root_and_partition(workspace_id)?;
         let dir = resolve_partition_dir(&self.root, workspace_id)?;
         let read_dir = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
@@ -354,8 +441,8 @@ impl StorageBackend for LocalStorageBackend {
     }
 }
 
-/// Opaque on-disk partition name for a workspace id: the canonical hex of the
-/// id, never a plaintext folder name.
+/// Opaque on-disk partition name for a workspace id: a fixed `ws_` prefix plus
+/// the canonical hex of the id, never a plaintext folder name.
 fn opaque_partition_name(workspace_id: &WorkspaceId) -> String {
     format!("ws_{}", workspace_id.as_str())
 }
@@ -374,9 +461,10 @@ fn resolve_partition_dir(root: &Path, workspace_id: &WorkspaceId) -> Result<Path
     }
 }
 
-/// Write `data` to a fresh `0o600` temp file and `sync_all()` it.
+/// Write `data` to a fresh temp file and `sync_all()` it.
 #[cfg(unix)]
 fn write_temp_file(temp_path: &Path, data: &[u8]) -> Result<()> {
+    use std::fs::OpenOptions;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -390,33 +478,36 @@ fn write_temp_file(temp_path: &Path, data: &[u8]) -> Result<()> {
 
 #[cfg(not(unix))]
 fn write_temp_file(temp_path: &Path, data: &[u8]) -> Result<()> {
-    std::fs::write(temp_path, data)?;
+    use std::fs::OpenOptions;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temp_path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
     Ok(())
 }
 
-/// Open a blob for reading with `O_NOFOLLOW | O_NONBLOCK`, verifying the target
-/// is a regular file. Symlinks/FIFOs/devices map to `PathTraversal`.
+/// Open a blob for reading, verifying the target is a regular file.
+///
+/// On Unix the open itself is the only check: `O_NOFOLLOW | O_NONBLOCK` makes
+/// symlinks/FIFOs/devices fail deterministically at open time (no TOCTOU
+/// pre-open `symlink_metadata` race), and the post-open `fstat` confirms a
+/// regular file. `ELOOP`/`ENOTDIR`/`EISDIR` map to `PathTraversal`; a missing
+/// file maps to `NotFound`.
 #[cfg(unix)]
 fn open_blob_read(path: &Path) -> Result<std::fs::File> {
-    // `symlink_metadata` first so a symlink/FIFO at the path is rejected
-    // deterministically even before the open flags are applied.
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.is_file() {
-                return Err(StorageError::PathTraversal);
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(StorageError::NotFound);
-        }
-        Err(err) => return Err(err.into()),
-    }
-    let file = OpenOptions::new()
+    use std::fs::OpenOptions;
+    let file = match OpenOptions::new()
         .read(true)
         .custom_flags(NOFOLLOW | NONBLOCK)
-        .open(path)?;
-    // Re-verify post-open that the descriptor refers to a regular file (guards
-    // against a swap between the metadata check and the open).
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) => return Err(map_open_error(err)),
+    };
+    // Verify post-open that the descriptor refers to a regular file (guards
+    // against a swap between the open and the fstat).
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(StorageError::PathTraversal);
@@ -426,10 +517,27 @@ fn open_blob_read(path: &Path) -> Result<std::fs::File> {
 
 #[cfg(not(unix))]
 fn open_blob_read(path: &Path) -> Result<std::fs::File> {
-    std::fs::File::open(path).map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => StorageError::NotFound,
-        _ => StorageError::Io(err),
-    })
+    use std::fs::OpenOptions;
+    let file = match OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(err) => return Err(map_open_error(err)),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(StorageError::PathTraversal);
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn create_root(root: &Path, mode: u32) -> std::io::Result<()> {
+    use std::fs::DirBuilder;
+    DirBuilder::new().mode(mode).create(root)
+}
+
+#[cfg(not(unix))]
+fn create_root(root: &Path, _mode: u32) -> std::io::Result<()> {
+    std::fs::create_dir(root)
 }
 
 /// Create the backend root directory atomically with 0o700 mode.
@@ -444,6 +552,7 @@ fn open_blob_read(path: &Path) -> Result<std::fs::File> {
 ///   symlink or non-directory.
 /// - [`StorageError::Io`] on other filesystem failures.
 fn ensure_root_dir(root: &Path) -> Result<()> {
+    let root_mode = dir_mode();
     match std::fs::symlink_metadata(root) {
         Ok(meta) => {
             if !meta.is_dir() {
@@ -452,7 +561,7 @@ fn ensure_root_dir(root: &Path) -> Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            match DirBuilder::new().mode(DIR_MODE).create(root) {
+            match create_root(root, root_mode) {
                 Ok(()) => Ok(()),
                 Err(err) if is_eexist(&err) => verify_root_dir(root),
                 Err(err) => Err(map_partition_error(err)),
@@ -482,10 +591,37 @@ fn map_partition_error(err: std::io::Error) -> StorageError {
     }
 }
 
+/// Map a blob-file open/delete error: a missing file is `NotFound`;
+/// `ELOOP`/`ENOTDIR`/`EISDIR` are deterministic `PathTraversal` hazards.
+fn map_open_error(err: std::io::Error) -> StorageError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => StorageError::NotFound,
+        _ if is_path_traversal_errno(&err) => StorageError::PathTraversal,
+        _ => StorageError::Io(err),
+    }
+}
+
+/// Map a blob-file delete error with the same classification as [`map_open_error`].
+#[cfg(unix)]
+fn map_delete_error(err: std::io::Error) -> StorageError {
+    map_open_error(err)
+}
+
 /// Whether an I/O error represents a raw `EEXIST` collision (a racing creator
-/// already produced the path).
+/// already produced the path). Cross-platform: the portable `AlreadyExists`
+/// kind is checked first, with the raw errno as a Unix refinement.
 fn is_eexist(err: &std::io::Error) -> bool {
-    err.raw_os_error() == Some(eexist_errno())
+    if err.kind() == ErrorKind::AlreadyExists {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(eexist_errno())
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// Unique, CSPRNG-named staging path inside the target partition directory.

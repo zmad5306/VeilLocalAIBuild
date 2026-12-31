@@ -191,6 +191,24 @@ impl<R: Read> BoundedReader<R> {
     pub fn exceeded(&self) -> bool {
         self.exceeded
     }
+
+    /// Convert an I/O error produced while reading through this wrapper into
+    /// the typed [`StorageError`].
+    ///
+    /// Only errors raised by the wrapper's own cap logic (while `exceeded()`
+    /// is `true`) map to [`StorageError::BoundsExceeded`]; genuine underlying
+    /// I/O errors (e.g. permission failures, transport errors) are preserved
+    /// as [`StorageError::Io`] so callers never misclassify real failures.
+    pub fn map_io_error<T>(self, err: io::Error, limit: usize) -> Result<T> {
+        if self.exceeded {
+            Err(StorageError::BoundsExceeded {
+                kind: BoundsKind::BodyLength,
+                limit,
+            })
+        } else {
+            Err(StorageError::Io(err))
+        }
+    }
 }
 
 impl<R: Read> Read for BoundedReader<R> {
@@ -203,7 +221,9 @@ impl<R: Read> Read for BoundedReader<R> {
         }
         // `take(limit + 1)`: allow reading one byte past the cap so an
         // oversized source is detected, but never buffer more than the cap.
-        let cap = buf.len().min(self.remaining + 1);
+        // Saturating arithmetic keeps this overflow-free even when
+        // `max_body_bytes` is `usize::MAX`.
+        let cap = buf.len().min(self.remaining.saturating_add(1));
         let read = self.inner.by_ref().take(cap as u64).read(buf)?;
         if read == 0 {
             // Source exhausted.
@@ -225,37 +245,17 @@ fn bound_exceeded_error() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "response bounds exceeded")
 }
 
-/// Convert an I/O error produced by a [`BoundedReader`] back into the typed
-/// [`StorageError::BoundsExceeded`] variant.
-///
-/// The error is asserted to be an I/O error (the only kind a `Read` can
-/// surface) and the limit is asserted positive in debug builds, so call sites
-/// cannot silently pass a mismatched bound.
-///
-/// # Errors
-///
-/// Always returns [`StorageError::BoundsExceeded`] with
-/// [`BoundsKind::BodyLength`] and the configured limit.
-pub fn map_bound_exceeded<T>(err: io::Error, limit: usize) -> Result<T> {
-    debug_assert!(
-        matches!(
-            err.kind(),
-            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-        ),
-        "bounded reader errors must be I/O errors"
-    );
-    debug_assert!(limit > 0, "bounds limit must be positive");
-    Err(StorageError::BoundsExceeded {
-        kind: BoundsKind::BodyLength,
-        limit,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
     use super::*;
+    use crate::error::StorageError;
+
+    /// Test-local failure signal (the workspace lint policy denies `panic!`).
+    fn contract_fail(msg: &str) -> StorageError {
+        StorageError::Io(std::io::Error::other(msg))
+    }
 
     fn bounds(max_body: usize) -> ResponseBounds {
         match ResponseBounds::new(4, 16, max_body) {
@@ -388,5 +388,56 @@ mod tests {
         assert!(b
             .check_content_length(DEFAULT_MAX_BODY_BYTES as u64 + 1)
             .is_err());
+    }
+
+    /// A body cap of `usize::MAX` must not overflow the `remaining + 1`
+    /// accounting in `BoundedReader::read`, and must never emit a premature
+    /// EOF or spurious bounds error.
+    #[test]
+    fn max_body_cap_does_not_overflow() -> Result<()> {
+        let b = match ResponseBounds::new(4, 16, usize::MAX) {
+            Ok(b) => b,
+            Err(_) => unreachable!("non-zero caps are always accepted"),
+        };
+        let mut reader = b.take_body(Cursor::new(vec![7u8; 64]));
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out)?;
+        if out.len() != 64 {
+            return Err(contract_fail("usize::MAX cap must read the full stream"));
+        }
+        if reader.exceeded() {
+            return Err(contract_fail("usize::MAX cap must never trip"));
+        }
+        Ok(())
+    }
+
+    /// A genuine underlying I/O error surfaced through a bounded reader must be
+    /// preserved as [`StorageError::Io`] — never misclassified as
+    /// [`StorageError::BoundsExceeded`] — and must not panic.
+    #[test]
+    fn genuine_io_error_is_preserved_not_misclassified() -> Result<()> {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ))
+            }
+        }
+        let b = bounds(16);
+        let mut reader = b.take_body(FailingReader);
+        let err = match reader.read(&mut [0u8; 4]) {
+            Ok(_) => return Err(contract_fail("failing reader must error")),
+            Err(e) => e,
+        };
+        // Map through the reader's own error classifier: a genuine I/O failure
+        // must stay `StorageError::Io`, never become `BoundsExceeded`.
+        let mapped: Result<()> = reader.map_io_error(err, b.max_body_bytes());
+        match mapped {
+            Err(StorageError::Io(_)) => Ok(()),
+            Err(_) => Err(contract_fail("genuine io error was misclassified")),
+            Ok(()) => Err(contract_fail("bounded read must fail")),
+        }
     }
 }

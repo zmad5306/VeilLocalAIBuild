@@ -15,7 +15,6 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 /// `Debug`/`Clone`/`PartialEq`/`Eq` are hand-written so the `Io` variant
 /// compares/clones by `io::ErrorKind` only (never raw payloads), keeping
 /// equality cheap and leak-free.
-#[derive(Debug)]
 pub enum StorageError {
     /// A conditional write (`WriteCondition::IfNotExists`) found the blob
     /// already present; existing blobs are never silently overwritten.
@@ -126,6 +125,30 @@ impl PartialEq for StorageError {
 
 impl Eq for StorageError {}
 
+impl fmt::Debug for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyExists => f.write_str("StorageError::AlreadyExists"),
+            Self::NotFound => f.write_str("StorageError::NotFound"),
+            Self::PathTraversal => f.write_str("StorageError::PathTraversal"),
+            Self::BoundsExceeded { kind, limit } => {
+                write!(
+                    f,
+                    "StorageError::BoundsExceeded {{ kind: {kind:?}, limit: {limit} }}"
+                )
+            }
+            Self::InvalidBlobName(reason) => {
+                write!(f, "StorageError::InvalidBlobName({reason:?})")
+            }
+            Self::InvalidId(_) => f.write_str("StorageError::InvalidId(..)"),
+            Self::InvalidRoot(reason) => write!(f, "StorageError::InvalidRoot({reason:?})"),
+            // Zero-leak redaction: render only the error kind, never the raw
+            // payload (which may embed filesystem paths or other sensitive text).
+            Self::Io(err) => write!(f, "StorageError::Io({:?})", err.kind()),
+        }
+    }
+}
+
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -151,7 +174,10 @@ impl std::error::Error for StorageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidId(err) => Some(err),
-            Self::Io(err) => Some(err),
+            // The raw `io::Error` payload is deliberately never exposed as a
+            // source: its message may embed filesystem paths or other sensitive
+            // text. Only the kind is surfaced via `Display`/`Debug`.
+            Self::Io(_) => None,
             _ => None,
         }
     }
@@ -175,7 +201,11 @@ impl From<veil_crypto::CryptoError> for StorageError {
         match err {
             CryptoError::InvalidBlobName(reason) => Self::InvalidBlobName(reason),
             CryptoError::InvalidId(id_err) => Self::InvalidId(id_err),
-            _ => Self::InvalidBlobName("opaque blob name rejected by veil-crypto"),
+            CryptoError::RngFailure => Self::Io(std::io::Error::other("os csprng unavailable")),
+            // Every other crypto failure is an internal/structural condition,
+            // never an input-validation problem: surface it as a redacted I/O
+            // error rather than misclassifying it as an invalid blob name.
+            other => Self::Io(std::io::Error::other(other.to_string())),
         }
     }
 }

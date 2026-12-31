@@ -76,6 +76,26 @@ fn fresh_root(prefix: &str) -> veil_storage::Result<std::path::PathBuf> {
     Ok(root)
 }
 
+/// RAII guard that removes its temp root when dropped, so temp directories
+/// never leak even when an assertion fails mid-test.
+struct TempRoot(std::path::PathBuf);
+
+impl TempRoot {
+    fn new(prefix: &str) -> veil_storage::Result<Self> {
+        Ok(Self(fresh_root(prefix)?))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn opaque_partition(workspace_id: &WorkspaceId) -> String {
     format!("ws_{}", workspace_id.as_str())
 }
@@ -161,6 +181,34 @@ fn check_if_not_exists_duplicate_rejected<B: StorageBackend + Send + Sync + 'sta
     check(
         runtime.block_on(backend.get_blob(&addr))? == b"first",
         "winner payload must remain intact",
+    )
+}
+
+fn check_write_condition_overwrite<B: StorageBackend + Send + Sync + 'static>(
+    factory: &BackendFactory<B>,
+) -> veil_storage::Result<()> {
+    let backend = factory()?;
+    let runtime = rt()?;
+    let addr = address(&random_blob_name()?)?;
+
+    // Overwrite replaces the payload atomically, with no duplicate listing.
+    runtime.block_on(backend.put_blob(&addr, WriteCondition::Overwrite, b"v1"))?;
+    runtime.block_on(backend.put_blob(&addr, WriteCondition::Overwrite, b"v2-longer"))?;
+    check(
+        runtime.block_on(backend.get_blob(&addr))? == b"v2-longer",
+        "overwrite must replace the payload",
+    )?;
+    let listed = runtime.block_on(backend.list_blobs(addr.workspace_id()))?;
+    check(
+        listed.len() == 1 && listed[0] == *addr.blob_id(),
+        "overwrite must not duplicate the listing",
+    )?;
+    // Overwrite of an absent blob behaves like a first write.
+    let absent = address(&random_blob_name()?)?;
+    runtime.block_on(backend.put_blob(&absent, WriteCondition::Overwrite, b"fresh"))?;
+    check(
+        runtime.block_on(backend.get_blob(&absent))? == b"fresh",
+        "overwrite of an absent blob must publish",
     )
 }
 
@@ -362,8 +410,8 @@ fn check_address_validation() -> veil_storage::Result<()> {
         "blob_550e8400-e29b-41d4-0716-446655440000.vblob".to_owned(), // non-RFC4122 variant
         "blob_550e8400-e29b-41d4-a716-44665544000/vblob".to_owned(),  // path separator
         "blob_550e8400-e29b-41d4-a716-44665544000\\vlblob".to_owned(), // backslash
-        "blob_550e8400-e29b-41d4-a716-44665544000\u{0}.vlblob".to_owned(), // NUL
-        "blob_550e8400-e29b-41d4-a716-44665544000\u{1}.vlblob".to_owned(), // control char
+        "blob_550e8400-e29b-41d4-a716-44665544000\u{0}.vblob".to_owned(), // NUL
+        "blob_550e8400-e29b-41d4-a716-44665544000\u{1}.vblob".to_owned(), // control char
         "..".to_owned(),
     ];
     for raw in bad_blob_names {
@@ -420,26 +468,94 @@ fn check_local_symlink_rejected() -> veil_storage::Result<()> {
 }
 
 fn check_local_symlinked_partition_rejected() -> veil_storage::Result<()> {
-    let root = fresh_root("partlink")?;
-    let outside = fresh_root("outside")?;
-    std::fs::create_dir_all(&outside)?;
+    let root = TempRoot::new("partlink")?;
+    let outside = TempRoot::new("outside")?;
+    std::fs::create_dir_all(outside.path())?;
+    // Pre-populate the outside directory so we can prove it stays intact.
+    let sentinel = outside.path().join("sentinel.vblob");
+    std::fs::write(&sentinel, b"outside")?;
 
     let addr = address(&random_blob_name()?)?;
 
     // Pre-create the partition path as a symlink escaping the root.
-    std::fs::create_dir_all(&root)?;
-    std::os::unix::fs::symlink(&outside, root.join(opaque_partition(addr.workspace_id())))?;
+    std::fs::create_dir_all(root.path())?;
+    std::os::unix::fs::symlink(
+        outside.path(),
+        root.path().join(opaque_partition(addr.workspace_id())),
+    )?;
 
-    let backend = LocalStorageBackend::new(&root)?;
+    let backend = LocalStorageBackend::new(root.path())?;
     let runtime = rt()?;
     check(
         runtime.block_on(backend.put_blob(&addr, WriteCondition::IfNotExists, b"x"))
             == Err(StorageError::PathTraversal),
         "write through a symlinked partition must be rejected",
     )?;
-    let _ = std::fs::remove_dir_all(&root);
-    let _ = std::fs::remove_dir_all(&outside);
-    Ok(())
+    check(
+        runtime.block_on(backend.put_blob(&addr, WriteCondition::Overwrite, b"x"))
+            == Err(StorageError::PathTraversal),
+        "overwrite through a symlinked partition must be rejected",
+    )?;
+    check(
+        runtime.block_on(backend.get_blob(&addr)) == Err(StorageError::PathTraversal),
+        "get through a symlinked partition must be rejected",
+    )?;
+    check(
+        runtime.block_on(backend.blob_exists(&addr)) == Err(StorageError::PathTraversal),
+        "exists through a symlinked partition must be rejected",
+    )?;
+    check(
+        runtime.block_on(backend.delete_blob(&addr)) == Err(StorageError::PathTraversal),
+        "delete through a symlinked partition must be rejected",
+    )?;
+    check(
+        runtime.block_on(backend.list_blobs(addr.workspace_id()))
+            == Err(StorageError::PathTraversal),
+        "list through a symlinked partition must be rejected",
+    )?;
+    check(sentinel.exists(), "outside files must remain intact")
+}
+
+fn check_local_symlinked_root_rejected() -> veil_storage::Result<()> {
+    let real = TempRoot::new("realroot")?;
+    let link_parent = TempRoot::new("linkparent")?;
+    // Pre-populate the real root so we can prove files outside the escape
+    // target remain intact.
+    std::fs::create_dir_all(real.path())?;
+    let sentinel = real.path().join("sentinel.vblob");
+    std::fs::write(&sentinel, b"outside")?;
+
+    // Make the backend root itself a symlink escaping to the real directory.
+    let link = link_parent.path().join("rootlink");
+    std::fs::create_dir_all(link_parent.path())?;
+    std::os::unix::fs::symlink(real.path(), &link)?;
+
+    let backend = LocalStorageBackend::new(&link)?;
+    let runtime = rt()?;
+    let addr = address(&random_blob_name()?)?;
+    check(
+        runtime.block_on(backend.put_blob(&addr, WriteCondition::IfNotExists, b"x"))
+            == Err(StorageError::PathTraversal),
+        "write through a symlinked root must be rejected",
+    )?;
+    check(
+        runtime.block_on(backend.get_blob(&addr)) == Err(StorageError::PathTraversal),
+        "get through a symlinked root must be rejected",
+    )?;
+    check(
+        runtime.block_on(backend.blob_exists(&addr)) == Err(StorageError::PathTraversal),
+        "exists through a symlinked root must be rejected",
+    )?;
+    check(
+        runtime.block_on(backend.delete_blob(&addr)) == Err(StorageError::PathTraversal),
+        "delete through a symlinked root must be rejected",
+    )?;
+    check(
+        runtime.block_on(backend.list_blobs(addr.workspace_id()))
+            == Err(StorageError::PathTraversal),
+        "list through a symlinked root must be rejected",
+    )?;
+    check(sentinel.exists(), "outside files must remain intact")
 }
 
 fn check_local_fifo_rejected() -> veil_storage::Result<()> {
@@ -600,6 +716,11 @@ fn conformance_if_not_exists_duplicate_rejected() -> veil_storage::Result<()> {
 }
 
 #[test]
+fn conformance_write_condition_overwrite() -> veil_storage::Result<()> {
+    check_write_condition_overwrite(&local_factory())
+}
+
+#[test]
 fn conformance_concurrent_duplicate_if_not_exists() -> veil_storage::Result<()> {
     check_concurrent_duplicate_if_not_exists(&shared_root_factory())
 }
@@ -639,6 +760,12 @@ fn local_conformance_symlink_rejected() -> veil_storage::Result<()> {
 #[test]
 fn local_conformance_symlinked_partition_rejected() -> veil_storage::Result<()> {
     check_local_symlinked_partition_rejected()
+}
+
+#[cfg(unix)]
+#[test]
+fn local_conformance_symlinked_root_rejected() -> veil_storage::Result<()> {
+    check_local_symlinked_root_rejected()
 }
 
 #[cfg(unix)]
