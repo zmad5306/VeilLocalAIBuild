@@ -12,3 +12,5 @@ dist/
 # Editor / OS scratch files.
 *.swp
 .DS_Store
+
+/target/
