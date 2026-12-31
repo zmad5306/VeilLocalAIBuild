@@ -263,17 +263,13 @@ pub struct FileEntry {
 impl Drop for FileEntry {
     fn drop(&mut self) {
         // Zeroize every plaintext attribute key and value on drop (mirrors
-        // `DocumentMetadata` in `blob_stream`). Draining the map drops the
-        // old (all-zeroed) strings; the taken strings are scrubbed in place.
-        let taken = std::mem::take(&mut self.attributes);
-        self.attributes = taken
-            .into_iter()
-            .map(|(mut k, mut v)| {
-                k.zeroize();
-                v.zeroize();
-                (k, v)
-            })
-            .collect();
+        // `DocumentMetadata` in `blob_stream`). Taking ownership of the map
+        // scrubs both keys and values in place before dropping them without
+        // re-collecting into a new `BTreeMap`.
+        for (mut k, mut v) in std::mem::take(&mut self.attributes) {
+            k.zeroize();
+            v.zeroize();
+        }
     }
 }
 
@@ -338,8 +334,8 @@ impl WorkspaceManifest {
                 &folder.name,
                 MAX_FOLDER_NAME_LEN,
                 "folder name",
-                false,
-                false,
+                EmptyPolicy::RejectEmpty,
+                SeparatorPolicy::RejectPathSeparators,
             )?;
             if folder.name == "." || folder.name == ".." {
                 return Err(CryptoError::InvalidManifest("degenerate folder name"));
@@ -427,8 +423,20 @@ impl WorkspaceManifest {
             for (k, v) in &file.attributes {
                 // Attribute keys must reject path separators; attribute values
                 // legitimately carry `/` (e.g. share refs) and must not.
-                validate_plain_text(k, MAX_ATTR_KEY_LEN, "attribute key", false, true)?;
-                validate_plain_text(v, MAX_ATTR_VAL_LEN, "attribute value", true, false)?;
+                validate_plain_text(
+                    k,
+                    MAX_ATTR_KEY_LEN,
+                    "attribute key",
+                    EmptyPolicy::RejectEmpty,
+                    SeparatorPolicy::RejectPathSeparators,
+                )?;
+                validate_plain_text(
+                    v,
+                    MAX_ATTR_VAL_LEN,
+                    "attribute value",
+                    EmptyPolicy::AllowEmpty,
+                    SeparatorPolicy::AllowPathSeparators,
+                )?;
             }
         }
 
@@ -436,14 +444,28 @@ impl WorkspaceManifest {
     }
 }
 
+/// Policy controlling whether an empty string is accepted by [`validate_plain_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyPolicy {
+    RejectEmpty,
+    AllowEmpty,
+}
+
+/// Policy controlling whether `/` and `\` path separators are rejected by [`validate_plain_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeparatorPolicy {
+    RejectPathSeparators,
+    AllowPathSeparators,
+}
+
 fn validate_plain_text(
     value: &str,
     max_len: usize,
     field: &'static str,
-    allow_empty: bool,
-    reject_path_separators: bool,
+    empty_policy: EmptyPolicy,
+    separator_policy: SeparatorPolicy,
 ) -> Result<()> {
-    if !allow_empty && value.is_empty() {
+    if empty_policy == EmptyPolicy::RejectEmpty && value.is_empty() {
         return Err(CryptoError::InvalidManifest(field));
     }
     if value.len() > max_len {
@@ -457,7 +479,9 @@ fn validate_plain_text(
             "control or invisible/bidi character in manifest field",
         ));
     }
-    if reject_path_separators && (value.contains('/') || value.contains('\\')) {
+    if separator_policy == SeparatorPolicy::RejectPathSeparators
+        && (value.contains('/') || value.contains('\\'))
+    {
         return Err(CryptoError::InvalidManifest(
             "path separator in manifest field",
         ));
@@ -1108,10 +1132,38 @@ mod tests {
         }
 
         // validate_plain_text enforces the same invisible/bidi rejection.
-        assert!(validate_plain_text("a\u{200B}b", 64, "field", true, false).is_err());
-        assert!(validate_plain_text("a\u{202E}b", 64, "field", true, false).is_err());
-        assert!(validate_plain_text("a\u{2066}b", 64, "field", true, false).is_err());
-        assert!(validate_plain_text("a\u{FEFF}b", 64, "field", true, false).is_err());
+        assert!(validate_plain_text(
+            "a\u{200B}b",
+            64,
+            "field",
+            EmptyPolicy::AllowEmpty,
+            SeparatorPolicy::AllowPathSeparators,
+        )
+        .is_err());
+        assert!(validate_plain_text(
+            "a\u{202E}b",
+            64,
+            "field",
+            EmptyPolicy::AllowEmpty,
+            SeparatorPolicy::AllowPathSeparators,
+        )
+        .is_err());
+        assert!(validate_plain_text(
+            "a\u{2066}b",
+            64,
+            "field",
+            EmptyPolicy::AllowEmpty,
+            SeparatorPolicy::AllowPathSeparators,
+        )
+        .is_err());
+        assert!(validate_plain_text(
+            "a\u{FEFF}b",
+            64,
+            "field",
+            EmptyPolicy::AllowEmpty,
+            SeparatorPolicy::AllowPathSeparators,
+        )
+        .is_err());
         Ok(())
     }
 
@@ -1128,8 +1180,33 @@ mod tests {
                 files: vec![],
             };
             assert!(
-                manifest.validate().is_err(),
+                matches!(
+                    manifest.validate(),
+                    Err(CryptoError::InvalidManifest("degenerate folder name"))
+                ),
                 "accepted degenerate folder name: {name:?}"
+            );
+        }
+
+        // Path separators (`/` and `\`) and traversal names in `FolderEntry::name`
+        // must be rejected so folder display names cannot smuggle paths.
+        for name in ["../escape", "a/b", "dir\\sub"] {
+            let manifest = WorkspaceManifest {
+                folders: vec![FolderEntry {
+                    id: FolderId::new("f1")?,
+                    parent_id: None,
+                    name: name.to_owned(),
+                }],
+                files: vec![],
+            };
+            assert!(
+                matches!(
+                    manifest.validate(),
+                    Err(CryptoError::InvalidManifest(
+                        "path separator in manifest field"
+                    ))
+                ),
+                "accepted folder name with path separator: {name:?}"
             );
         }
 
