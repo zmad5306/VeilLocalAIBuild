@@ -66,9 +66,9 @@ impl std::error::Error for InvalidIdError {}
 /// domain IDs and (via `veil_core::validate`) veil-crypto manifest folder
 /// IDs: an explicit ASCII allowlist `[A-Za-z0-9._:@-]`. This rejects empty,
 /// overlong, ASCII control characters (0x00..=0x1F and 0x7F), all whitespace,
-/// path separators (`/` and `\`), and Unicode Cf/Zl/Zp/Cc characters
-/// (zero-width, bidi-override, BOM) that would enable terminal/log injection
-/// or display spoofing downstream.
+/// path separators (`/` and `\`), degenerate all-dot identifiers (`.`, `..`),
+/// and Unicode Cf/Zl/Zp/Cc characters (zero-width, bidi-override, BOM) that
+/// would enable terminal/log injection or display spoofing downstream.
 pub fn validate(kind: &'static str, raw: &str) -> Result<(), InvalidIdError> {
     if raw.is_empty() {
         return Err(InvalidIdError::new(kind, "empty"));
@@ -81,6 +81,12 @@ pub fn validate(kind: &'static str, raw: &str) -> Result<(), InvalidIdError> {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '@' | '-'))
     {
         return Err(InvalidIdError::new(kind, "invalid-character"));
+    }
+    // Degenerate all-dot identifiers (".", "..", "...") are rejected: they are
+    // latent path-traversal hazards when downstream drivers join IDs into
+    // filesystem-adjacent keys.
+    if raw.chars().all(|c| c == '.') {
+        return Err(InvalidIdError::new(kind, "all-dot-identifier"));
     }
     Ok(())
 }
@@ -118,7 +124,8 @@ macro_rules! domain_id {
             /// # Errors
             ///
             /// Returns [`InvalidIdError`] when the value is empty, overlong,
-            /// contains whitespace, NUL/control characters, or `/`/`\`.
+            /// contains whitespace, NUL/control characters, `/`/`\`, or is a
+            /// degenerate all-dot identifier (`.`, `..`).
             pub fn new(raw: &str) -> Result<Self, InvalidIdError> {
                 Ok(Self(Id::new(stringify!($name), raw)?))
             }
@@ -214,14 +221,33 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_ids_and_round_trips_serde() {
-        for (_, parse) in all_kinds() {
-            let valid = parse("abc-123_XYZ.9");
-            assert!(valid.is_ok(), "rejected valid id");
-            let id = valid.unwrap_or_default();
-            let json = serde_json::to_string(&id).unwrap_or_default();
-            assert!(json.contains("abc-123"));
+    fn accepts_valid_ids_and_round_trips_serde() -> Result<(), InvalidIdError> {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Holder {
+            id: UserId,
         }
+
+        let raw = "abc-123_XYZ.9";
+        let user = UserId::new(raw)?;
+        let json = serde_json::to_string(&user)
+            .map_err(|_| InvalidIdError::new("UserId", "serialize failed"))?;
+        assert!(json.contains("abc-123"));
+        let back: UserId = serde_json::from_str(&json)
+            .map_err(|_| InvalidIdError::new("UserId", "deserialize failed"))?;
+        assert_eq!(back, user);
+
+        let holder = Holder { id: user.clone() };
+        let holder_json = serde_json::to_string(&holder)
+            .map_err(|_| InvalidIdError::new("UserId", "serialize holder failed"))?;
+        let holder_back: Holder = serde_json::from_str(&holder_json)
+            .map_err(|_| InvalidIdError::new("UserId", "deserialize holder failed"))?;
+        assert_eq!(holder_back.id, user);
+
+        for (kind, parse) in all_kinds() {
+            let id = parse(raw)?;
+            assert_eq!(id, raw, "{kind} did not preserve the raw value");
+        }
+        Ok(())
     }
 
     #[test]
@@ -241,6 +267,8 @@ mod tests {
             "zero\u{200b}width",
             "bidi\u{202e}override",
             "bom\u{feff}char",
+            ".",
+            "..",
         ];
         for (_, parse) in all_kinds() {
             for raw in &bad {
@@ -250,27 +278,30 @@ mod tests {
     }
 
     #[test]
-    fn deserialization_rejects_invalid_values() {
+    fn deserialization_rejects_invalid_values() -> Result<(), InvalidIdError> {
         #[derive(serde::Deserialize)]
         struct Holder {
             id: UserId,
         }
-        let good = serde_json::from_str::<Holder>(r#"{"id":"good-id"}"#);
-        assert!(good.is_ok(), "rejected valid deserialization");
-        let holder = match good {
-            Ok(holder) => holder,
-            Err(_) => {
-                unreachable!("valid id must deserialize")
-            }
-        };
+        let holder: Holder = serde_json::from_str(r#"{"id":"good-id"}"#)
+            .map_err(|_| InvalidIdError::new("UserId", "deserialize failed"))?;
         assert_eq!(holder.id.as_str(), "good-id");
-        for raw in ["", "bad/id", "bad\\id", "has space", "zero\u{200b}width"] {
+        for raw in [
+            "",
+            "bad/id",
+            "bad\\id",
+            "has space",
+            "zero\u{200b}width",
+            ".",
+            "..",
+        ] {
             let payload = format!(r#"{{"id":"{raw}"}}"#);
             assert!(
                 serde_json::from_str::<Holder>(&payload).is_err(),
                 "deserialized invalid id {raw:?}"
             );
         }
+        Ok(())
     }
 
     #[test]

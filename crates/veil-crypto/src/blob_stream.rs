@@ -30,7 +30,7 @@ use aes_gcm::Aes256Gcm;
 use chacha20poly1305::ChaCha20Poly1305;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
-use veil_core::{ResourceId, WorkspaceId};
+use veil_core::{ResourceId, WorkspaceId, MAX_ID_LEN};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{CryptoError, Result};
@@ -115,7 +115,13 @@ impl BlobBinding {
 }
 
 /// Encrypted document metadata carried inside the blob header.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Zero-knowledge debug policy: [`DocumentMetadata`] intentionally does NOT
+/// derive `Debug`. The hand-written [`fmt::Debug`] impl below emits only field
+/// names, lengths, and counts — never the plaintext `filename`, `mime_type`,
+/// or identifier values — so logging/debugging can never leak plaintext
+/// metadata (see `docs/architecture/02-cryptography-and-key-lifecycle.md`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct DocumentMetadata {
     /// Original human-readable filename (client-only; never leaves RAM/vault).
     pub filename: String,
@@ -162,6 +168,20 @@ impl Drop for DocumentMetadata {
     }
 }
 
+impl fmt::Debug for DocumentMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocumentMetadata")
+            .field("filename_len", &self.filename.len())
+            .field("mime_type_len", &self.mime_type.len())
+            .field("created_at_ms", &self.created_at_ms)
+            .field("modified_at_ms", &self.modified_at_ms)
+            .field("workspace_id_len", &self.workspace_id.as_str().len())
+            .field("resource_id_len", &self.resource_id.as_str().len())
+            .field("chunk_size", &self.chunk_size)
+            .finish()
+    }
+}
+
 fn validate_header_text(value: &str, max_len: usize, field: &'static str) -> Result<()> {
     if value.len() > max_len {
         return Err(CryptoError::CapExceeded(field));
@@ -179,7 +199,9 @@ pub struct OpaqueBlobName(String);
 const BLOB_NAME_PREFIX: &str = "blob_";
 const BLOB_NAME_SUFFIX: &str = ".vblob";
 const UUID_HYPHENATED_LEN: usize = 36;
-const BLOB_NAME_LEN: usize = BLOB_NAME_PREFIX.len() + UUID_HYPHENATED_LEN + BLOB_NAME_SUFFIX.len();
+/// Canonical length in bytes of `blob_<uuid-v4>.vblob`.
+pub(crate) const BLOB_NAME_LEN: usize =
+    BLOB_NAME_PREFIX.len() + UUID_HYPHENATED_LEN + BLOB_NAME_SUFFIX.len();
 
 impl OpaqueBlobName {
     /// Generate a fresh random canonical `blob_<uuid-v4>.vblob` using fallible
@@ -450,8 +472,8 @@ fn decode_metadata(bytes: &[u8]) -> Result<DocumentMetadata> {
     let mime_type = read_len_prefixed_string(&mut cursor, MAX_MIME_LEN, "mime_type")?;
     let created_at_ms = read_i64_be(&mut cursor)?;
     let modified_at_ms = read_i64_be(&mut cursor)?;
-    let ws_raw = read_len_prefixed_string(&mut cursor, 128, "workspace_id")?;
-    let res_raw = read_len_prefixed_string(&mut cursor, 128, "resource_id")?;
+    let ws_raw = read_len_prefixed_string(&mut cursor, MAX_ID_LEN, "workspace_id")?;
+    let res_raw = read_len_prefixed_string(&mut cursor, MAX_ID_LEN, "resource_id")?;
     let chunk_size = read_u32_be(&mut cursor)?;
     if !cursor.is_empty() {
         return Err(CryptoError::MalformedBlob("trailing bytes in header"));
@@ -904,6 +926,86 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn debug_output_redacts_plaintext_filename_and_mime() -> Result<()> {
+        let meta = sample_metadata("ws-debug", "res-debug", 64)?;
+        let debug = format!("{meta:?}");
+        assert!(
+            !debug.contains("quarterly-report.docx"),
+            "Debug leaked plaintext filename: {debug}"
+        );
+        assert!(
+            !debug.contains("application/vnd.openxmlformats"),
+            "Debug leaked plaintext mime_type: {debug}"
+        );
+        assert!(
+            !debug.contains("ws-debug"),
+            "Debug leaked workspace identifier value: {debug}"
+        );
+        assert!(
+            !debug.contains("res-debug"),
+            "Debug leaked resource identifier value: {debug}"
+        );
+        // Redacted structural metadata is still present for diagnostics.
+        assert!(debug.contains("filename_len"));
+        assert!(debug.contains("mime_type_len"));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_rejects_uppercase_hex_blob_name() {
+        let bad = "blob_550E8400-e29b-41d4-a716-446655440000.vblob";
+        assert!(matches!(
+            OpaqueBlobName::parse(bad),
+            Err(CryptoError::InvalidBlobName(_))
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_non_v4_uuid_blob_name() {
+        let bad = "blob_550e8400-e29b-11d4-a716-446655440000.vblob";
+        assert!(matches!(
+            OpaqueBlobName::parse(bad),
+            Err(CryptoError::InvalidBlobName(_))
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_forward_slash_blob_name() {
+        let bad = "blob_550e8400-e29b-41d4-a716-446655440000/.vblob";
+        assert!(matches!(
+            OpaqueBlobName::parse(bad),
+            Err(CryptoError::InvalidBlobName(_))
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_backslash_blob_name() {
+        let bad = "blob_550e8400-e29b-41d4-a716-446655440000\\.vblob";
+        assert!(matches!(
+            OpaqueBlobName::parse(bad),
+            Err(CryptoError::InvalidBlobName(_))
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_nul_byte_blob_name() {
+        let bad = "blob_550e8400-e29b-41d4-a716-446655440000.vblob\0";
+        assert!(matches!(
+            OpaqueBlobName::parse(bad),
+            Err(CryptoError::InvalidBlobName(_))
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_control_character_blob_name() {
+        let bad = "blob_550e8400-e29b-41d4-a716-446655440000\n.vblob";
+        assert!(matches!(
+            OpaqueBlobName::parse(bad),
+            Err(CryptoError::InvalidBlobName(_))
+        ));
     }
 
     #[test]

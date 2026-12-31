@@ -16,7 +16,7 @@ use std::fmt;
 
 use aes_gcm::aead::{array::Array, Aead, KeyInit, Payload};
 use aes_gcm::Aes256Gcm;
-use veil_core::{ResourceId, WorkspaceId};
+use veil_core::{ResourceId, WorkspaceId, MAX_ID_LEN};
 use zeroize::Zeroizing;
 
 use crate::blob_stream::OpaqueBlobName;
@@ -185,7 +185,11 @@ impl fmt::Display for VirtualPath {
 }
 
 /// Folder node inside a [`WorkspaceManifest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Zero-knowledge debug policy: does NOT derive `Debug`; the hand-written
+/// [`fmt::Debug`] impl emits only field names/lengths, never the plaintext
+/// folder `name`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct FolderEntry {
     /// Unique folder ID within the workspace manifest.
     pub id: FolderId,
@@ -195,8 +199,22 @@ pub struct FolderEntry {
     pub name: String,
 }
 
+impl fmt::Debug for FolderEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FolderEntry")
+            .field("id", &self.id)
+            .field("has_parent", &self.parent_id.is_some())
+            .field("name_len", &self.name.len())
+            .finish()
+    }
+}
+
 /// File entry inside a [`WorkspaceManifest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Zero-knowledge debug policy: does NOT derive `Debug`; the hand-written
+/// [`fmt::Debug`] impl emits only field names/lengths/counts, never the
+/// plaintext virtual `path` or attribute values.
+#[derive(Clone, PartialEq, Eq)]
 pub struct FileEntry {
     /// Opaque document resource identifier.
     pub resource_id: ResourceId,
@@ -210,13 +228,38 @@ pub struct FileEntry {
     pub attributes: BTreeMap<String, String>,
 }
 
+impl fmt::Debug for FileEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileEntry")
+            .field("resource_id", &self.resource_id)
+            .field("opaque_blob_id", &self.opaque_blob_id)
+            .field("has_folder", &self.folder_id.is_some())
+            .field("path_len", &self.path.as_str().len())
+            .field("attributes_count", &self.attributes.len())
+            .finish()
+    }
+}
+
 /// Encrypted client-side folder tree and file directory for a workspace.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Zero-knowledge debug policy: does NOT derive `Debug`; the hand-written
+/// [`fmt::Debug`] impl emits only counts, never plaintext folder names,
+/// virtual paths, or attribute values.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceManifest {
     /// Folder nodes.
     pub folders: Vec<FolderEntry>,
     /// File entries.
     pub files: Vec<FileEntry>,
+}
+
+impl fmt::Debug for WorkspaceManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceManifest")
+            .field("folders_count", &self.folders.len())
+            .field("files_count", &self.files.len())
+            .finish()
+    }
 }
 
 impl WorkspaceManifest {
@@ -242,7 +285,13 @@ impl WorkspaceManifest {
         let mut seen_ids: HashSet<&str> = HashSet::with_capacity(self.folders.len());
         for (idx, folder) in self.folders.iter().enumerate() {
             let _ = FolderId::new(folder.id.as_str())?;
-            validate_plain_text(&folder.name, MAX_FOLDER_NAME_LEN, "folder name", false)?;
+            validate_plain_text(
+                &folder.name,
+                MAX_FOLDER_NAME_LEN,
+                "folder name",
+                false,
+                true,
+            )?;
             if !seen_ids.insert(folder.id.as_str()) {
                 return Err(CryptoError::InvalidManifest("duplicate folder id"));
             }
@@ -324,8 +373,8 @@ impl WorkspaceManifest {
                 return Err(CryptoError::CapExceeded("file attributes count"));
             }
             for (k, v) in &file.attributes {
-                validate_plain_text(k, MAX_ATTR_KEY_LEN, "attribute key", false)?;
-                validate_plain_text(v, MAX_ATTR_VAL_LEN, "attribute value", true)?;
+                validate_plain_text(k, MAX_ATTR_KEY_LEN, "attribute key", false, false)?;
+                validate_plain_text(v, MAX_ATTR_VAL_LEN, "attribute value", true, true)?;
             }
         }
 
@@ -338,6 +387,7 @@ fn validate_plain_text(
     max_len: usize,
     field: &'static str,
     allow_empty: bool,
+    reject_path_separators: bool,
 ) -> Result<()> {
     if !allow_empty && value.is_empty() {
         return Err(CryptoError::InvalidManifest(field));
@@ -350,9 +400,9 @@ fn validate_plain_text(
             "control character in manifest",
         ));
     }
-    if field == "folder name" && (value.contains('/') || value.contains('\\')) {
+    if reject_path_separators && (value.contains('/') || value.contains('\\')) {
         return Err(CryptoError::InvalidManifest(
-            "path separator in folder name",
+            "path separator in manifest field",
         ));
     }
     Ok(())
@@ -518,8 +568,12 @@ pub fn decode_manifest_bounded(bytes: &[u8]) -> Result<WorkspaceManifest> {
     }
     let mut files = Vec::with_capacity(file_count);
     for _ in 0..file_count {
-        let res_raw = read_string_bounded(&mut cursor, 128, "resource_id")?;
-        let blob_raw = read_string_bounded(&mut cursor, 64, "opaque_blob_id")?;
+        let res_raw = read_string_bounded(&mut cursor, MAX_ID_LEN, "resource_id")?;
+        let blob_raw = read_string_bounded(
+            &mut cursor,
+            crate::blob_stream::BLOB_NAME_LEN,
+            "opaque_blob_id",
+        )?;
         let has_folder = read_slice(&mut cursor, 1)?[0];
         let folder_id = match has_folder {
             0 => None,
@@ -705,6 +759,94 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_redacts_folder_names_paths_and_attributes() -> Result<()> {
+        let manifest = sample_manifest()?;
+        let debug = format!("{manifest:?}");
+        assert!(
+            !debug.contains("Finance"),
+            "Debug leaked plaintext folder name: {debug}"
+        );
+        assert!(
+            !debug.contains("budget.xlsx"),
+            "Debug leaked plaintext virtual path: {debug}"
+        );
+        assert!(
+            !debug.contains("share"),
+            "Debug leaked plaintext attribute key/value: {debug}"
+        );
+        assert!(
+            !debug.contains("team"),
+            "Debug leaked plaintext attribute value: {debug}"
+        );
+
+        let folder_debug = format!("{:?}", manifest.folders[0]);
+        assert!(
+            !folder_debug.contains("Finance"),
+            "FolderEntry Debug leaked plaintext name: {folder_debug}"
+        );
+        assert!(folder_debug.contains("name_len"));
+
+        let file_debug = format!("{:?}", manifest.files[0]);
+        assert!(
+            !file_debug.contains("budget.xlsx"),
+            "FileEntry Debug leaked plaintext path: {file_debug}"
+        );
+        assert!(file_debug.contains("path_len"));
+        assert!(file_debug.contains("attributes_count"));
+        Ok(())
+    }
+
+    #[test]
+    fn cross_manifest_aad_swap_fails_closed() -> Result<()> {
+        let wkek = [0x5cu8; 32];
+        let ctx_a = ManifestContext::new(WorkspaceId::new("ws-a")?, 1, 10);
+        let ctx_b = ManifestContext::new(WorkspaceId::new("ws-b")?, 2, 20);
+        let manifest_a = sample_manifest()?;
+        let manifest_b = sample_manifest()?;
+
+        let sealed_a = seal_manifest(&wkek, &ctx_a, &manifest_a)?;
+        let sealed_b = seal_manifest(&wkek, &ctx_b, &manifest_b)?;
+
+        // Swapping the workspace_id AAD component must fail.
+        let swapped_ws = ManifestContext::new(WorkspaceId::new("ws-b")?, 1, 10);
+        assert!(matches!(
+            open_manifest(&wkek, &swapped_ws, &sealed_a),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+
+        // Swapping the wk_version AAD component must fail.
+        let swapped_wk = ManifestContext::new(WorkspaceId::new("ws-a")?, 2, 10);
+        assert!(matches!(
+            open_manifest(&wkek, &swapped_wk, &sealed_a),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+
+        // Swapping the manifest_revision AAD component must fail.
+        let swapped_rev = ManifestContext::new(WorkspaceId::new("ws-a")?, 1, 11);
+        assert!(matches!(
+            open_manifest(&wkek, &swapped_rev, &sealed_a),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+
+        // Splicing manifest B's ciphertext onto manifest A's framing must fail
+        // (its AAD binds B's nonce, so B's payload cannot authenticate under A).
+        let spliced: Vec<u8> = sealed_a[..PREAMBLE_LEN]
+            .iter()
+            .copied()
+            .chain(sealed_b[PREAMBLE_LEN..].iter().copied())
+            .collect();
+        assert!(matches!(
+            open_manifest(&wkek, &ctx_a, &spliced),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+
+        // A fully valid sealed manifest still opens under its own context.
+        let opened = open_manifest(&wkek, &ctx_a, &sealed_a)?;
+        assert_eq!(opened, manifest_a);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_bad_paths_and_windows_separators() {
         for bad in [
             "",
@@ -802,25 +944,77 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_counts_before_allocation() {
-        // Craft header claiming MAX_FOLDERS + 1 folders in just 4 bytes.
-        let huge = u32::try_from(MAX_FOLDERS + 1).unwrap_or(u32::MAX);
+    fn rejects_oversized_counts_before_allocation() -> Result<()> {
+        // Craft header claiming exactly MAX_FOLDERS + 1 folders in just 4
+        // bytes. Checked arithmetic makes any setup failure fail loudly
+        // instead of silently changing the input under test.
+        let huge_folders = u32::try_from(MAX_FOLDERS)
+            .map_err(|_| CryptoError::CapExceeded("test setup: folder count"))
+            .and_then(|v| {
+                v.checked_add(1)
+                    .ok_or(CryptoError::CapExceeded("test setup: folder count"))
+            })?;
         assert!(matches!(
-            decode_manifest_bounded(&huge.to_be_bytes()),
+            decode_manifest_bounded(&huge_folders.to_be_bytes()),
             Err(CryptoError::CapExceeded("manifest folder count"))
         ));
+
+        // The exact boundary case MAX_FOLDERS is accepted (the decoder then
+        // fails only on the truncated payload, never on the count cap).
+        let ok_folders = u32::try_from(MAX_FOLDERS)
+            .map_err(|_| CryptoError::CapExceeded("test setup: folder count"))?;
+        match decode_manifest_bounded(&ok_folders.to_be_bytes()) {
+            Err(CryptoError::CapExceeded("manifest folder count")) => {
+                return Err(CryptoError::InvalidManifest(
+                    "boundary MAX_FOLDERS count was wrongly rejected",
+                ))
+            }
+            Err(_) => {}
+            Ok(_) => {
+                return Err(CryptoError::InvalidManifest(
+                    "empty-payload manifest unexpectedly decoded",
+                ))
+            }
+        }
 
         // Craft header claiming 100 folders with zero payload bytes remaining.
         assert!(decode_manifest_bounded(&100u32.to_be_bytes()).is_err());
 
         // Craft folder count 0, file count MAX_FILES + 1.
+        let huge_files = u32::try_from(MAX_FILES)
+            .map_err(|_| CryptoError::CapExceeded("test setup: file count"))
+            .and_then(|v| {
+                v.checked_add(1)
+                    .ok_or(CryptoError::CapExceeded("test setup: file count"))
+            })?;
         let mut buf = Vec::new();
         buf.extend_from_slice(&0u32.to_be_bytes());
-        let huge_files = u32::try_from(MAX_FILES + 1).unwrap_or(u32::MAX);
         buf.extend_from_slice(&huge_files.to_be_bytes());
         assert!(matches!(
             decode_manifest_bounded(&buf),
             Err(CryptoError::CapExceeded("manifest file count"))
         ));
+
+        // The exact boundary case MAX_FILES is accepted (fails only on the
+        // truncated payload, never on the count cap).
+        let ok_files = u32::try_from(MAX_FILES)
+            .map_err(|_| CryptoError::CapExceeded("test setup: file count"))?;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&ok_files.to_be_bytes());
+        match decode_manifest_bounded(&buf) {
+            Err(CryptoError::CapExceeded("manifest file count")) => {
+                return Err(CryptoError::InvalidManifest(
+                    "boundary MAX_FILES count was wrongly rejected",
+                ))
+            }
+            Err(_) => {}
+            Ok(_) => {
+                return Err(CryptoError::InvalidManifest(
+                    "empty-payload manifest unexpectedly decoded",
+                ))
+            }
+        }
+        Ok(())
     }
 }
