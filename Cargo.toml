@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/veil-core"]
+members = ["crates/veil-core", "crates/veil-crypto"]
 
 [workspace.package]
 edition = "2021"
@@ -10,6 +10,9 @@ repository = "https://example.invalid/veil"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
+getrandom = "0.3"
+zeroize = { version = "1", features = ["derive"] }
+subtle = "2"
 
 # Strict workspace-wide lint policy (docs/architecture/01-system-architecture.md §3).
 # `unsafe_code` is denied for the entire workspace; the fail-closed

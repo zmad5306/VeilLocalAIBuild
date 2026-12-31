@@ -1,0 +1,14 @@
+# Rust build artifacts — never version build outputs.
+/target
+**/target
+*.rlib
+*.rmeta
+*.rs.bk
+
+# Node / Vite build outputs (veil-desktop UI).
+node_modules/
+dist/
+
+# Editor / OS scratch files.
+*.swp
+.DS_Store

@@ -24,7 +24,8 @@ use serde::de::{self, Deserialize, Deserializer};
 use serde::{Serialize, Serializer};
 
 /// Inclusive byte-length bounds for every Veil domain identifier.
-const MAX_ID_LEN: usize = 128;
+/// Maximum accepted length for any validated identifier.
+pub const MAX_ID_LEN: usize = 128;
 
 /// Error returned when a domain identifier fails validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,28 +62,25 @@ impl std::error::Error for InvalidIdError {}
 
 /// Validate a raw candidate identifier string.
 ///
-/// Rejects empty, overlong, whitespace-containing, NUL/control-character, and
-/// path-separator (`/` or `\`) values. Validation is byte-oriented: only
-/// ASCII control characters (0x00..=0x1F and 0x7F), ASCII whitespace, and
-/// `/`/`\` are rejected; all other printable UTF-8 is accepted.
-fn validate(kind: &'static str, raw: &str) -> Result<(), InvalidIdError> {
+/// Single source of truth for identifier acceptance, shared by veil-core
+/// domain IDs and (via `veil_core::validate`) veil-crypto manifest folder
+/// IDs: an explicit ASCII allowlist `[A-Za-z0-9._:@-]`. This rejects empty,
+/// overlong, ASCII control characters (0x00..=0x1F and 0x7F), all whitespace,
+/// path separators (`/` and `\`), and Unicode Cf/Zl/Zp/Cc characters
+/// (zero-width, bidi-override, BOM) that would enable terminal/log injection
+/// or display spoofing downstream.
+pub fn validate(kind: &'static str, raw: &str) -> Result<(), InvalidIdError> {
     if raw.is_empty() {
         return Err(InvalidIdError::new(kind, "empty"));
     }
     if raw.len() > MAX_ID_LEN {
         return Err(InvalidIdError::new(kind, "overlong"));
     }
-    for ch in raw.chars() {
-        let is_ascii_control = ch <= '\u{7F}' && (ch as u32) < 0x20 || ch == '\u{7F}';
-        if is_ascii_control {
-            return Err(InvalidIdError::new(kind, "control-character"));
-        }
-        if ch.is_whitespace() {
-            return Err(InvalidIdError::new(kind, "whitespace"));
-        }
-        if ch == '/' || ch == '\\' {
-            return Err(InvalidIdError::new(kind, "path-separator"));
-        }
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '@' | '-'))
+    {
+        return Err(InvalidIdError::new(kind, "invalid-character"));
     }
     Ok(())
 }
@@ -219,11 +217,10 @@ mod tests {
     fn accepts_valid_ids_and_round_trips_serde() {
         for (_, parse) in all_kinds() {
             let valid = parse("abc-123_XYZ.9");
-            assert!(valid.is_ok());
-            if let Ok(id) = valid {
-                let json = serde_json::to_string(&id).unwrap_or_default();
-                assert!(json.contains("abc-123"));
-            }
+            assert!(valid.is_ok(), "rejected valid id");
+            let id = valid.unwrap_or_default();
+            let json = serde_json::to_string(&id).unwrap_or_default();
+            assert!(json.contains("abc-123"));
         }
     }
 
@@ -237,9 +234,13 @@ mod tests {
             "has\ttab",
             "nul\u{0}byte",
             "control\u{1}char",
-            "del\u{7}char",
+            "bel\u{7}char",
+            "del\u{7f}char",
             "path/sep",
             "path\\sep",
+            "zero\u{200b}width",
+            "bidi\u{202e}override",
+            "bom\u{feff}char",
         ];
         for (_, parse) in all_kinds() {
             for raw in &bad {
@@ -255,11 +256,15 @@ mod tests {
             id: UserId,
         }
         let good = serde_json::from_str::<Holder>(r#"{"id":"good-id"}"#);
-        assert!(good.is_ok());
-        if let Ok(holder) = good {
-            assert_eq!(holder.id.as_str(), "good-id");
-        }
-        for raw in ["", "bad/id", "bad\\id", "has space"] {
+        assert!(good.is_ok(), "rejected valid deserialization");
+        let holder = match good {
+            Ok(holder) => holder,
+            Err(_) => {
+                unreachable!("valid id must deserialize")
+            }
+        };
+        assert_eq!(holder.id.as_str(), "good-id");
+        for raw in ["", "bad/id", "bad\\id", "has space", "zero\u{200b}width"] {
             let payload = format!(r#"{{"id":"{raw}"}}"#);
             assert!(
                 serde_json::from_str::<Holder>(&payload).is_err(),
