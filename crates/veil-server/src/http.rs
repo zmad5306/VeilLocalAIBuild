@@ -904,6 +904,7 @@ async fn post_commitment(
         workspace_id: commitment.workspace_id,
         resource_id: commitment.resource_id,
         revision: commitment.revision,
+        raw_bytes_hex: hex::encode(commitment.statement_raw_bytes),
     }))
 }
 
@@ -1158,6 +1159,7 @@ async fn get_commitments(
                 workspace_id: commitment.workspace_id,
                 resource_id: commitment.resource_id,
                 revision: commitment.revision,
+                raw_bytes_hex: hex::encode(commitment.statement_raw_bytes),
             })
             .collect(),
     ))
@@ -1226,6 +1228,8 @@ pub struct CommitmentResponse {
     pub resource_id: ResourceId,
     /// Committed revision (`expected_revision + 1` on success).
     pub revision: u64,
+    /// Hex-encoded canonical signed-statement bytes.
+    pub raw_bytes_hex: String,
 }
 
 /// The canonical route-registration table: exactly the documented

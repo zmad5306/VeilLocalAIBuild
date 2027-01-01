@@ -856,7 +856,8 @@
         "required": [
           "workspace_id",
           "resource_id",
-          "revision"
+          "revision",
+          "raw_bytes_hex"
         ],
         "properties": {
           "workspace_id": {
@@ -868,6 +869,10 @@
           "revision": {
             "type": "integer",
             "format": "uint64"
+          },
+          "raw_bytes_hex": {
+            "type": "string",
+            "description": "Exact canonical signed-statement bytes that verified successfully."
           }
         }
       },
