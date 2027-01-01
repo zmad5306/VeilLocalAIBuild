@@ -592,7 +592,7 @@ fn open_blob_read(path: &Path) -> Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        open = open.custom_flags(OPEN_REPARSE_POINT);
+        open.custom_flags(OPEN_REPARSE_POINT);
     }
     let file = match open.open(path) {
         Ok(file) => file,
