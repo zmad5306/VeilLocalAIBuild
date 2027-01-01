@@ -22,7 +22,8 @@ use veil_core::{ResourceId, WorkspaceId};
 
 use crate::error::{ErrorCode, Result, ServerError};
 use crate::store::{
-    check_authority_statement, check_blob_commitment, epoch_is_stale, KeyVaultStore,
+    check_authority_statement, check_blob_commitment, epoch_is_stale, gate_workspace_epoch,
+    KeyVaultStore,
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
@@ -107,11 +108,11 @@ impl PostgresKeyVaultStore {
 }
 
 /// Lock the workspace's current WKEK epoch row (L4) with `FOR UPDATE`,
-/// returning `Some((epoch, status))` when one exists.
+/// returning the typed [`WkekEpoch`] when one exists.
 async fn lock_current_epoch(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: &str,
-) -> Result<Option<(u64, WkekEpochStatus)>> {
+) -> Result<Option<WkekEpoch>> {
     let row: Option<(i64, String)> = sqlx::query_as(
         "SELECT epoch, wkek_epoch_status FROM workspace_wkek_epochs \
          WHERE workspace_id = $1 ORDER BY epoch DESC LIMIT 1 FOR UPDATE",
@@ -121,18 +122,21 @@ async fn lock_current_epoch(
     .await
     .map_err(map_sqlx)?;
     match row {
-        Some((epoch, status)) => Ok(Some((u64_try(epoch)?, status_from_db(&status)?))),
+        Some((epoch, status)) => Ok(Some(WkekEpoch {
+            epoch: u64_try(epoch)?,
+            status: status_from_db(&status)?,
+        })),
         None => Ok(None),
     }
 }
 
-/// Lock the workspace's current WKEK epoch row (L4) with `FOR UPDATE`,
-/// returning whether an existing epoch is stale/retired. Workspaces with no
-/// epoch row yet are not stale (matching [`crate::InMemoryKeyVaultStore`]).
-async fn lock_epoch_stale(tx: &mut Transaction<'_, Postgres>, workspace_id: &str) -> Result<bool> {
-    Ok(lock_current_epoch(tx, workspace_id)
-        .await?
-        .is_some_and(|(_, status)| epoch_is_stale(status)))
+/// Gate a workspace mutation on the workspace's current WKEK epoch using the
+/// shared [`gate_workspace_epoch`] helper, so a workspace with NO epoch row yet
+/// is treated as stale identically on both backends (fail closed — key
+/// material is never stored against an unversioned epoch, matching
+/// [`crate::InMemoryKeyVaultStore`]).
+fn gate_epoch(current_epoch: Option<WkekEpoch>, envelope_epoch: Option<u64>) -> Result<()> {
+    gate_workspace_epoch(current_epoch, envelope_epoch)
 }
 
 /// Map the DB status string to the typed enum.
@@ -159,11 +163,9 @@ impl KeyVaultStore for PostgresKeyVaultStore {
     async fn put_resource(&self, resource: &OpaqueResource) -> Result<OpaqueResource> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         // L4: gate mutations on the workspace WKEK epoch (fail closed when
-        // absent or stale).
-        let epoch_stale = lock_epoch_stale(&mut tx, resource.workspace_id.as_str()).await?;
-        if epoch_stale {
-            return Err(crate::store::wkek_epoch_stale());
-        }
+        // absent or stale — identical rule to the in-memory backend).
+        let current_epoch = lock_current_epoch(&mut tx, resource.workspace_id.as_str()).await?;
+        gate_epoch(current_epoch, None)?;
         // L5: upsert the opaque resource row.
         let row: (i64,) = sqlx::query_as(
             "INSERT INTO opaque_resources (workspace_id, resource_id, head_blob_sha256, revision) \
@@ -215,8 +217,10 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         input: &BlobFreshnessCommitmentInput,
     ) -> Result<BlobFreshnessCommitment> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        // L4 first: stale WKEK epochs reject writes with WKEK_EPOCH_STALE.
-        let epoch_stale = lock_epoch_stale(&mut tx, input.workspace_id.as_str()).await?;
+        // L4 first: stale (or absent) WKEK epochs reject writes with
+        // WKEK_EPOCH_STALE — identical rule to the in-memory backend.
+        let current_epoch = lock_current_epoch(&mut tx, input.workspace_id.as_str()).await?;
+        let epoch_stale = current_epoch.is_none_or(|epoch| epoch_is_stale(epoch.status));
         // L5: lock the resource row and apply the CAS.
         let row: Option<(Option<Vec<u8>>, i64)> = sqlx::query_as(
             "SELECT head_blob_sha256, revision FROM opaque_resources \
@@ -293,13 +297,14 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
     async fn rotate_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let (current, status) = lock_current_epoch(&mut tx, workspace_id.as_str())
+        let current = lock_current_epoch(&mut tx, workspace_id.as_str())
             .await?
             .ok_or_else(crate::store::not_found)?;
-        if epoch_is_stale(status) {
+        if epoch_is_stale(current.status) {
             return Err(crate::store::wkek_epoch_stale());
         }
         let next_epoch = current
+            .epoch
             .checked_add(1)
             .ok_or_else(crate::store::invalid_input)?;
         sqlx::query(
@@ -307,7 +312,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
              WHERE workspace_id = $1 AND epoch = $2",
         )
         .bind(workspace_id.as_str())
-        .bind(i64_try(current)?)
+        .bind(i64_try(current.epoch)?)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
@@ -329,10 +334,10 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
     async fn mark_wkek_epoch_stale(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let (epoch, status) = lock_current_epoch(&mut tx, workspace_id.as_str())
+        let epoch = lock_current_epoch(&mut tx, workspace_id.as_str())
             .await?
             .ok_or_else(crate::store::not_found)?;
-        if epoch_is_stale(status) {
+        if epoch_is_stale(epoch.status) {
             return Err(crate::store::wkek_epoch_stale());
         }
         sqlx::query(
@@ -340,27 +345,24 @@ impl KeyVaultStore for PostgresKeyVaultStore {
              WHERE workspace_id = $1 AND epoch = $2",
         )
         .bind(workspace_id.as_str())
-        .bind(i64_try(epoch)?)
+        .bind(i64_try(epoch.epoch)?)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(WkekEpoch {
-            epoch,
+            epoch: epoch.epoch,
             status: WkekEpochStatus::Stale,
         })
     }
 
     async fn put_wrapped_key_envelope(&self, envelope: &WrappedKeyEnvelope) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let epoch_stale = lock_current_epoch(&mut tx, envelope.workspace_id.as_str())
-            .await?
-            .is_some_and(|(current_epoch, status)| {
-                epoch_is_stale(status) || current_epoch != envelope.epoch
-            });
-        if epoch_stale {
-            return Err(crate::store::wkek_epoch_stale());
-        }
+        let current_epoch = lock_current_epoch(&mut tx, envelope.workspace_id.as_str()).await?;
+        // Fail closed when the workspace has no epoch row yet (identical to
+        // the in-memory backend) or when the envelope targets a stale or
+        // superseded (non-current) epoch.
+        gate_epoch(current_epoch, Some(envelope.epoch))?;
         sqlx::query(
             "INSERT INTO wrapped_key_envelopes (workspace_id, epoch, device_id, envelope_bytes) \
              VALUES ($1, $2, $3, $4) \

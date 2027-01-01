@@ -100,20 +100,14 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
     ) -> Result<BlobFreshnessCommitment> {
         let mut state = self.lock_state()?;
         // Fail closed when the workspace has no current epoch, mirroring the
-        // PostgreSQL backend (no epoch row -> WKEK_EPOCH_STALE).
-        crate::store::gate_workspace_epoch(
-            state.wkek_epochs.get(&input.workspace_id).copied(),
-            None,
-        )?;
-        let key = (input.workspace_id.clone(), input.resource_id.clone());
-        let stored = state.resources.get(&key);
-        // `check_blob_commitment` also enforces the staleness rule via the
-        // shared predicate; the gate above guarantees `epoch_stale` is false
-        // only when a current epoch exists.
+        // PostgreSQL backend (no epoch row -> WKEK_EPOCH_STALE). The shared
+        // check_blob_commitment applies the same staleness gate.
         let epoch_stale = state
             .wkek_epochs
             .get(&input.workspace_id)
-            .is_some_and(|epoch| epoch_is_stale(epoch.status));
+            .is_none_or(|epoch| epoch_is_stale(epoch.status));
+        let key = (input.workspace_id.clone(), input.resource_id.clone());
+        let stored = state.resources.get(&key);
         let commitment = check_blob_commitment(input, stored, epoch_stale)?;
         // Fail closed: the CAS only updates an EXISTING resource row (the
         // shared check already returned NOT_FOUND when absent), so this

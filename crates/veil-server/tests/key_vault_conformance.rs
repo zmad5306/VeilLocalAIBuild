@@ -129,6 +129,52 @@ fn signed_authority_bytes(
     signed.encode().map_err(|_| contract_fail("encode"))
 }
 
+/// Rebuild the encoded statement wire bytes with the Ed25519 `S` scalar
+/// replaced by `S + L` (mod L), producing a *malleable* signature: the same
+/// public key verifies the same message against both the canonical and the
+/// high-S form, but `verify_strict` MUST reject the high-S form.
+///
+/// The statement wire format (see `veil_crypto::signing::SignedStatement`)
+/// appends the raw 64-byte Ed25519 signature as the final field, so the
+/// signature bytes are the trailing `ED25519_SIG_LEN` bytes of the encoding.
+fn malleable_high_s_bytes(raw: &[u8]) -> TestResult<Vec<u8>> {
+    const SIG_LEN: usize = 64;
+    // Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493.
+    const ORDER_L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xef,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ];
+    if raw.len() < SIG_LEN {
+        return Err(contract_fail(
+            "statement wire bytes too short for malleability test",
+        ));
+    }
+    let sig_start = raw.len() - SIG_LEN;
+    let s_canonical: [u8; 32] = raw[sig_start..sig_start + 32]
+        .try_into()
+        .map_err(|_| contract_fail("signature S slice length"))?;
+    // S + L (little-endian, 256-bit wraparound): the non-canonical twin of S.
+    let mut s_malleable = [0u8; 32];
+    let mut carry = 0u16;
+    for i in 0..32 {
+        let sum = u16_from(s_canonical[i]) + u16_from(ORDER_L[i]) + carry;
+        s_malleable[i] = sum as u8;
+        carry = sum >> 8;
+    }
+    check(
+        s_malleable != s_canonical,
+        "malleable reconstruction must actually change the S scalar bytes",
+    )?;
+    let mut out = raw.to_vec();
+    out[sig_start..sig_start + 32].copy_from_slice(&s_malleable);
+    Ok(out)
+}
+
+fn u16_from(byte: u8) -> u16 {
+    u16::from(byte)
+}
+
 /// Drive a single async conformance body to completion on a current-thread
 /// Tokio runtime. `sqlx::test_block_on` (re-exported from
 /// `sqlx_core::rt`) builds exactly such a runtime because the crate depends on
@@ -449,9 +495,101 @@ async fn conf_wrapped_key_envelope_round_trip<S: KeyVaultStore + Send + Sync + '
     Ok(())
 }
 
+/// Mutations against a workspace with NO WKEK epoch row yet fail closed with
+/// `WKEK_EPOCH_STALE` on EVERY backend (backend parity for the absent-epoch
+/// path): key material is never stored against an unversioned epoch.
+async fn conf_mutation_without_epoch_fails_closed<S: KeyVaultStore + Send + Sync + 'static>(
+    store: S,
+) -> TestResult {
+    let workspace = workspace_id()?;
+    let resource = resource_id()?;
+
+    // put_resource against an unversioned workspace -> WKEK_EPOCH_STALE.
+    let put = store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await;
+    check(
+        put.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
+        "put_resource without a WKEK epoch must fail with WKEK_EPOCH_STALE",
+    )?;
+
+    // commit_blob_freshness against an unversioned workspace fails closed
+    // BEFORE any resource row exists: the epoch gate rejects the CAS with
+    // WKEK_EPOCH_STALE on both backends. Once an epoch exists, the same
+    // call is gated by resource existence instead (NOT_FOUND until the
+    // opaque resource row is created), so the typed code is backend-neutral
+    // but the exact code depends on whether the resource row exists yet.
+    let commit_no_resource = store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            expected_revision: 0,
+            prev_blob_sha256: [0u8; 32],
+            new_blob_sha256: [1u8; 32],
+        })
+        .await;
+    check(
+        matches!(
+            commit_no_resource.err().map(ServerError::code),
+            Some(ErrorCode::WkekEpochStale) | Some(ErrorCode::NotFound)
+        ),
+        "commit_blob_freshness without a WKEK epoch must fail closed",
+    )?;
+
+    // put_wrapped_key_envelope against an unversioned workspace ->
+    // WKEK_EPOCH_STALE.
+    let envelope = store
+        .put_wrapped_key_envelope(&WrappedKeyEnvelope {
+            workspace_id: workspace.clone(),
+            epoch: 1,
+            device_id: [4u8; 32],
+            envelope_bytes: vec![1, 2, 3],
+        })
+        .await;
+    check(
+        envelope.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
+        "put_wrapped_key_envelope without a WKEK epoch must fail with WKEK_EPOCH_STALE",
+    )?;
+
+    // Once the epoch exists, the identical mutations succeed — proving the
+    // rejection above is the epoch gate, not an unrelated failure.
+    store.create_wkek_epoch(workspace.clone()).await?;
+    store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await?;
+    store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            expected_revision: 0,
+            prev_blob_sha256: [0u8; 32],
+            new_blob_sha256: [1u8; 32],
+        })
+        .await?;
+    store
+        .put_wrapped_key_envelope(&WrappedKeyEnvelope {
+            workspace_id: workspace.clone(),
+            epoch: 1,
+            device_id: [4u8; 32],
+            envelope_bytes: vec![1, 2, 3],
+        })
+        .await?;
+    Ok(())
+}
+
 /// Signed authority statements lock legacy unsigned role mutations: forged,
-/// truncated, trailing-byte, and wrong-key statements fail closed with
-/// `VERIFICATION_FAILED`; verified statements are persisted and observable.
+/// truncated, trailing-byte, malleable, and wrong-key statements fail closed
+/// with `VERIFICATION_FAILED`; verified statements are persisted and observable.
 async fn conf_signed_authority_verification<S: KeyVaultStore + Send + Sync + 'static>(
     store: S,
 ) -> TestResult {
@@ -545,6 +683,33 @@ async fn conf_signed_authority_verification<S: KeyVaultStore + Send + Sync + 'st
     check(
         bad.err().map(ServerError::code) == Some(ErrorCode::VerificationFailed),
         "wrong-key statement must fail with VERIFICATION_FAILED",
+    )?;
+
+    // Malleable signature (S >= L): rebuild the wire bytes with the Ed25519
+    // S scalar replaced by `S + L` (same public key, same message, still a
+    // valid algebraic signature) and assert BOTH backends reject it.
+    // `verify_strict` must fail closed — no silent non-strict fallback.
+    let malleable = malleable_high_s_bytes(&raw)?;
+    check(
+        malleable.len() == raw.len(),
+        "malleable reconstruction must preserve wire framing length",
+    )?;
+    check(
+        malleable != raw,
+        "malleable reconstruction must differ from the canonical signature",
+    )?;
+    let bad = store
+        .put_authority_statement(
+            &AuthorityStatementRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: malleable,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        bad.err().map(ServerError::code) == Some(ErrorCode::VerificationFailed),
+        "malleable (high-S) signature must fail with VERIFICATION_FAILED",
     )?;
 
     // Unknown workspace authority -> NOT_FOUND.
@@ -748,9 +913,21 @@ fn conf_concurrent_cas_no_deadlock_entry() -> TestResult {
     )
 }
 
+/// Mutations against a workspace with no WKEK epoch row fail closed with
+/// `WKEK_EPOCH_STALE` on BOTH backends (backend parity for absent epochs).
+#[test]
+fn conf_mutation_without_epoch_fails_closed_entry() -> TestResult {
+    run_dual(
+        |store: InMemoryKeyVaultStore| Box::pin(conf_mutation_without_epoch_fails_closed(store)),
+        |store: PostgresKeyVaultStore| Box::pin(conf_mutation_without_epoch_fails_closed(store)),
+    )
+}
+
 /// Code-level guard: the PostgreSQL backend must use bound `$n` parameters only
-/// — zero string-interpolated SQL (no `format!`/`write!`-built queries), which
-/// would risk SQL injection and raw-SQL leakage through error surfaces.
+/// — zero string-interpolated SQL (no `format!`/`write!`/`concat!`-built or
+/// dynamically-constructed queries), which would risk SQL injection and
+/// raw-SQL leakage through error surfaces. Also scans the embedded migration
+/// for format-style placeholders.
 #[test]
 fn conf_postgres_backend_uses_only_bound_parameters() -> TestResult {
     let source = include_str!("../src/postgres.rs");
@@ -762,11 +939,57 @@ fn conf_postgres_backend_uses_only_bound_parameters() -> TestResult {
         !source.contains("write!("),
         "postgres backend must never build SQL with write! (bound $n parameters only)",
     )?;
-    // Every sqlx query entry point in the module must be a static string literal.
+    check(
+        !source.contains("concat!"),
+        "postgres backend must never build SQL with concat! (bound $n parameters only)",
+    )?;
+    // No dynamic query construction: `sqlx::query`/`query_as` must never be
+    // handed a non-literal expression (`sqlx::query(&` is the dynamic form).
+    check(
+        !source.contains("sqlx::query(&"),
+        "postgres backend must never construct queries from dynamic strings",
+    )?;
+    // Every sqlx query entry point in the module must be a static string
+    // literal: each `sqlx::query(`/`sqlx::query_as(`/`sqlx::query_scalar(`
+    // call must be immediately followed by a string literal opening quote.
     let static_queries = source.matches("sqlx::query").count();
     check(
         static_queries > 0,
         "expected bound-parameter sqlx queries to exist",
+    )?;
+    let mut cursor = 0usize;
+    let mut literal_queries = 0usize;
+    while let Some(rel) = source[cursor..].find("sqlx::query") {
+        let call = cursor + rel;
+        cursor = call + "sqlx::query".len();
+        // Skip the optional `_as`/`_scalar` suffix, then require the argument
+        // list to begin with a string literal.
+        let after = &source[cursor..];
+        let after = after
+            .strip_prefix("_as")
+            .or_else(|| after.strip_prefix("_scalar"))
+            .unwrap_or(after);
+        let after = after.trim_start();
+        check(
+            after.starts_with("(\n") || after.starts_with("(\""),
+            "every sqlx query call must take a static string literal query",
+        )?;
+        literal_queries += 1;
+    }
+    check(
+        literal_queries == static_queries,
+        "every sqlx query call must take a static string literal query",
+    )?;
+    // The embedded migration must not contain format-style placeholders or
+    // string-interpolated identifiers.
+    let migration = include_str!("../migrations/0001_key_vault_schema.sql");
+    check(
+        !migration.contains("{"),
+        "migration must contain no format-style `{}` placeholders",
+    )?;
+    check(
+        !migration.contains("format"),
+        "migration must contain no format-style interpolation",
     )?;
     Ok(())
 }

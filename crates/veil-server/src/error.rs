@@ -2,9 +2,10 @@
 //!
 //! Maps PostgreSQL SQLSTATE classes (unique violation `23505`, exclusion
 //! violation `23P01`, serialization failure `40001`, deadlock detected
-//! `40P01`) to stable typed [`ErrorCode`] values WITHOUT ever surfacing raw
-//! SQL text, query parameters, connection strings, or credentials in
-//! `Display`/`Debug` output (see
+//! `40P01`, foreign key violation `23503`, and the `08xxx` connection
+//! exception class) to stable typed [`ErrorCode`] values WITHOUT ever
+//! surfacing raw SQL text, query parameters, connection strings, or
+//! credentials in `Display`/`Debug` output (see
 //! `docs/architecture/03-server-api-and-storage-design.md` §1.2).
 
 use std::fmt;
@@ -19,10 +20,12 @@ pub enum ErrorCode {
     /// A uniqueness constraint was violated (SQLSTATE `23505`).
     Conflict,
     /// A `BlobFreshnessCommitment` CAS precondition failed: the expected
-    /// revision no longer matches the stored head on ANY backend. Normalized
-    /// across backends so a logical CAS race yields this identical code whether
-    /// it manifests as an in-memory revision mismatch or a PostgreSQL unique
-    /// violation on the revision guard.
+    /// revision no longer matches the stored head on ANY backend. On
+    /// PostgreSQL, CAS atomicity is achieved by the `SELECT ... FOR UPDATE`
+    /// row lock on `opaque_resources` taken inside the transaction (see
+    /// `crates/veil-server/src/postgres.rs`), so concurrent writers
+    /// serialize and the guarded `UPDATE ... WHERE revision = $5` affects
+    /// exactly one winner; losers observe this identical code.
     CommitmentConflict,
     /// The transaction aborted with a serialization failure (SQLSTATE `40001`)
     /// and the caller should retry.
@@ -30,6 +33,12 @@ pub enum ErrorCode {
     /// The transaction aborted with a deadlock (SQLSTATE `40P01`) and the
     /// caller should retry.
     DeadlockDetected,
+    /// A foreign key constraint was violated (SQLSTATE `23503`): the request
+    /// references a record (account, device, workspace) that does not exist.
+    ForeignKeyViolation,
+    /// A database connection exception occurred (SQLSTATE class `08xxx`):
+    /// the pool/backend connection is unavailable or failed.
+    Unavailable,
     /// The workspace WKEK epoch is stale (`WKEK_EPOCH_STALE`); team mutations
     /// must wait for a rotation that wraps `WKEK(v+1)`.
     WkekEpochStale,
@@ -53,8 +62,14 @@ impl ErrorCode {
     /// text is never propagated.
     #[must_use]
     pub fn from_sqlstate(sqlstate: &str) -> Self {
+        if sqlstate.starts_with("08") {
+            // Connection exception class (08000..08xxx): never leak the raw
+            // class or any connection detail — surface a stable code only.
+            return Self::Unavailable;
+        }
         match sqlstate {
             "23505" => Self::Conflict,
+            "23503" => Self::ForeignKeyViolation,
             "23P01" => Self::CommitmentConflict,
             "40001" => Self::SerializationFailure,
             "40P01" => Self::DeadlockDetected,
@@ -70,6 +85,8 @@ impl ErrorCode {
             Self::CommitmentConflict => "COMMITMENT_CONFLICT",
             Self::SerializationFailure => "SERIALIZATION_FAILURE",
             Self::DeadlockDetected => "DEADLOCK_DETECTED",
+            Self::ForeignKeyViolation => "FOREIGN_KEY_VIOLATION",
+            Self::Unavailable => "UNAVAILABLE",
             Self::WkekEpochStale => "WKEK_EPOCH_STALE",
             Self::SignedAuthorityRequired => "SIGNED_AUTHORITY_REQUIRED",
             Self::NotFound => "NOT_FOUND",
@@ -131,13 +148,15 @@ pub type Result<T, E = ServerError> = std::result::Result<T, E>;
 #[cfg(test)]
 mod tests {
     use super::ErrorCode::{
-        CommitmentConflict, Conflict, DeadlockDetected, Internal, SerializationFailure,
+        CommitmentConflict, Conflict, DeadlockDetected, ForeignKeyViolation, SerializationFailure,
+        Unavailable,
     };
     use super::{ErrorCode, ServerError};
 
     #[test]
     fn maps_required_sqlstate_codes() {
         assert_eq!(ErrorCode::from_sqlstate("23505"), Conflict);
+        assert_eq!(ErrorCode::from_sqlstate("23503"), ForeignKeyViolation);
         assert_eq!(ErrorCode::from_sqlstate("23P01"), CommitmentConflict);
         assert_eq!(ErrorCode::from_sqlstate("40001"), SerializationFailure);
         assert_eq!(ErrorCode::from_sqlstate("40P01"), DeadlockDetected);
@@ -145,10 +164,36 @@ mod tests {
 
     #[test]
     fn unknown_sqlstate_maps_to_internal_without_leaking() {
-        let code = ErrorCode::from_sqlstate("08006");
-        assert_eq!(code, Internal);
+        // Unmapped SQLSTATE classes fall back to the opaque INTERNAL code and
+        // never render the raw SQLSTATE, SQL text, or credentials.
+        for sqlstate in ["99999", "57014", "55P03"] {
+            let code = ErrorCode::from_sqlstate(sqlstate);
+            assert_eq!(code, ErrorCode::Internal, "sqlstate {sqlstate}");
+            let rendered = format!("{code}");
+            assert!(!rendered.contains(sqlstate));
+            assert!(!rendered.contains("postgres://"));
+        }
+    }
+
+    #[test]
+    fn connection_class_sqlstate_maps_to_unavailable_without_leaking() {
+        // The entire 08xxx connection exception class maps to a stable typed
+        // code, and the raw SQLSTATE / connection detail is never rendered.
+        for sqlstate in ["08000", "08003", "08006", "08001", "08S01"] {
+            let code = ErrorCode::from_sqlstate(sqlstate);
+            assert_eq!(code, Unavailable, "sqlstate {sqlstate}");
+            let rendered = format!("{code}");
+            assert!(!rendered.contains(sqlstate));
+            assert!(!rendered.contains("postgres://"));
+        }
+    }
+
+    #[test]
+    fn foreign_key_violation_renders_stable_code_without_leaking() {
+        let code = ErrorCode::from_sqlstate("23503");
+        assert_eq!(code, ForeignKeyViolation);
         let rendered = format!("{code}");
-        assert!(!rendered.contains("08006"));
+        assert!(!rendered.contains("23503"));
     }
 
     #[test]
