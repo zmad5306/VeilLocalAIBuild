@@ -1,13 +1,13 @@
 ---
 name: vibefab-accept
-description: Final pre-PR acceptance verification and evidence standards for Veil stories.
+description: Local AI pre-PR acceptance, issue-to-User-Story alignment, and Veil architectural fit verification before opening a PR.
 vibefab_phase: accept
 contract_version: '1.0'
 ---
 
 # Veil Accept Rules
 
-Verify the complete story against its Acceptance Criteria and `docs/architecture/01..05*.md` before opening a Pull Request.
+Verify the complete story against its Acceptance Criteria, full issue-to-User-Story hierarchy, `AGENTS.md`, and `docs/architecture/01..05*.md` before opening a Pull Request.
 
 ## Acceptance Checklist
 
@@ -23,10 +23,13 @@ Verify the complete story against its Acceptance Criteria and `docs/architecture
 - **Desktop UX & DLP (when UI touched):** Plain business copy (no crypto jargon), layout invariants intact (fixed Hub table, single modal scroll container, Split View compact header, Wiki scroll containment), neutral `View only` pill on viewer tabs, close button outside watermark host.
 - **Fail-Closed Verification:** Only omit gates whose repo surface is not yet bootstrapped (e.g., UI or scripts before creation); once a surface/script exists, confirm it ran and never silently exited `0` due to a missing tool (`valgrind`, LibreOfficeKit, Docker, `cargo-deny`, `cargo-audit`).
 
-## Evidence Standards
+## Repo & Story Fit
 
-Cite concrete, reproducible evidence tied to the current branch/HEAD SHA:
-- Exact commands executed and exit codes (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test`, `scripts/audit-unsafe.sh`, UI `tsc --noEmit && vite build && npm test`).
-- Explicit note of which sandbox sidecars (`postgres`, `minio`, `webdav`) and environment flags (`DATABASE_URL`, `VEIL_LOK_REQUIRE_REAL=1`) were active.
-- Call out any single test exceeding **15s** latency, and note any verification gate that could not run in this environment (do **not** mark it passed).
-- Provide concise PR-ready summary mapping each AC to the verifying test name(s) and key files changed.
+- **Full Issue-to-User-Story Alignment:** Verify types, APIs, error variants, schemas, and seams align cleanly up the issue hierarchy to the root User Story (do **not** reject for parent criteria owned by upcoming sibling tasks).
+- **Crate Layer Boundaries:** Confirm strict downward dependencies (`veil-core` -> `veil-crypto` / `veil-storage` / `veil-sandbox` -> `veil-server` / `veil-cli` -> `veil-desktop` / `veil-lok-worker`) with zero layer inversions or bolted-on duplicates.
+- **Surrounding Repo Wiring:** Use `read_file`/`search_code` when needed to confirm callers, re-exports, migrations, and architecture doc contracts (`docs/architecture/01..05*.md`) integrate cleanly.
+
+## Evidence Standards & Surgical Rejections
+
+- Cite concrete, reproducible evidence tied to the current branch/HEAD SHA: exact commands executed and exit codes (`cargo fmt`, `cargo clippy`, `cargo test`, `scripts/audit-unsafe.sh`, UI checks), active sandbox sidecars (`postgres`, `minio`, `webdav`), and any single test exceeding **15s**.
+- **No Vague Rejections:** Only reject for concrete unmet ACs or objective repo/architecture/story misalignments. For **every** failed item (`criteria_results` or `alignment_checks`), state the exact `file_path` (and symbol) and a minimal `required_fix` so Build fixes it directly without wandering.
