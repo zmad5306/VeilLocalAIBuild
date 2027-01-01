@@ -12,14 +12,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod config;
 pub mod error;
+pub mod http;
 pub mod memory;
 pub mod postgres;
 pub mod store;
 pub mod types;
 pub mod verify;
 
+pub use config::ServerConfig;
 pub use error::{ErrorCode, Result, ServerError};
+pub use http::{build_router, mounted_routes, AppState, DynKeyVaultStore};
+
 pub use memory::InMemoryKeyVaultStore;
 pub use postgres::PostgresKeyVaultStore;
 pub use store::KeyVaultStore;

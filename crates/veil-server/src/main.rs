@@ -1,0 +1,55 @@
+//! `veil-server` binary entry point.
+//!
+//! Wires PostgreSQL by default (`DATABASE_URL`) and requires the explicit
+//! dev-only opt-in (`VEIL_ALLOW_IN_MEMORY=true`) for the in-memory backend,
+//! refusing the in-memory backend when built without `debug_assertions`
+//! (release/production profiles). All secret environment values are loaded
+//! through the fail-closed [`veil_server::config::ServerConfig`] validation
+//! into `Zeroizing` wrappers.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use veil_server::config::ServerConfig;
+use veil_server::http::{build_router, AppState};
+use veil_server::{InMemoryKeyVaultStore, PostgresKeyVaultStore};
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(_) => {
+            // Typed error only: never surface connection strings, SQL text, or
+            // secret values in process output.
+            eprintln!("veil-server: startup failed (fail-closed)");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> veil_server::error::Result<()> {
+    let config = ServerConfig::from_env()?;
+    let state = if let Some(database_url) = config.database_url.as_deref() {
+        let store = PostgresKeyVaultStore::connect(database_url).await?;
+        AppState::new(Arc::new(store), &config)?
+    } else if config.allow_in_memory {
+        // Dev-only opt-in; `ServerConfig::from_env` already refused this in
+        // non-debug builds.
+        AppState::new(Arc::new(InMemoryKeyVaultStore::new()), &config)?
+    } else {
+        return Err(veil_server::error::ServerError::new(
+            veil_server::error::ErrorCode::InvalidInput,
+        ));
+    };
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(config.bind_addr.as_str())
+        .await
+        .map_err(|_| {
+            veil_server::error::ServerError::new(veil_server::error::ErrorCode::Internal)
+        })?;
+    axum::serve(listener, app).await.map_err(|_| {
+        veil_server::error::ServerError::new(veil_server::error::ErrorCode::Internal)
+    })?;
+    Ok(())
+}

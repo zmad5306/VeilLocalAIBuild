@@ -1,0 +1,483 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Veil Server API",
+    "version": "1.0.0",
+    "description": "Zero-knowledge orchestration server KeyVault surface (docs/architecture/03 §3). Every mounted (method, path) pair is asserted for 100% bidirectional parity by crates/veil-server/tests/http_openapi_parity.rs. Error responses are machine-readable { \"error\": \"CODE\" } bodies that never carry SQL text, query parameters, key material, filenames, or paths."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8080",
+      "description": "Default veil-server bind address"
+    }
+  ],
+  "security": [
+    {
+      "BearerAuth": []
+    }
+  ],
+  "paths": {
+    "/v1/workspaces/{id}/authority": {
+      "post": {
+        "summary": "Persist a WorkspaceAuthorityStatement",
+        "description": "Verifies the canonical signed WorkspaceAuthorityStatement with strict Ed25519 against the server-configured authority signer public key (never a caller-supplied key), enforces strictly monotonic authority_seq and immutable genesis_wk_version, and persists the exact verified canonical bytes.",
+        "operationId": "postWorkspaceAuthority",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Raw canonical signed WorkspaceAuthorityStatement bytes, hex-encoded (bounded by MAX_BODY_BYTES = 65536).",
+          "content": {
+            "text/plain": {
+              "schema": {
+                "$ref": "#/components/schemas/HexStatement"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Statement verified and persisted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorityStatementResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/wkek-commitment": {
+      "post": {
+        "summary": "Persist a WkekEpochCommitment",
+        "description": "Verifies the canonical signed WkekEpochCommitment with strict Ed25519 against the server-configured authority signer public key and binds it to the workspace's CURRENT WKEK epoch (stale or superseded epochs fail closed with WKEK_EPOCH_STALE).",
+        "operationId": "postWkekEpochCommitment",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Raw canonical signed WkekEpochCommitment bytes, hex-encoded (bounded by MAX_BODY_BYTES = 65536).",
+          "content": {
+            "text/plain": {
+              "schema": {
+                "$ref": "#/components/schemas/HexStatement"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Commitment verified and persisted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WkekEpochCommitmentResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/rotate-wkek": {
+      "post": {
+        "summary": "Rotate the workspace WKEK to epoch v+1",
+        "description": "Wraps WKEK(v+1) ACTIVE; the previous epoch becomes STALE. A STALE current epoch is accepted (recovery rotation) so a stale workspace is never bricked.",
+        "operationId": "postRotateWkek",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "New WKEK epoch created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WkekEpochResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/roles": {
+      "get": {
+        "summary": "Fetch the latest verified authority statement",
+        "description": "Returns the latest persisted WorkspaceAuthorityStatement locking legacy unsigned role mutations. Legacy unsigned role routes are locked behind SIGNED_AUTHORITY_REQUIRED once a signed statement exists.",
+        "operationId": "getWorkspaceRoles",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest verified authority statement.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorityStatementResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/resources/{res}/envelopes": {
+      "post": {
+        "summary": "Store a wrapped key envelope",
+        "description": "Stores a canonical hybrid X25519 + ML-KEM-768 wrapped key envelope addressed to (workspace, epoch, device). Envelopes addressed to a superseded or missing epoch fail closed with WKEK_EPOCH_STALE.",
+        "operationId": "postWrappedKeyEnvelope",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          },
+          {
+            "$ref": "#/components/parameters/ResourceId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnvelopeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Envelope stored."
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/resources/{res}/commitment": {
+      "post": {
+        "summary": "Apply a BlobFreshnessCommitment CAS",
+        "description": "Applies expected_revision -> revision + 1 with prev_blob_sha256 chaining and the one-way commitment ratchet. Stale WKEK epochs reject uploads with WKEK_EPOCH_STALE.",
+        "operationId": "postBlobFreshnessCommitment",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          },
+          {
+            "$ref": "#/components/parameters/ResourceId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommitmentRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Commitment applied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitmentResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Single Authorization: Bearer token; missing, malformed, or duplicate headers fail closed with 401, wrong tokens with 403."
+      }
+    },
+    "parameters": {
+      "WorkspaceId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Validated workspace identifier (ASCII allowlist [A-Za-z0-9._:@-]).",
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:@-]{1,128}$"
+        }
+      },
+      "ResourceId": {
+        "name": "res",
+        "in": "path",
+        "required": true,
+        "description": "Validated opaque resource identifier (ASCII allowlist [A-Za-z0-9._:@-]).",
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:@-]{1,128}$"
+        }
+      }
+    },
+    "schemas": {
+      "HexStatement": {
+        "type": "string",
+        "description": "Hex-encoded raw canonical signed-statement bytes (bounded by MAX_BODY_BYTES).",
+        "pattern": "^[0-9a-fA-F]*$"
+      },
+      "AuthorityStatementResponse": {
+        "type": "object",
+        "required": ["workspace_id", "raw_bytes_hex"],
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "raw_bytes_hex": {
+            "type": "string",
+            "description": "Exact canonical signed-statement bytes that verified successfully."
+          }
+        }
+      },
+      "WkekEpochCommitmentResponse": {
+        "type": "object",
+        "required": ["workspace_id", "raw_bytes_hex"],
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "raw_bytes_hex": {
+            "type": "string",
+            "description": "Exact canonical signed-statement bytes that verified successfully."
+          }
+        }
+      },
+      "WkekEpochResponse": {
+        "type": "object",
+        "required": ["epoch", "status"],
+        "properties": {
+          "epoch": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": ["ACTIVE", "STALE"]
+          }
+        }
+      },
+      "EnvelopeRequest": {
+        "type": "object",
+        "required": ["epoch", "device_id_hex", "envelope_bytes_hex"],
+        "properties": {
+          "epoch": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 1
+          },
+          "device_id_hex": {
+            "type": "string",
+            "description": "Hex-encoded 32-byte device public key."
+          },
+          "envelope_bytes_hex": {
+            "type": "string",
+            "description": "Hex-encoded canonical hybrid key-wrap envelope bytes."
+          }
+        }
+      },
+      "CommitmentRequest": {
+        "type": "object",
+        "required": ["expected_revision", "prev_blob_sha256_hex", "new_blob_sha256_hex"],
+        "properties": {
+          "expected_revision": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "prev_blob_sha256_hex": {
+            "type": "string",
+            "description": "Hex-encoded SHA-256 of the previous committed blob (32 bytes)."
+          },
+          "new_blob_sha256_hex": {
+            "type": "string",
+            "description": "Hex-encoded SHA-256 of the newly committed blob (32 bytes)."
+          }
+        }
+      },
+      "CommitmentResponse": {
+        "type": "object",
+        "required": ["workspace_id", "resource_id", "revision"],
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "resource_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "uint64"
+          }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": [
+              "COMMITMENT_CONFLICT",
+              "BLOB_COMMITMENT_REQUIRED",
+              "WKEK_EPOCH_STALE",
+              "SIGNED_AUTHORITY_REQUIRED",
+              "CONFLICT",
+              "SERIALIZATION_FAILURE",
+              "DEADLOCK_DETECTED",
+              "FOREIGN_KEY_VIOLATION",
+              "INVALID_INPUT",
+              "NOT_FOUND",
+              "UNAUTHORIZED",
+              "VERIFICATION_FAILED",
+              "UNAVAILABLE",
+              "INTERNAL"
+            ],
+            "description": "Stable machine-readable error code; never SQL text, query parameters, key material, filenames, or paths."
+          }
+        }
+      }
+    },
+    "responses": {
+      "InvalidInput": {
+        "description": "Malformed input: invalid path identifiers, oversized bodies, malformed hex, or malformed JSON.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Missing, malformed, or duplicate Authorization: Bearer header.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "VerificationFailed": {
+        "description": "Wrong bearer token, forged/truncated/malleable/wrong-key statement bytes.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Unknown workspace, resource, or epoch.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "CAS precondition failure, stale WKEK epoch, duplicate commitment, or governance rollback.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      }
+    }
+  }
+}

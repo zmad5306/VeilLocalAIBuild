@@ -1,0 +1,932 @@
+#![forbid(unsafe_code)]
+
+//! Issue #48 — KeyVaultStore Axum routes & OpenAPI parity tests.
+//!
+//! Enforces 100% bidirectional `(method, path)` parity between the live Axum
+//! router route table (`veil_server::http::mounted_routes()`), the live router
+//! returned by `veil_server::http::build_router()`, and
+//! `docs/openapi/veil-server-v1.json`, and exercises the mounted HTTP surface
+//! against the InMemory backend (always) and the PostgreSQL backend (when
+//! `DATABASE_URL` is set) through the IDENTICAL generic test bodies — zero
+//! `#[ignore]` carve-outs.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
+use ed25519_dalek::SigningKey;
+use serde_json::Value;
+use tower::ServiceExt;
+use veil_core::{ResourceId, UserId, WorkspaceId};
+use veil_crypto::kem_wrap::{unwrap_key, wrap_key, HybridRecipientKeypair, UnwrapPolicy};
+use veil_crypto::signing::{
+    SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement, WorkspaceMember,
+    WorkspaceRole,
+};
+use veil_server::error::ServerError;
+use veil_server::http::{build_router, mounted_routes, AppState, DynKeyVaultStore, MAX_BODY_BYTES};
+use veil_server::types::{
+    AuthorityStatementRecord, BlobFreshnessCommitmentInput, OpaqueResource,
+    WkekEpochCommitmentRecord, WrappedKeyEnvelope,
+};
+use veil_server::{InMemoryKeyVaultStore, PostgresKeyVaultStore, ServerConfig};
+use zeroize::Zeroizing;
+
+const BEARER: &str = "test-bearer-token";
+
+// ---------------------------------------------------------------------------
+// Test harness helpers (zero unwrap/expect/panic)
+// ---------------------------------------------------------------------------
+
+struct TestFailure(String);
+
+impl std::fmt::Debug for TestFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Display for TestFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TestFailure {}
+
+impl From<ServerError> for TestFailure {
+    fn from(err: ServerError) -> Self {
+        Self(format!("{err}"))
+    }
+}
+
+type TestResult<T = ()> = Result<T, TestFailure>;
+
+fn fail(msg: impl Into<String>) -> TestFailure {
+    TestFailure(msg.into())
+}
+
+fn check(ok: bool, msg: impl Into<String>) -> TestResult {
+    if ok {
+        Ok(())
+    } else {
+        Err(fail(msg))
+    }
+}
+
+fn unique_suffix() -> &'static str {
+    static COUNTER: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+    static EPOCH: OnceLock<u64> = OnceLock::new();
+    let counter = COUNTER.get_or_init(|| std::sync::atomic::AtomicU64::new(0));
+    let epoch = EPOCH.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or_default()
+    });
+    let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Box::leak(format!("h{epoch:013x}-{n:04x}").into_boxed_str())
+}
+
+fn unique_workspace_id() -> TestResult<WorkspaceId> {
+    WorkspaceId::new(&format!("ws-http-{}", unique_suffix()))
+        .map_err(|_| fail("invalid generated workspace id"))
+}
+
+fn unique_resource_id() -> TestResult<ResourceId> {
+    ResourceId::new(&format!("res-http-{}", unique_suffix()))
+        .map_err(|_| fail("invalid generated resource id"))
+}
+
+fn authority_signer() -> SigningKey {
+    SigningKey::from_bytes(&[0x11u8; 32])
+}
+
+fn other_signer() -> SigningKey {
+    SigningKey::from_bytes(&[0x22u8; 32])
+}
+
+fn signer_pk() -> [u8; 32] {
+    authority_signer().verifying_key().to_bytes()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn signed_authority_bytes_with(
+    signer: &SigningKey,
+    workspace: &str,
+    seq: u64,
+) -> TestResult<Vec<u8>> {
+    let statement = WorkspaceAuthorityStatement {
+        workspace_id: WorkspaceId::new(workspace).map_err(|_| fail("valid workspace id"))?,
+        authority_seq: seq,
+        genesis_wk_version: 1,
+        members: vec![WorkspaceMember {
+            user_id: UserId::new("alice").map_err(|_| fail("valid user id"))?,
+            role: WorkspaceRole::Owner,
+        }],
+    };
+    SignedStatement::sign(signer, statement)
+        .map_err(|_| fail("sign authority statement"))?
+        .encode()
+        .map_err(|_| fail("encode signed authority statement"))
+}
+
+fn signed_authority_bytes(workspace: &str, seq: u64) -> TestResult<Vec<u8>> {
+    signed_authority_bytes_with(&authority_signer(), workspace, seq)
+}
+
+fn malleable_high_s_authority_bytes(workspace: &str, seq: u64) -> TestResult<Vec<u8>> {
+    // Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493.
+    const ORDER_L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xef,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ];
+    let raw = signed_authority_bytes(workspace, seq)?;
+    let mut signed: SignedStatement<WorkspaceAuthorityStatement> =
+        SignedStatement::decode(&raw).map_err(|_| fail("decode signed authority statement"))?;
+    let mut s_malleable = [0u8; 32];
+    let mut carry = 0u16;
+    for (i, out) in s_malleable.iter_mut().enumerate() {
+        let sum =
+            u16::from(signed.signature.ed25519_signature[32 + i]) + u16::from(ORDER_L[i]) + carry;
+        *out = sum as u8;
+        carry = sum >> 8;
+    }
+    check(carry == 0, "expected zero carry when adding group order L")?;
+    signed.signature.ed25519_signature[32..64].copy_from_slice(&s_malleable);
+    let malleable = signed
+        .encode()
+        .map_err(|_| fail("re-encode malleable statement"))?;
+    // Ensure wire framing still decodes cleanly so strict verification is what rejects it.
+    let _: SignedStatement<WorkspaceAuthorityStatement> =
+        SignedStatement::decode(&malleable).map_err(|_| fail("malleable framing decode"))?;
+    Ok(malleable)
+}
+
+fn signed_wkek_commitment_bytes(workspace: &str, wk_version: u64) -> TestResult<Vec<u8>> {
+    let commitment = WkekEpochCommitment {
+        workspace_id: WorkspaceId::new(workspace).map_err(|_| fail("valid workspace id"))?,
+        wk_version,
+        authority_seq: 1,
+        wkek_key_commitment: [0x42u8; 32],
+        recipient_devices_hash: [0x24u8; 32],
+    };
+    SignedStatement::sign(&authority_signer(), commitment)
+        .map_err(|_| fail("sign wkek commitment"))?
+        .encode()
+        .map_err(|_| fail("encode signed wkek commitment"))
+}
+
+fn test_config() -> ServerConfig {
+    ServerConfig {
+        database_url: None,
+        bearer_token: Zeroizing::new(BEARER.to_owned()),
+        authority_signer_pk: Zeroizing::new(signer_pk()),
+        allow_in_memory: true,
+        bind_addr: "127.0.0.1:0".to_owned(),
+    }
+}
+
+fn app(store: Arc<dyn DynKeyVaultStore>) -> TestResult<Router> {
+    let state = AppState::new(store, &test_config())?;
+    Ok(build_router(state))
+}
+
+fn req_builder(method: &str, uri: &str) -> axum::http::request::Builder {
+    Request::builder().method(method).uri(uri)
+}
+
+fn authed_req(method: &str, uri: &str, body: Body) -> TestResult<Request<Body>> {
+    req_builder(method, uri)
+        .header(header::AUTHORIZATION, format!("Bearer {BEARER}"))
+        .body(body)
+        .map_err(|_| fail("build authed request"))
+}
+
+async fn send(router: Router, req: Request<Body>) -> TestResult<(StatusCode, Vec<u8>)> {
+    let resp = router.oneshot(req).await.map_err(|_| fail("router call"))?;
+    let status = resp.status();
+    let body = to_bytes(resp.into_body(), MAX_BODY_BYTES + 1024)
+        .await
+        .map_err(|_| fail("read response body"))?;
+    Ok((status, body.to_vec()))
+}
+
+fn assert_no_leakage(body: &[u8]) -> TestResult {
+    let text = String::from_utf8_lossy(body);
+    for forbidden in [
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "postgres://",
+        "password",
+        BEARER,
+        "/etc",
+        "secret-note",
+    ] {
+        check(
+            !text.contains(forbidden),
+            format!("response leaked {forbidden:?}: {text}"),
+        )?;
+    }
+    Ok(())
+}
+
+fn assert_error_code(body: &[u8], expected: &str) -> TestResult {
+    assert_no_leakage(body)?;
+    let json: Value = serde_json::from_slice(body).map_err(|_| fail("json error body"))?;
+    check(
+        json["error"] == expected,
+        format!("expected error {expected:?}, got body: {json}"),
+    )
+}
+
+fn assert_status_and_error(
+    status: StatusCode,
+    body: &[u8],
+    expected_status: StatusCode,
+    expected_code: &str,
+) -> TestResult {
+    check(
+        status == expected_status,
+        format!(
+            "expected status {expected_status}, got {status} with body {}",
+            String::from_utf8_lossy(body)
+        ),
+    )?;
+    assert_error_code(body, expected_code)
+}
+
+// ---------------------------------------------------------------------------
+// OpenAPI bidirectional parity
+// ---------------------------------------------------------------------------
+
+fn openapi_document() -> TestResult<Value> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/openapi/veil-server-v1.json"
+    );
+    let raw = std::fs::read_to_string(path).map_err(|e| fail(format!("read openapi: {e}")))?;
+    serde_json::from_str(&raw).map_err(|e| fail(format!("parse openapi: {e}")))
+}
+
+fn documented_routes(doc: &Value) -> TestResult<Vec<(String, String)>> {
+    let mut routes = Vec::new();
+    let paths = doc["paths"]
+        .as_object()
+        .ok_or_else(|| fail("openapi paths object"))?;
+    for (path, ops) in paths {
+        let ops_obj = ops
+            .as_object()
+            .ok_or_else(|| fail("openapi path methods object"))?;
+        for method in ops_obj.keys() {
+            routes.push((method.to_uppercase(), path.clone()));
+        }
+    }
+    routes.sort();
+    Ok(routes)
+}
+
+#[test]
+fn openapi_document_has_100_percent_bidirectional_route_parity() -> TestResult {
+    let doc = openapi_document()?;
+    let mut mounted: Vec<(String, String)> = mounted_routes()
+        .into_iter()
+        .map(|(m, p)| (m.to_owned(), p.to_owned()))
+        .collect();
+    mounted.sort();
+    let documented = documented_routes(&doc)?;
+    check(
+        mounted == documented,
+        format!("route mismatch: mounted={mounted:?} documented={documented:?}"),
+    )
+}
+
+#[test]
+fn openapi_document_declares_bearer_security_scheme_and_error_codes() -> TestResult {
+    let doc = openapi_document()?;
+    check(
+        doc["components"]["securitySchemes"]["BearerAuth"]["scheme"] == "bearer"
+            && doc["components"]["securitySchemes"]["BearerAuth"]["type"] == "http",
+        "missing BearerAuth security scheme",
+    )?;
+    let codes = doc["components"]["schemas"]["ErrorBody"]["properties"]["error"]["enum"]
+        .as_array()
+        .ok_or_else(|| fail("missing ErrorBody error enum"))?;
+    for required in [
+        "COMMITMENT_CONFLICT",
+        "BLOB_COMMITMENT_REQUIRED",
+        "WKEK_EPOCH_STALE",
+        "SIGNED_AUTHORITY_REQUIRED",
+        "INVALID_INPUT",
+        "NOT_FOUND",
+        "UNAUTHORIZED",
+        "VERIFICATION_FAILED",
+        "UNAVAILABLE",
+    ] {
+        check(
+            codes.iter().any(|v| v == required),
+            format!("OpenAPI ErrorBody enum missing {required}"),
+        )?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_router_mounts_every_route_in_mounted_routes() -> TestResult {
+    let store: Arc<dyn DynKeyVaultStore> = Arc::new(InMemoryKeyVaultStore::new());
+    for (method, template) in mounted_routes() {
+        let uri = template
+            .replace("{id}", "ws-probe")
+            .replace("{res}", "res-probe");
+        let req = req_builder(method, &uri)
+            .body(Body::empty())
+            .map_err(|_| fail("build probe request"))?;
+        let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+        assert_status_and_error(status, &body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Client-side hybrid KEM unwrap checks (wrong recipient key & wrong AAD/HKDF)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wrong_recipient_key_and_wrong_aad_fail_client_side_unwrap() -> TestResult {
+    let recipient =
+        HybridRecipientKeypair::generate().map_err(|_| fail("generate recipient keypair"))?;
+    let wrong = HybridRecipientKeypair::generate().map_err(|_| fail("generate wrong keypair"))?;
+    let recipient_pk = recipient
+        .public_key()
+        .map_err(|_| fail("derive recipient public key"))?;
+    let plaintext = [0x5au8; 32];
+    let aad = b"ws=ws1;epoch=1;device=dev1";
+    let wrong_aad = b"ws=ws1;epoch=2;device=dev1";
+
+    let envelope = wrap_key(&recipient_pk, &plaintext, aad).map_err(|_| fail("wrap key"))?;
+    let unwrapped = unwrap_key(&recipient, &envelope, aad, UnwrapPolicy::HybridOnly)
+        .map_err(|_| fail("unwrap with matching key and aad"))?;
+    check(unwrapped.as_slice() == plaintext, "unwrapped key mismatch")?;
+
+    check(
+        unwrap_key(&wrong, &envelope, aad, UnwrapPolicy::HybridOnly).is_err(),
+        "wrong recipient key must fail closed",
+    )?;
+    check(
+        unwrap_key(&recipient, &envelope, wrong_aad, UnwrapPolicy::HybridOnly).is_err(),
+        "wrong AAD/HKDF binding must fail closed",
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Dual-backend matrix harness: InMemory (always) + PostgreSQL (when DATABASE_URL set)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum Backend {
+    InMemory,
+    Postgres,
+}
+
+impl Backend {
+    fn label(self) -> &'static str {
+        match self {
+            Backend::InMemory => "inmemory",
+            Backend::Postgres => "postgres",
+        }
+    }
+}
+
+async fn backend_stores() -> TestResult<Vec<(Backend, Arc<dyn DynKeyVaultStore>)>> {
+    let mut stores: Vec<(Backend, Arc<dyn DynKeyVaultStore>)> =
+        vec![(Backend::InMemory, Arc::new(InMemoryKeyVaultStore::new()))];
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        let pg = PostgresKeyVaultStore::connect(&url).await?;
+        stores.push((Backend::Postgres, Arc::new(pg)));
+    }
+    Ok(stores)
+}
+
+async fn run_backend_matrix<F>(name: &str, body: F) -> TestResult
+where
+    F: Fn(Arc<dyn DynKeyVaultStore>) -> Pin<Box<dyn Future<Output = TestResult> + Send>>,
+{
+    for (backend, store) in backend_stores().await? {
+        body(store)
+            .await
+            .map_err(|e| fail(format!("[{name} on {}] {e}", backend.label())))?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP handler tests across InMemory and PostgreSQL
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn http_auth_headers_fail_closed_with_401_and_403() -> TestResult {
+    run_backend_matrix("http_auth_headers", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let uri = format!("/v1/workspaces/{}/roles", wid.as_str());
+
+            // Missing Authorization header -> 401 UNAUTHORIZED
+            let req = req_builder("GET", &uri)
+                .body(Body::empty())
+                .map_err(|_| fail("build missing auth req"))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
+
+            // Malformed Authorization header -> 401 UNAUTHORIZED
+            let req = req_builder("GET", &uri)
+                .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
+                .body(Body::empty())
+                .map_err(|_| fail("build malformed auth req"))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
+
+            // Duplicate Authorization header -> 401 UNAUTHORIZED
+            let req = req_builder("GET", &uri)
+                .header(header::AUTHORIZATION, format!("Bearer {BEARER}"))
+                .header(header::AUTHORIZATION, format!("Bearer {BEARER}"))
+                .body(Body::empty())
+                .map_err(|_| fail("build duplicate auth req"))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
+
+            // Wrong bearer token -> 403 VERIFICATION_FAILED
+            let req = req_builder("GET", &uri)
+                .header(header::AUTHORIZATION, "Bearer wrong-token")
+                .body(Body::empty())
+                .map_err(|_| fail("build wrong token req"))?;
+            let (status, body) = send(app(store)?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn http_path_traversal_and_oversized_body_are_400() -> TestResult {
+    run_backend_matrix("http_input_bounds", |store| {
+        Box::pin(async move {
+            // Path traversal workspace ID -> 400 INVALID_INPUT
+            let req = authed_req("GET", "/v1/workspaces/..%2F..%2Fetc/roles", Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Path traversal resource ID -> 400 INVALID_INPUT
+            let wid = unique_workspace_id()?;
+            let req = authed_req(
+                "POST",
+                &format!(
+                    "/v1/workspaces/{}/resources/..%2Fsecret-note/envelopes",
+                    wid.as_str()
+                ),
+                Body::from("{}"),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Oversized request body -> 400 INVALID_INPUT
+            let oversized = vec![b'a'; MAX_BODY_BYTES + 1];
+            let req = authed_req(
+                "POST",
+                &format!("/v1/workspaces/{}/authority", wid.as_str()),
+                Body::from(oversized),
+            )?;
+            let (status, body) = send(app(store)?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn http_authority_statement_verification_and_monotonicity() -> TestResult {
+    run_backend_matrix("http_authority_statement", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let other_wid = unique_workspace_id()?;
+            let auth_uri = format!("/v1/workspaces/{}/authority", wid.as_str());
+            let roles_uri = format!("/v1/workspaces/{}/roles", wid.as_str());
+
+            // Non-hex input -> 400 INVALID_INPUT
+            let req = authed_req("POST", &auth_uri, Body::from("not-hex!"))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Forged bytes -> 403 VERIFICATION_FAILED
+            let forged = hex_encode(&[0u8; 64]);
+            let req = authed_req("POST", &auth_uri, Body::from(forged))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            let valid = signed_authority_bytes(wid.as_str(), 1)?;
+
+            // Truncated -> 403 VERIFICATION_FAILED
+            let req = authed_req(
+                "POST",
+                &auth_uri,
+                Body::from(hex_encode(&valid[..valid.len() - 1])),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Trailing byte -> 403 VERIFICATION_FAILED
+            let mut trailing = valid.clone();
+            trailing.push(0x00);
+            let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&trailing)))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Wrong signer key -> 403 VERIFICATION_FAILED
+            let wrong_key = signed_authority_bytes_with(&other_signer(), wid.as_str(), 1)?;
+            let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&wrong_key)))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Malleable high-S Ed25519 signature -> 403 VERIFICATION_FAILED
+            let malleable = malleable_high_s_authority_bytes(wid.as_str(), 1)?;
+            let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&malleable)))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Wrong workspace binding -> 400 INVALID_INPUT
+            let wrong_ws = signed_authority_bytes(other_wid.as_str(), 1)?;
+            let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&wrong_ws)))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Valid statement persists and round-trips through GET /roles
+            let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&valid)))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json["raw_bytes_hex"] == hex_encode(&valid),
+                "post body mismatch",
+            )?;
+
+            let req = authed_req("GET", &roles_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json["raw_bytes_hex"] == hex_encode(&valid),
+                "roles body mismatch",
+            )?;
+
+            // Duplicate authority sequence -> 409 CONFLICT
+            let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&valid)))?;
+            let (status, body) = send(app(store)?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "CONFLICT")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn http_wkek_commitment_and_rotate_routes() -> TestResult {
+    run_backend_matrix("http_wkek_routes", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rotate_uri = format!("/v1/workspaces/{}/rotate-wkek", wid.as_str());
+            let commit_uri = format!("/v1/workspaces/{}/wkek-commitment", wid.as_str());
+
+            // Unknown workspace rotation -> 404 NOT_FOUND
+            let req = authed_req("POST", &rotate_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+
+            // Seed epoch 1 (ACTIVE)
+            store.create_wkek_epoch(wid.clone()).await?;
+
+            // Forged wkek-commitment -> 403 VERIFICATION_FAILED
+            let req = authed_req("POST", &commit_uri, Body::from(hex_encode(&[0xaa; 64])))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Valid wkek-commitment -> 200
+            let raw = signed_wkek_commitment_bytes(wid.as_str(), 1)?;
+            let req = authed_req("POST", &commit_uri, Body::from(hex_encode(&raw)))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json["raw_bytes_hex"] == hex_encode(&raw),
+                "wkek commitment mismatch",
+            )?;
+
+            // Duplicate wkek-commitment -> 409 CONFLICT
+            let req = authed_req("POST", &commit_uri, Body::from(hex_encode(&raw)))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "CONFLICT")?;
+
+            // Mark stale -> wkek-commitment fails with 409 WKEK_EPOCH_STALE
+            store.mark_wkek_epoch_stale(wid.clone()).await?;
+            let raw2 = signed_wkek_commitment_bytes(wid.as_str(), 2)?;
+            let req = authed_req("POST", &commit_uri, Body::from(hex_encode(&raw2)))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+
+            // Recovery rotation from STALE -> 200 epoch 2 ACTIVE
+            let req = authed_req("POST", &rotate_uri, Body::empty())?;
+            let (status, body) = send(app(store)?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["epoch"] == 2, "expected epoch 2")?;
+            check(json["status"] == "ACTIVE", "expected ACTIVE status")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn http_blob_commitment_cas_and_staleness() -> TestResult {
+    run_backend_matrix("http_blob_commitment", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rid = unique_resource_id()?;
+            let uri = format!(
+                "/v1/workspaces/{}/resources/{}/commitment",
+                wid.as_str(),
+                rid.as_str()
+            );
+            let zero_hex = hex_encode(&[0u8; 32]);
+            let sha1_hex = hex_encode(&[0x01u8; 32]);
+            let sha2_hex = hex_encode(&[0x02u8; 32]);
+            let payload1 = format!(
+                r#"{{"expected_revision":0,"prev_blob_sha256_hex":"{zero_hex}","new_blob_sha256_hex":"{sha1_hex}"}}"#
+            );
+            let payload2 = format!(
+                r#"{{"expected_revision":0,"prev_blob_sha256_hex":"{zero_hex}","new_blob_sha256_hex":"{sha2_hex}"}}"#
+            );
+
+            // Seed epoch + initial resource row
+            store.create_wkek_epoch(wid.clone()).await?;
+            let missing_rid = unique_resource_id()?;
+            let req = authed_req(
+                "POST",
+                &format!(
+                    "/v1/workspaces/{}/resources/{}/commitment",
+                    wid.as_str(),
+                    missing_rid.as_str()
+                ),
+                Body::from(payload1.clone()),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+
+            store
+                .put_resource(&OpaqueResource {
+                    workspace_id: wid.clone(),
+                    resource_id: rid,
+                    head_blob_sha256: None,
+                    revision: 0,
+                })
+                .await?;
+
+            // First write wins: 0 -> 1
+            let req = authed_req("POST", &uri, Body::from(payload1))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(status == StatusCode::OK, format!("expected 200, got {status}"))?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["revision"] == 1, "expected revision 1")?;
+
+            // Second write with stale expected_revision -> 409 COMMITMENT_CONFLICT
+            let req = authed_req("POST", &uri, Body::from(payload2.clone()))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
+
+            // Mark WKEK epoch stale -> 409 WKEK_EPOCH_STALE
+            store.mark_wkek_epoch_stale(wid).await?;
+            let req = authed_req("POST", &uri, Body::from(payload2))?;
+            let (status, body) = send(app(store)?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn http_envelope_routes_enforce_epoch_and_validation() -> TestResult {
+    run_backend_matrix("http_envelopes", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rid = unique_resource_id()?;
+            let uri = format!(
+                "/v1/workspaces/{}/resources/{}/envelopes",
+                wid.as_str(),
+                rid.as_str()
+            );
+
+            // Malformed JSON -> 400 INVALID_INPUT
+            let req = authed_req("POST", &uri, Body::from("not-json"))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            store.create_wkek_epoch(wid.clone()).await?;
+            let device_hex = hex_encode(&[0x77u8; 32]);
+            let epoch1_body = format!(
+                r#"{{"epoch":1,"device_id_hex":"{device_hex}","envelope_bytes_hex":"aabb"}}"#
+            );
+
+            // Current epoch -> 204 NO_CONTENT
+            let req = authed_req("POST", &uri, Body::from(epoch1_body.clone()))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::NO_CONTENT && body.is_empty(),
+                format!("expected empty 204, got {status}"),
+            )?;
+
+            // Rotate to epoch 2 -> epoch 1 envelope is superseded (409 WKEK_EPOCH_STALE)
+            store.rotate_wkek_epoch(wid).await?;
+            let req = authed_req("POST", &uri, Body::from(epoch1_body))?;
+            let (status, body) = send(app(store)?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Direct DynKeyVaultStore dual-backend parity matrix
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn backend_matrix_authority_statement_flow() -> TestResult {
+    run_backend_matrix("authority_statement_flow", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let bytes = signed_authority_bytes(wid.as_str(), 1)?;
+            let record = store
+                .put_authority_statement(
+                    &AuthorityStatementRecord {
+                        workspace_id: wid.clone(),
+                        raw_bytes: bytes.clone(),
+                    },
+                    &signer_pk(),
+                )
+                .await?;
+            check(record.raw_bytes == bytes, "stored authority bytes mismatch")?;
+            let fetched = store.get_authority_statement(wid.clone()).await?;
+            check(
+                fetched.raw_bytes == bytes,
+                "fetched authority bytes mismatch",
+            )?;
+            check(
+                store.has_verified_authority(wid).await?,
+                "expected has_verified_authority == true",
+            )?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn backend_matrix_blob_commitment_cas_chain() -> TestResult {
+    run_backend_matrix("blob_commitment_cas_chain", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rid = unique_resource_id()?;
+            store.create_wkek_epoch(wid.clone()).await?;
+            let stored = store
+                .put_resource(&OpaqueResource {
+                    workspace_id: wid.clone(),
+                    resource_id: rid.clone(),
+                    head_blob_sha256: None,
+                    revision: 0,
+                })
+                .await?;
+            check(stored.revision == 0, "expected initial revision 0")?;
+
+            let committed = store
+                .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+                    workspace_id: wid.clone(),
+                    resource_id: rid.clone(),
+                    expected_revision: 0,
+                    prev_blob_sha256: [0u8; 32],
+                    new_blob_sha256: [0x01u8; 32],
+                })
+                .await?;
+            check(committed.revision == 1, "expected committed revision 1")?;
+
+            let stale = store
+                .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+                    workspace_id: wid,
+                    resource_id: rid,
+                    expected_revision: 0,
+                    prev_blob_sha256: [0u8; 32],
+                    new_blob_sha256: [0x02u8; 32],
+                })
+                .await;
+            check(stale.is_err(), "stale CAS must fail closed")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn backend_matrix_wkek_epoch_rotation() -> TestResult {
+    run_backend_matrix("wkek_epoch_rotation", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let epoch = store.create_wkek_epoch(wid.clone()).await?;
+            check(epoch.epoch == 1, "expected initial epoch 1")?;
+            let rotated = store.rotate_wkek_epoch(wid.clone()).await?;
+            check(rotated.epoch == 2, "expected rotated epoch 2")?;
+            let current = store.get_wkek_epoch(wid).await?;
+            check(current.epoch == 2, "expected current epoch 2")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn backend_matrix_wrapped_key_envelope_round_trip() -> TestResult {
+    run_backend_matrix("wrapped_key_envelope_round_trip", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            store.create_wkek_epoch(wid.clone()).await?;
+            let device = [0x99u8; 32];
+            store
+                .put_wrapped_key_envelope(&WrappedKeyEnvelope {
+                    workspace_id: wid.clone(),
+                    epoch: 1,
+                    device_id: device,
+                    envelope_bytes: vec![0xaa, 0xbb],
+                })
+                .await?;
+            let fetched = store.get_wrapped_key_envelope(wid, 1, &device).await?;
+            check(
+                fetched.envelope_bytes == vec![0xaa, 0xbb],
+                "envelope bytes mismatch",
+            )?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn backend_matrix_wkek_epoch_commitment_flow() -> TestResult {
+    run_backend_matrix("wkek_epoch_commitment_flow", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            store.create_wkek_epoch(wid.clone()).await?;
+            let bytes = signed_wkek_commitment_bytes(wid.as_str(), 1)?;
+            let record = WkekEpochCommitmentRecord {
+                workspace_id: wid.clone(),
+                raw_bytes: bytes.clone(),
+            };
+            store
+                .put_wkek_epoch_commitment(&record, &signer_pk())
+                .await?;
+            let commitments = store.get_wkek_epoch_commitments(wid).await?;
+            check(commitments.len() == 1, "expected 1 wkek commitment")?;
+            check(
+                commitments[0].raw_bytes == bytes,
+                "wkek commitment bytes mismatch",
+            )?;
+            Ok(())
+        })
+    })
+    .await
+}
