@@ -692,6 +692,10 @@ fn writer_device_dpk(inputs: &GateInputs<'_>) -> Result<ed25519_dalek::Verifying
             .historical_roster
             .as_ref()
             .map(|h| &h.statement)
+            // Defense in depth: the historical fallback is only reachable for a
+            // genuine pre-revocation open (`pre_revocation_document == true`),
+            // even if a future refactor changes `verify_roster_step` ordering.
+            .filter(|_| inputs.pre_revocation_document)
             .filter(|hist| {
                 hist.user_id == roster.user_id
                     && hist.roster_seq == freshness.signer_roster_seq
@@ -764,11 +768,10 @@ fn verify_roster_step(inputs: &GateInputs<'_>) -> Result<()> {
     // A freshness commitment signed by a device that is absent from the
     // verified roster fails closed — except for a genuine historical
     // (pre-revocation) open, which claims a strictly older roster state and
-    // is proven by the historical roster snapshot checked below.
-    if !(signer_present
-        || inputs.historical_roster.is_some() && freshness.signer_roster_seq < roster.roster_seq)
-    {
-        return Err(CliError::verification_failed("signer-device-absent"));
+    // is proven by the fully-validated historical roster snapshot checked by
+    // `verify_historical_roster_snapshot`.
+    if !signer_present {
+        verify_historical_roster_snapshot(inputs)?;
     }
     // The freshness commitment cannot claim a signer roster state newer than
     // the verified roster statement itself.
@@ -793,41 +796,68 @@ fn verify_roster_step(inputs: &GateInputs<'_>) -> Result<()> {
         if !inputs.pre_revocation_document {
             return Err(CliError::verification_failed("revoked-signer"));
         }
-        // Genuine historical open: require a historical roster snapshot at
-        // (signer_root_generation, signer_roster_seq) signed by the SAME pinned
-        // Owner RPK_u where the signer device was Active and whose
-        // roster_seq is strictly older than the latest roster.
-        let historical = inputs
-            .historical_roster
-            .as_ref()
-            .ok_or(CliError::verification_failed("revoked-signer"))?;
-        verify_signature(historical, inputs.signer_root_key)?;
-        let hist = &historical.statement;
-        // Reject duplicate `device_id` entries in the historical snapshot too
-        // (same tampering signal as the primary/rotator rosters).
-        let mut seen_hist_devices: std::collections::BTreeSet<&str> =
-            std::collections::BTreeSet::new();
-        for device in &hist.devices {
-            if !seen_hist_devices.insert(device.device_id.as_str()) {
-                return Err(CliError::verification_failed("duplicate-roster-device"));
-            }
+        verify_historical_roster_snapshot(inputs)?;
+    }
+    Ok(())
+}
+
+/// Validate the optional historical roster snapshot used to rescue a
+/// pre-revocation open whose freshness signer device is absent from or Revoked
+/// in the current verified roster. Enforces, in order:
+///
+/// 1. [`GateInputs::pre_revocation_document`] is `true` (a historical snapshot
+///    can NEVER rescue a current open);
+/// 2. the snapshot signature strictly verifies against the pinned Owner `RPK_u`
+///    ([`GateInputs::signer_root_key`]);
+/// 3. no duplicate `device_id` entries in the snapshot;
+/// 4. `hist.user_id == roster.user_id`,
+///    `hist.root_generation == freshness.signer_root_generation`,
+///    `hist.roster_seq == freshness.signer_roster_seq`, and
+///    `hist.roster_seq < roster.roster_seq`;
+/// 5. the signer device is present in the snapshot with
+///    [`DeviceStatus::Active`].
+///
+/// Every failure uses the existing static reason codes
+/// (`signer-device-absent` / `invalid-signature` / `duplicate-roster-device` /
+/// `revoked-signer`); no new error variants are introduced.
+fn verify_historical_roster_snapshot(inputs: &GateInputs<'_>) -> Result<()> {
+    // A historical snapshot can NEVER rescue a current open: without the
+    // pre-revocation hint the signer device is simply absent from the current
+    // verified roster.
+    if !inputs.pre_revocation_document {
+        return Err(CliError::verification_failed("signer-device-absent"));
+    }
+    let historical = inputs
+        .historical_roster
+        .as_ref()
+        .ok_or(CliError::verification_failed("signer-device-absent"))?;
+    verify_signature(historical, inputs.signer_root_key)?;
+    let hist = &historical.statement;
+    let roster = &inputs.roster.statement;
+    let freshness = &inputs.freshness.statement;
+    // Reject duplicate `device_id` entries in the historical snapshot too
+    // (same tampering signal as the primary/rotator rosters).
+    let mut seen_hist_devices: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for device in &hist.devices {
+        if !seen_hist_devices.insert(device.device_id.as_str()) {
+            return Err(CliError::verification_failed("duplicate-roster-device"));
         }
-        if hist.user_id != roster.user_id
-            || hist.root_generation != freshness.signer_root_generation
-            || hist.roster_seq != freshness.signer_roster_seq
-        {
-            return Err(CliError::verification_failed("revoked-signer"));
-        }
-        if hist.roster_seq >= roster.roster_seq {
-            return Err(CliError::verification_failed("revoked-signer"));
-        }
-        let hist_active = hist
-            .devices
-            .iter()
-            .any(|d| d.device_id == freshness.signer_device_id && d.status == DeviceStatus::Active);
-        if !hist_active {
-            return Err(CliError::verification_failed("revoked-signer"));
-        }
+    }
+    if hist.user_id != roster.user_id
+        || hist.root_generation != freshness.signer_root_generation
+        || hist.roster_seq != freshness.signer_roster_seq
+    {
+        return Err(CliError::verification_failed("revoked-signer"));
+    }
+    if hist.roster_seq >= roster.roster_seq {
+        return Err(CliError::verification_failed("revoked-signer"));
+    }
+    let hist_active = hist
+        .devices
+        .iter()
+        .any(|d| d.device_id == freshness.signer_device_id && d.status == DeviceStatus::Active);
+    if !hist_active {
+        return Err(CliError::verification_failed("revoked-signer"));
     }
     Ok(())
 }

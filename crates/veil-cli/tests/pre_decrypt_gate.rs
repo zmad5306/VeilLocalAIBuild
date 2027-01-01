@@ -688,7 +688,8 @@ fn duplicate_missing_and_mismatched_roster_entries_fail_closed() -> TestResult {
         "expected duplicate-roster-device",
     )?;
 
-    // Missing signer device in roster.
+    // Missing signer device in roster (no historical snapshot supplied at
+    // all): the gate must fail closed with signer-device-absent.
     let other_dev = device_id("device-other")?;
     let r = fx.sign_roster(
         &fx.owner_signer,
@@ -773,7 +774,7 @@ fn historical_revoked_signer_cross_checks_pinned_identity_state() -> TestResult 
     inputs.pre_revocation_document = true;
     check(
         open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
-            == Some(CliError::verification_failed("revoked-signer")),
+            == Some(CliError::verification_failed("signer-device-absent")),
         "newer revoked signer must fail closed even with pre_revocation_document=true",
     )?;
     check(
@@ -904,6 +905,419 @@ fn historical_revoked_signer_cross_checks_pinned_identity_state() -> TestResult 
         "expected signer-roster-mismatch",
     )?;
     check(counter.calls() == 0, "decryptor called on roster mismatch")?;
+    Ok(())
+}
+
+#[test]
+fn removed_signer_device_with_forged_or_unsigned_historical_roster_fails_closed() -> TestResult {
+    let fx = GateFixture::new("removed-forged-hist")?;
+    let counter = CountingDecryptor::new();
+
+    // Pin identity at (root_generation = 1, highest_roster_seq = 5).
+    fx.identity_store
+        .verify_and_advance(&fx.user_id, fx.owner_root_key.as_bytes(), 1, 5)
+        .map_err(|e| fail(format!("{e}")))?;
+
+    // Current roster: the freshness signer device has been REMOVED entirely.
+    let other_dev = device_id("device-other")?;
+    let r = fx.sign_roster(
+        &fx.owner_signer,
+        1,
+        5,
+        vec![fx.device_record(other_dev, DeviceStatus::Active)],
+    )?;
+    let a = fx.sign_authority(&fx.owner_signer, 1, 1)?;
+    let e = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let f = fx.sign_freshness(
+        &fx.writer_signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        4,
+    )?;
+
+    // Attacker-forged historical roster signed with an ATTACKER keypair,
+    // listing the removed signer device as Active with an attacker-controlled
+    // DPK. The gate must reject it: the snapshot signature never verifies
+    // against the pinned Owner RPK_u.
+    let attacker_signer = signing_key(0x99);
+    let attacker_dpk = attacker_signer.verifying_key();
+    let forged_hist =
+        fx.device_record_with_dpk(fx.device_id.clone(), attacker_dpk, DeviceStatus::Active);
+    let forged = SignedStatement::sign(
+        &attacker_signer,
+        DeviceRosterStatement {
+            user_id: fx.user_id.clone(),
+            root_generation: 1,
+            roster_seq: 4,
+            devices: vec![forged_hist],
+        },
+    )
+    .map_err(|e| fail(format!("sign forged historical roster: {e}")))?;
+
+    let mut inputs =
+        fx.default_inputs(r.clone(), a.clone(), e.clone(), f.clone(), &fx.sealed_blob)?;
+    inputs.pre_revocation_document = true;
+    inputs.historical_roster = Some(forged);
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected forged historical roster rejection"))?;
+    check(
+        err == CliError::verification_failed("invalid-signature"),
+        "forged historical roster must fail closed",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called on forged historical roster",
+    )?;
+
+    // Unsigned variant: a self-declared historical roster signed with a DIFFERENT
+    // (non-pinned) root key — its signature never verifies against the pinned
+    // Owner RPK_u — also fails closed.
+    let rogue_signer = signing_key(0x55);
+    let zeroed = SignedStatement::sign(
+        &rogue_signer,
+        DeviceRosterStatement {
+            user_id: fx.user_id.clone(),
+            root_generation: 1,
+            roster_seq: 4,
+            devices: vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Active)],
+        },
+    )
+    .map_err(|e| fail(format!("sign rogue historical roster: {e}")))?;
+    let mut inputs = fx.default_inputs(r, a.clone(), e.clone(), f, &fx.sealed_blob)?;
+    inputs.pre_revocation_document = true;
+    inputs.historical_roster = Some(zeroed);
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected unsigned historical roster rejection"))?;
+    check(
+        err == CliError::verification_failed("invalid-signature"),
+        "unsigned historical roster must fail closed",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called on unsigned historical roster",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn removed_signer_device_with_valid_historical_roster_requires_pre_revocation_hint() -> TestResult {
+    let fx = GateFixture::new("removed-no-hint")?;
+    let counter = CountingDecryptor::new();
+    let real = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
+
+    fx.identity_store
+        .verify_and_advance(&fx.user_id, fx.owner_root_key.as_bytes(), 1, 5)
+        .map_err(|e| fail(format!("{e}")))?;
+
+    // Current roster without the signer device; historical snapshot at
+    // roster_seq = 4 signed by the genuine Owner root key with the signer
+    // device Active.
+    let other_dev = device_id("device-other-3")?;
+    let r = fx.sign_roster(
+        &fx.owner_signer,
+        1,
+        5,
+        vec![fx.device_record(other_dev, DeviceStatus::Active)],
+    )?;
+    let a = fx.sign_authority(&fx.owner_signer, 1, 1)?;
+    let e = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let f = fx.sign_freshness(
+        &fx.writer_signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        4,
+    )?;
+    let hist = SignedStatement::sign(
+        &fx.owner_signer,
+        DeviceRosterStatement {
+            user_id: fx.user_id.clone(),
+            root_generation: 1,
+            roster_seq: 4,
+            devices: vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Active)],
+        },
+    )
+    .map_err(|e| fail(format!("sign historical roster: {e}")))?;
+
+    // pre_revocation_document = false: even a cryptographically valid
+    // historical snapshot cannot rescue the removed signer device. The gate
+    // fails closed with the signer-device-absent reason code.
+    let mut inputs = fx.default_inputs(r, a.clone(), e.clone(), f, &fx.sealed_blob)?;
+    inputs.historical_roster = Some(hist);
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected historical fallback rejection without hint"))?;
+    check(
+        err == CliError::verification_failed("signer-device-absent"),
+        "historical fallback without pre_revocation hint must fail closed",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called without pre_revocation hint",
+    )?;
+
+    // Positive regression: with pre_revocation_document = true the same
+    // statements open end-to-end and the plaintext matches the fixture.
+    let r_removed = fx.sign_roster(
+        &fx.owner_signer,
+        1,
+        5,
+        vec![fx.device_record(device_id("device-other-4")?, DeviceStatus::Active)],
+    )?;
+    let f_hist = fx.sign_freshness(
+        &fx.writer_signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        4,
+    )?;
+    let hist_ok = SignedStatement::sign(
+        &fx.owner_signer,
+        DeviceRosterStatement {
+            user_id: fx.user_id.clone(),
+            root_generation: 1,
+            roster_seq: 4,
+            devices: vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Active)],
+        },
+    )
+    .map_err(|e| fail(format!("sign historical roster: {e}")))?;
+    let mut inputs_ok =
+        fx.default_inputs(r_removed, a.clone(), e.clone(), f_hist, &fx.sealed_blob)?;
+    inputs_ok.pre_revocation_document = true;
+    inputs_ok.historical_roster = Some(hist_ok);
+    let (_, pt) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs_ok, &real)
+        .map_err(|e| fail(format!("historical open failed: {e}")))?;
+    check(
+        pt.as_slice() == fx.plaintext.as_slice(),
+        "historical plaintext mismatch",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn removed_signer_device_with_tampered_historical_snapshot_fails_closed() -> TestResult {
+    let fx = GateFixture::new("removed-tampered-hist")?;
+    let counter = CountingDecryptor::new();
+
+    fx.identity_store
+        .verify_and_advance(&fx.user_id, fx.owner_root_key.as_bytes(), 1, 5)
+        .map_err(|e| fail(format!("{e}")))?;
+
+    let other_dev = device_id("device-other-5")?;
+    let r = fx.sign_roster(
+        &fx.owner_signer,
+        1,
+        5,
+        vec![fx.device_record(other_dev, DeviceStatus::Active)],
+    )?;
+    let a = fx.sign_authority(&fx.owner_signer, 1, 1)?;
+    let e = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let f = fx.sign_freshness(
+        &fx.writer_signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        4,
+    )?;
+
+    // 1. Historical snapshot whose signer device is Revoked: fails closed.
+    let revoked_hist = SignedStatement::sign(
+        &fx.owner_signer,
+        DeviceRosterStatement {
+            user_id: fx.user_id.clone(),
+            root_generation: 1,
+            roster_seq: 4,
+            devices: vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Revoked)],
+        },
+    )
+    .map_err(|e| fail(format!("sign revoked historical roster: {e}")))?;
+    let mut inputs =
+        fx.default_inputs(r.clone(), a.clone(), e.clone(), f.clone(), &fx.sealed_blob)?;
+    inputs.pre_revocation_document = true;
+    inputs.historical_roster = Some(revoked_hist);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("revoked-signer")),
+        "Revoked signer in historical snapshot must fail closed",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called on revoked historical signer",
+    )?;
+
+    // 2. Historical snapshot with duplicate device_id entries.
+    let dup_hist = SignedStatement::sign(
+        &fx.owner_signer,
+        DeviceRosterStatement {
+            user_id: fx.user_id.clone(),
+            root_generation: 1,
+            roster_seq: 4,
+            devices: vec![
+                fx.device_record(fx.device_id.clone(), DeviceStatus::Active),
+                fx.device_record(fx.device_id.clone(), DeviceStatus::Active),
+            ],
+        },
+    )
+    .map_err(|e| fail(format!("sign duplicate historical roster: {e}")))?;
+    let mut inputs =
+        fx.default_inputs(r.clone(), a.clone(), e.clone(), f.clone(), &fx.sealed_blob)?;
+    inputs.pre_revocation_document = true;
+    inputs.historical_roster = Some(dup_hist);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("duplicate-roster-device")),
+        "duplicate historical device must fail closed",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called on duplicate historical devices",
+    )?;
+
+    // 3. Historical snapshot with the WRONG root_generation.
+    let wrong_gen_hist = SignedStatement::sign(
+        &fx.owner_signer,
+        DeviceRosterStatement {
+            user_id: fx.user_id.clone(),
+            root_generation: 2,
+            roster_seq: 4,
+            devices: vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Active)],
+        },
+    )
+    .map_err(|e| fail(format!("sign wrong-generation historical roster: {e}")))?;
+    let mut inputs =
+        fx.default_inputs(r.clone(), a.clone(), e.clone(), f.clone(), &fx.sealed_blob)?;
+    inputs.pre_revocation_document = true;
+    inputs.historical_roster = Some(wrong_gen_hist);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("revoked-signer")),
+        "wrong historical root_generation must fail closed",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called on wrong historical root_generation",
+    )?;
+
+    // 4. Historical snapshot with roster_seq >= current roster.roster_seq.
+    let same_seq_hist = SignedStatement::sign(
+        &fx.owner_signer,
+        DeviceRosterStatement {
+            user_id: fx.user_id.clone(),
+            root_generation: 1,
+            roster_seq: 5,
+            devices: vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Active)],
+        },
+    )
+    .map_err(|e| fail(format!("sign same-seq historical roster: {e}")))?;
+    let f_seq5 = fx.sign_freshness(
+        &fx.writer_signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        5,
+    )?;
+    let mut inputs = fx.default_inputs(r, a, e, f_seq5, &fx.sealed_blob)?;
+    inputs.pre_revocation_document = true;
+    inputs.historical_roster = Some(same_seq_hist);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("revoked-signer")),
+        "historical roster_seq >= current must fail closed",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called on non-strictly-older historical roster",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn removed_signer_device_with_valid_active_historical_roster_opens_end_to_end() -> TestResult {
+    let fx = GateFixture::new("removed-valid-hist")?;
+    let counter = CountingDecryptor::new();
+    let real = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
+
+    fx.identity_store
+        .verify_and_advance(&fx.user_id, fx.owner_root_key.as_bytes(), 1, 5)
+        .map_err(|e| fail(format!("{e}")))?;
+
+    // Current roster without the signer device; genuine historical snapshot at
+    // roster_seq = 4 signed by the pinned Owner RPK_u with the signer device
+    // Active; pre_revocation_document = true. The gate must approve and the
+    // blob must decrypt to the fixture plaintext.
+    let other_dev = device_id("device-other-6")?;
+    let r = fx.sign_roster(
+        &fx.owner_signer,
+        1,
+        5,
+        vec![fx.device_record(other_dev, DeviceStatus::Active)],
+    )?;
+    let a = fx.sign_authority(&fx.owner_signer, 1, 1)?;
+    let e = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let f = fx.sign_freshness(
+        &fx.writer_signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        4,
+    )?;
+    let hist = SignedStatement::sign(
+        &fx.owner_signer,
+        DeviceRosterStatement {
+            user_id: fx.user_id.clone(),
+            root_generation: 1,
+            roster_seq: 4,
+            devices: vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Active)],
+        },
+    )
+    .map_err(|e| fail(format!("sign historical roster: {e}")))?;
+
+    let mut inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob)?;
+    inputs.pre_revocation_document = true;
+    inputs.historical_roster = Some(hist);
+    let (_, pt) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &real)
+        .map_err(|e| fail(format!("historical open failed: {e}")))?;
+    check(
+        pt.as_slice() == fx.plaintext.as_slice(),
+        "historical plaintext mismatch",
+    )?;
+    check(
+        counter.calls() == 0,
+        "counting decryptor invoked unexpectedly",
+    )?;
     Ok(())
 }
 
