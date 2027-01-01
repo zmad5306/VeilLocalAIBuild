@@ -49,5 +49,6 @@ CREATE TABLE blob_freshness_commitments (
 );
 CREATE INDEX blob_freshness_commitments_workspace_idx
     ON blob_freshness_commitments (workspace_id);
-CREATE INDEX blob_freshness_commitments_resource_idx
-    ON blob_freshness_commitments (workspace_id, resource_id, revision);
+-- No separate (workspace_id, resource_id, revision) index: the UNIQUE
+-- (workspace_id, resource_id, revision) constraint above already provides an
+-- equivalent B-tree for the ascending-revision read path.

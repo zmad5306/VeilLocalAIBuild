@@ -24,8 +24,8 @@ use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::blob_stream::OpaqueBlobName;
 use veil_crypto::kem_wrap::{unwrap_key, wrap_key, HybridRecipientKeypair, UnwrapPolicy};
 use veil_crypto::signing::{
-    SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement, WorkspaceMember,
-    WorkspaceRole,
+    CanonicalStatement, SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement,
+    WorkspaceMember, WorkspaceRole,
 };
 use veil_server::error::{ErrorCode, ServerError};
 use veil_server::http::{build_router, mounted_routes, AppState, DynKeyVaultStore, MAX_BODY_BYTES};
@@ -295,6 +295,81 @@ fn signed_blob_commitment_json(
         meta.revision - 1,
         hex_encode(&raw)
     ))
+}
+
+/// Corrupt one byte of the Ed25519 signature PAYLOAD in place (the final
+/// signature byte, immediately before the trailing 1-byte `pq_flag`), leaving
+/// the wire framing intact. Returns the mutated bytes; only strict Ed25519
+/// verification can reject them.
+fn corrupted_signature_bytes<T: CanonicalStatement>(raw: &[u8]) -> TestResult<Vec<u8>> {
+    let signed: SignedStatement<T> =
+        SignedStatement::decode(raw).map_err(|_| fail("decode before corruption"))?;
+    check(
+        signed.signature.ed25519_signature.len() == 64,
+        "Ed25519 signature must be 64 bytes before corruption",
+    )?;
+    let original = signed.signature.ed25519_signature[63];
+    // Flip the final byte deterministically: zero when nonzero, else one.
+    let corrupted_byte = if original == 0 { 1u8 } else { 0u8 };
+    let mut out = raw.to_vec();
+    // The final signature byte sits immediately before the trailing pq_flag.
+    let last_sig_index = out.len() - 2;
+    out[last_sig_index] = corrupted_byte;
+    let _: SignedStatement<T> = SignedStatement::decode(&out)
+        .map_err(|_| fail("corrupted signature must still frame-decode"))?;
+    Ok(out)
+}
+
+/// Replace the trailing `pq_flag = 0` byte with `1` + a length-prefixed PQ
+/// payload to simulate an unexpected `pq_signature.is_some()` envelope under
+/// `SignatureAlgorithm::Ed25519`.
+fn unexpected_pq_signature_bytes(raw: &[u8]) -> TestResult<Vec<u8>> {
+    check(
+        raw.last() == Some(&0u8),
+        "encoded Ed25519 statement must end with pq_flag = 0",
+    )?;
+    let mut with_pq = raw[..raw.len() - 1].to_vec();
+    with_pq.push(1u8);
+    with_pq.extend_from_slice(&4u32.to_be_bytes());
+    with_pq.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+    Ok(with_pq)
+}
+
+/// Rebuild the encoded `BlobFreshnessCommitment` statement wire bytes with the
+/// Ed25519 `S` scalar replaced by `S + L`, producing a *malleable* high-S
+/// signature that still frame-decodes but must fail `verify_strict`.
+fn malleable_high_s_blob_commitment_bytes(raw: &[u8]) -> TestResult<Vec<u8>> {
+    // Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493.
+    const ORDER_L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xef,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ];
+    let mut signed: SignedStatement<veil_crypto::signing::BlobFreshnessCommitment> =
+        SignedStatement::decode(raw).map_err(|_| fail("decode before malleable"))?;
+    let s_canonical: [u8; 32] = signed.signature.ed25519_signature[32..64]
+        .try_into()
+        .map_err(|_| fail("signature S slice length"))?;
+    // S + L (little-endian): since S < L < 2^253, there is no 2^256 overflow.
+    let mut s_malleable = [0u8; 32];
+    let mut carry = 0u16;
+    for i in 0..32 {
+        let sum = u16::from(s_canonical[i]) + u16::from(ORDER_L[i]) + carry;
+        s_malleable[i] = sum as u8;
+        carry = sum >> 8;
+    }
+    check(carry == 0, "S + L must not overflow 256 bits")?;
+    check(
+        s_malleable != s_canonical,
+        "malleable reconstruction must change the S scalar bytes",
+    )?;
+    signed.signature.ed25519_signature[32..64].copy_from_slice(&s_malleable);
+    let out = signed
+        .encode()
+        .map_err(|_| fail("encode malleable blob commitment"))?;
+    let _: SignedStatement<veil_crypto::signing::BlobFreshnessCommitment> =
+        SignedStatement::decode(&out).map_err(|_| fail("malleable framing decode"))?;
+    Ok(out)
 }
 
 /// Build a `/commitment` request body whose `expected_revision` is supplied
@@ -960,10 +1035,9 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 wid.as_str(),
                 rid.as_str()
             );
-            let zero_hex = hex_encode(&[0u8; 32]);
-            let sha1_hex = hex_encode(&[0x01u8; 32]);
-            let sha2_hex = hex_encode(&[0x02u8; 32]);
-            let _ = (&zero_hex, &sha1_hex, &sha2_hex);
+            let _zero_hex = hex_encode(&[0u8; 32]);
+            let _sha1_hex = hex_encode(&[0x01u8; 32]);
+            let _sha2_hex = hex_encode(&[0x02u8; 32]);
             // First commit: revision 1 chains from [0; 32].
             let payload1 = signed_blob_commitment_json(
                 &authority_signer(),
@@ -1114,13 +1188,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             )?;
             let req = authed_req("POST", &uri, Body::from(payload_broken_chain.clone()))?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
-            check(
-                status == StatusCode::BAD_REQUEST || status == StatusCode::CONFLICT,
-                format!(
-                    "broken-chain probe: expected 400/409, got {status} body={}",
-                    String::from_utf8_lossy(&body)
-                ),
-            )?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
 
             // Valid chain: revision 1 -> 2 succeeds when revision 2 passes
             // revision 1's new_blob_sha256_hex as prev_blob_sha256_hex.
@@ -1154,13 +1222,13 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             let req = authed_req("POST", &uri, Body::from(payload1.clone()))?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
-            let req = authed_req("POST", &uri, Body::from(payload3))?;
+            let req = authed_req("POST", &uri, Body::from(payload3.clone()))?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
 
             // Mark WKEK epoch stale -> 409 WKEK_EPOCH_STALE. The stale-epoch
             // probe must use a statement whose CAS preconditions still match
-            // the stored resource head (expected_revision 1, prev [0x01; 32])
+            // the stored resource head (expected_revision 2, prev [0x02; 32])
             // so the epoch gate is what fails closed, not the revision check.
             let stale_store = Arc::clone(&store);
             stale_store.mark_wkek_epoch_stale(wid.clone()).await?;
@@ -1169,11 +1237,11 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
-                    revision: 2,
+                    revision: 3,
                     key_version: 1,
                     authority_seq: 1,
-                    prev_blob_sha256: [0x01u8; 32],
-                    blob_sha256: [0x02u8; 32],
+                    prev_blob_sha256: [0x02u8; 32],
+                    blob_sha256: [0x03u8; 32],
                 },
             )?;
             let req = authed_req("POST", &uri, Body::from(payload_stale_epoch))?;
@@ -1183,7 +1251,9 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             // Fail-closed key_version == current-epoch binding: after a
             // recovery rotation the current epoch is 2, so a strictly-signed
             // statement carrying key_version 1 (the retired epoch) must fail
-            // with 409 WKEK_EPOCH_STALE, while key_version 2 succeeds.
+            // with 409 WKEK_EPOCH_STALE, while key_version 2 succeeds. The
+            // probes target the post-rev-2 head: expected_revision 2 with
+            // prev_blob_sha256 [0x02; 32] (revision 1's blob_sha256).
             let rotate_body = rotate_json_body(
                 &signed_wkek_commitment_bytes(wid.as_str(), 2)?,
                 &[(2, [0x0au8; 32], &[1u8; 8])],
@@ -1193,10 +1263,19 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 &format!("/v1/workspaces/{}/rotate-wkek", wid.as_str()),
                 Body::from(rotate_body),
             )?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             check(
-                status == StatusCode::OK || status == StatusCode::CONFLICT,
-                format!("recovery rotation: expected 200/409, got {status}"),
+                status == StatusCode::OK,
+                format!(
+                    "recovery rotation must return exact 200, got {status} with body {}",
+                    String::from_utf8_lossy(&body)
+                ),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json["epoch"] == 2,
+                "recovery rotation must advance to epoch 2",
             )?;
             // key_version 1 (retired epoch) vs current epoch 2 -> 409.
             let payload_retired_kv = signed_blob_commitment_json(
@@ -1207,13 +1286,38 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                     revision: 3,
                     key_version: 1,
                     authority_seq: 1,
-                    prev_blob_sha256: [0x01u8; 32],
+                    prev_blob_sha256: [0x02u8; 32],
                     blob_sha256: [0x03u8; 32],
                 },
             )?;
             let req = authed_req("POST", &uri, Body::from(payload_retired_kv))?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+
+            // Valid post-rotation commit: revision 3 / key_version 2 (the
+            // current epoch) chaining from revision 2's blob_sha256 succeeds
+            // with 200 OK and the persisted revision echoed back.
+            let payload_valid_kv2 = signed_blob_commitment_json(
+                &authority_signer(),
+                &wid,
+                &rid,
+                BlobCommitmentMeta {
+                    revision: 3,
+                    key_version: 2,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0x02u8; 32],
+                    blob_sha256: [0x04u8; 32],
+                },
+            )?;
+            let req = authed_req("POST", &uri, Body::from(payload_valid_kv2))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for valid rev 3 commit, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["revision"] == 3, "expected revision 3")?;
 
             // Overflow-safety: expected_revision == u64::MAX must fail closed
             // with a typed 4xx (400/409), never panic or 500.
@@ -1222,11 +1326,11 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
-                    revision: 3,
+                    revision: 4,
                     key_version: 2,
                     authority_seq: 1,
-                    prev_blob_sha256: [0x01u8; 32],
-                    blob_sha256: [0x04u8; 32],
+                    prev_blob_sha256: [0x04u8; 32],
+                    blob_sha256: [0x05u8; 32],
                 },
             )?);
             let overflow_body = raw_expected_revision_json(u64::MAX, &overflow_hex);
@@ -1237,6 +1341,230 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 format!("u64::MAX expected_revision must yield typed 400/409, got {status}"),
             )?;
             assert_no_leakage(&body)?;
+
+            // -----------------------------------------------------------------
+            // Negative-case matrix on POST /commitment: every attacker-controlled
+            // body variant must fail closed with an EXACT typed error code.
+            // -----------------------------------------------------------------
+            let valid_raw = signed_blob_commitment_bytes(
+                &authority_signer(),
+                &wid,
+                &rid,
+                BlobCommitmentMeta {
+                    revision: 4,
+                    key_version: 2,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0x04u8; 32],
+                    blob_sha256: [0x05u8; 32],
+                },
+            )?;
+
+            // Legacy unsigned JSON body (pre-statement wire format) -> 400
+            // INVALID_INPUT: CommitmentRequest is deny_unknown_fields, so the
+            // legacy `prev_blob_sha256_hex`-style body is rejected at parse.
+            let legacy_body = format!(
+                r#"{{"expected_revision":3,"prev_blob_sha256_hex":"{}","blob_sha256_hex":"{}"}}"#,
+                hex_encode(&[0x04u8; 32]),
+                hex_encode(&[0x05u8; 32]),
+            );
+            let req = authed_req("POST", &uri, Body::from(legacy_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Extra unknown JSON property -> 400 INVALID_INPUT.
+            let extra_field_body = format!(
+                r#"{{"expected_revision":3,"statement_hex":"{}","unexpected_field":1}}"#,
+                hex_encode(&valid_raw)
+            );
+            let req = authed_req("POST", &uri, Body::from(extra_field_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Non-hex statement_hex -> 400 INVALID_INPUT.
+            let non_hex_body = r#"{"expected_revision":3,"statement_hex":"not-hex!"}"#.to_owned();
+            let req = authed_req("POST", &uri, Body::from(non_hex_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Forged all-zero signature bytes -> 403 VERIFICATION_FAILED.
+            let forged_hex = hex_encode(&[0u8; 64]);
+            let forged_body =
+                format!(r#"{{"expected_revision":3,"statement_hex":"{forged_hex}"}}"#);
+            let req = authed_req("POST", &uri, Body::from(forged_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Corrupted (flipped) Ed25519 signature byte -> 403 VERIFICATION_FAILED.
+            let corrupted = corrupted_signature_bytes::<
+                veil_crypto::signing::BlobFreshnessCommitment,
+            >(&valid_raw)?;
+            let req = authed_req(
+                "POST",
+                &uri,
+                Body::from(format!(
+                    r#"{{"expected_revision":3,"statement_hex":"{}"}}"#,
+                    hex_encode(&corrupted)
+                )),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Truncated wire bytes -> 403 VERIFICATION_FAILED.
+            let truncated = &valid_raw[..valid_raw.len() - 1];
+            let req = authed_req(
+                "POST",
+                &uri,
+                Body::from(format!(
+                    r#"{{"expected_revision":3,"statement_hex":"{}"}}"#,
+                    hex_encode(truncated)
+                )),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Trailing extra byte -> 403 VERIFICATION_FAILED.
+            let mut trailing = valid_raw.clone();
+            trailing.push(0x00);
+            let req = authed_req(
+                "POST",
+                &uri,
+                Body::from(format!(
+                    r#"{{"expected_revision":3,"statement_hex":"{}"}}"#,
+                    hex_encode(&trailing)
+                )),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Unexpected pq_signature payload under Ed25519 -> 403
+            // VERIFICATION_FAILED (strict decoder/verifier rejects it).
+            let with_pq = unexpected_pq_signature_bytes(&valid_raw)?;
+            let req = authed_req(
+                "POST",
+                &uri,
+                Body::from(format!(
+                    r#"{{"expected_revision":3,"statement_hex":"{}"}}"#,
+                    hex_encode(&with_pq)
+                )),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Malleable high-S (S + L) signature -> 403 VERIFICATION_FAILED
+            // (verify_strict rejects S >= L).
+            let malleable = malleable_high_s_blob_commitment_bytes(&valid_raw)?;
+            let req = authed_req(
+                "POST",
+                &uri,
+                Body::from(format!(
+                    r#"{{"expected_revision":3,"statement_hex":"{}"}}"#,
+                    hex_encode(&malleable)
+                )),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Wrong signer key -> 403 VERIFICATION_FAILED.
+            let wrong_key_raw = signed_blob_commitment_bytes(
+                &other_signer(),
+                &wid,
+                &rid,
+                BlobCommitmentMeta {
+                    revision: 4,
+                    key_version: 2,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0x04u8; 32],
+                    blob_sha256: [0x05u8; 32],
+                },
+            )?;
+            let req = authed_req(
+                "POST",
+                &uri,
+                Body::from(format!(
+                    r#"{{"expected_revision":3,"statement_hex":"{}"}}"#,
+                    hex_encode(&wrong_key_raw)
+                )),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Binding mismatch: statement bound to a DIFFERENT workspace -> 400
+            // INVALID_INPUT (strict verification passes, binding fails closed).
+            let other_wid = unique_workspace_id()?;
+            let wrong_ws_raw = signed_blob_commitment_bytes(
+                &authority_signer(),
+                &other_wid,
+                &rid,
+                BlobCommitmentMeta {
+                    revision: 4,
+                    key_version: 2,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0x04u8; 32],
+                    blob_sha256: [0x05u8; 32],
+                },
+            )?;
+            let req = authed_req(
+                "POST",
+                &uri,
+                Body::from(format!(
+                    r#"{{"expected_revision":3,"statement_hex":"{}"}}"#,
+                    hex_encode(&wrong_ws_raw)
+                )),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Binding mismatch: statement bound to a DIFFERENT resource -> 400
+            // INVALID_INPUT.
+            let other_rid = unique_resource_id()?;
+            let wrong_res_raw = signed_blob_commitment_bytes(
+                &authority_signer(),
+                &wid,
+                &other_rid,
+                BlobCommitmentMeta {
+                    revision: 4,
+                    key_version: 2,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0x04u8; 32],
+                    blob_sha256: [0x05u8; 32],
+                },
+            )?;
+            let req = authed_req(
+                "POST",
+                &uri,
+                Body::from(format!(
+                    r#"{{"expected_revision":3,"statement_hex":"{}"}}"#,
+                    hex_encode(&wrong_res_raw)
+                )),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Binding mismatch: statement revision != expected_revision + 1
+            // (statement carries revision 5 while expected_revision is 3) -> 400
+            // INVALID_INPUT.
+            let wrong_rev_raw = signed_blob_commitment_bytes(
+                &authority_signer(),
+                &wid,
+                &rid,
+                BlobCommitmentMeta {
+                    revision: 5,
+                    key_version: 2,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0x04u8; 32],
+                    blob_sha256: [0x05u8; 32],
+                },
+            )?;
+            let req = authed_req(
+                "POST",
+                &uri,
+                Body::from(format!(
+                    r#"{{"expected_revision":3,"statement_hex":"{}"}}"#,
+                    hex_encode(&wrong_rev_raw)
+                )),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
             Ok(())
         })
     })

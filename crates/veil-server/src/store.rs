@@ -157,8 +157,9 @@ pub fn check_blob_commitment(
     // The signed transcript's revision MUST be exactly expected_revision + 1
     // (checked pre-lock in `verify_blob_freshness_input` against the raw
     // input, re-checked here for defense in depth). `checked_add` keeps this
-    // overflow-safe for attacker-supplied `expected_revision == u64::MAX`.
-    if statement.revision != input.expected_revision.saturating_add(1) {
+    // overflow-safe: an attacker-supplied `expected_revision == u64::MAX`
+    // fails closed with COMMITMENT_CONFLICT instead of wrapping.
+    if input.expected_revision.checked_add(1) != Some(statement.revision) {
         return Err(commitment_conflict());
     }
     Ok(BlobFreshnessCommitment {
@@ -326,6 +327,19 @@ pub trait KeyVaultStore: Send + Sync {
         &self,
         input: &BlobFreshnessCommitmentInput,
     ) -> impl std::future::Future<Output = Result<BlobFreshnessCommitment>> + Send;
+
+    /// Fetch every persisted `BlobFreshnessCommitment` for a resource, ordered
+    /// by ascending `revision`.
+    ///
+    /// # Errors
+    ///
+    /// Typed [`ServerError`] only; an empty vector is returned when no
+    /// commitment has been committed yet for the resource.
+    fn get_blob_freshness_commitments(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> impl std::future::Future<Output = Result<Vec<BlobFreshnessCommitment>>> + Send;
 
     /// Create the initial WKEK epoch (`epoch = 1`, `ACTIVE`) for a workspace.
     ///

@@ -36,6 +36,9 @@ struct MemoryState {
     authority_statements: BTreeMap<WorkspaceId, AuthorityStatementRecord>,
     /// L4: verified WKEK epoch commitments per workspace (ascending wk_version).
     wkek_epoch_commitments: BTreeMap<WorkspaceId, Vec<WkekEpochCommitmentRecord>>,
+    /// L5: verified blob freshness commitments per (workspace, resource),
+    /// appended in ascending revision order.
+    blob_freshness_commitments: BTreeMap<ResourceKey, Vec<BlobFreshnessCommitment>>,
 }
 
 /// In-memory [`KeyVaultStore`] backend used for tests and local parity runs.
@@ -147,6 +150,15 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             resource.revision = commitment.revision;
             resource.head_blob_sha256 = Some(commitment.blob_sha256);
         }
+        // Persist the strictly verified commitment inside the SAME single
+        // RwLock write-guard critical section (mirrors the PostgreSQL
+        // backend's INSERT INTO blob_freshness_commitments in the same
+        // transaction). No lock is ever held across an `.await`.
+        state
+            .blob_freshness_commitments
+            .entry(key)
+            .or_default()
+            .push(commitment.clone());
         Ok(commitment)
     }
 
@@ -438,5 +450,21 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .unwrap_or_default();
         rows.sort_by_key(|record| decode_wkek_epoch_version(&record.raw_bytes).unwrap_or_default());
         Ok(rows)
+    }
+
+    async fn get_blob_freshness_commitments(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> Result<Vec<BlobFreshnessCommitment>> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        Ok(state
+            .blob_freshness_commitments
+            .get(&(workspace_id, resource_id))
+            .cloned()
+            .unwrap_or_default())
     }
 }

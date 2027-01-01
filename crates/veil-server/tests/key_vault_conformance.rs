@@ -2394,6 +2394,353 @@ async fn conf_concurrent_put_authority_statement<S: KeyVaultStore + Send + Sync 
     Ok(())
 }
 
+/// Signed `BlobFreshnessCommitment` fail-closed verification and binding:
+/// forged, truncated, trailing-byte, malleable high-S, wrong-key, and
+/// unexpected-pq_signature statements fail with `VERIFICATION_FAILED` —
+/// INCLUDING pre-lock precedence over the epoch gate — while workspace/resource
+/// binding, `revision == expected_revision + 1`, `key_version >= 1`,
+/// `authority_seq >= 1`, and the `i64` column domain fail with `INVALID_INPUT`.
+/// Verified commits persist and are observable in ascending revision order via
+/// `get_blob_freshness_commitments` on BOTH backends.
+async fn conf_blob_freshness_commitment_verification<S: KeyVaultStore + Send + Sync + 'static>(
+    store: S,
+) -> TestResult {
+    let workspace = workspace_id()?;
+    let resource = resource_id()?;
+    let signing_key = test_signing_key();
+    let pk = signing_key.verifying_key().to_bytes();
+    store.create_wkek_epoch(workspace.clone()).await?;
+    store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await?;
+
+    // Pre-lock precedence: a FORGED statement against an UNVERSIONED workspace
+    // must fail with VERIFICATION_FAILED (strict verification runs BEFORE the
+    // epoch gate on every backend), never WKEK_EPOCH_STALE.
+    let unversioned = workspace_id()?;
+    let unversioned_resource = resource_id()?;
+    let forged_raw: Vec<u8> =
+        forged_signature_bytes::<veil_crypto::signing::BlobFreshnessCommitment>(
+            &signed_blob_commitment_bytes(
+                &signing_key,
+                &unversioned,
+                &unversioned_resource,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [1u8; 32],
+                },
+            )?,
+        )
+        .unwrap_or_default();
+    let forged = store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: unversioned.clone(),
+            resource_id: unversioned_resource.clone(),
+            expected_revision: 0,
+            statement_raw_bytes: forged_raw,
+            expected_signer_pk: pk,
+        })
+        .await;
+    check(
+        forged.err().map(ServerError::code) == Some(ErrorCode::VerificationFailed),
+        "forged statement against an unversioned workspace must fail with VERIFICATION_FAILED (pre-lock precedence)",
+    )?;
+
+    // Truncated statement -> VERIFICATION_FAILED.
+    let good_raw = signed_blob_commitment_bytes(
+        &signing_key,
+        &workspace,
+        &resource,
+        BlobCommitmentMeta {
+            revision: 1,
+            key_version: 1,
+            authority_seq: 1,
+            prev_blob_sha256: [0u8; 32],
+            blob_sha256: [1u8; 32],
+        },
+    )?;
+    let truncated = good_raw[..good_raw.len() - 1].to_vec();
+    let bad = store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            expected_revision: 0,
+            statement_raw_bytes: truncated,
+            expected_signer_pk: pk,
+        })
+        .await;
+    check(
+        bad.err().map(ServerError::code) == Some(ErrorCode::VerificationFailed),
+        "truncated statement must fail with VERIFICATION_FAILED",
+    )?;
+
+    // Trailing bytes appended after the framed envelope -> VERIFICATION_FAILED.
+    let mut trailing = good_raw.clone();
+    trailing.extend_from_slice(&[0x00, 0xaa, 0xbb]);
+    let bad = store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            expected_revision: 0,
+            statement_raw_bytes: trailing,
+            expected_signer_pk: pk,
+        })
+        .await;
+    check(
+        bad.err().map(ServerError::code) == Some(ErrorCode::VerificationFailed),
+        "trailing bytes must fail with VERIFICATION_FAILED",
+    )?;
+
+    // Forged, malleable high-S, corrupted signature, and unexpected
+    // pq_signature envelopes all frame-decode but fail strict verification.
+    for bad_raw in [
+        forged_signature_bytes::<veil_crypto::signing::BlobFreshnessCommitment>(&good_raw),
+        malleable_high_s_bytes::<veil_crypto::signing::BlobFreshnessCommitment>(&good_raw),
+        corrupted_signature_bytes::<veil_crypto::signing::BlobFreshnessCommitment>(&good_raw),
+        unexpected_pq_signature_bytes(&good_raw),
+    ] {
+        let bad_raw: Vec<u8> = bad_raw.unwrap_or_default();
+        let bad = store
+            .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+                workspace_id: workspace.clone(),
+                resource_id: resource.clone(),
+                expected_revision: 0,
+                statement_raw_bytes: bad_raw,
+                expected_signer_pk: pk,
+            })
+            .await;
+        check(
+            bad.err().map(ServerError::code) == Some(ErrorCode::VerificationFailed),
+            "invalid signature material must fail with VERIFICATION_FAILED",
+        )?;
+    }
+
+    // Wrong signer key: the statement is validly signed but the caller
+    // asserts a different verifying key -> VERIFICATION_FAILED.
+    let wrong_pk = test_signing_key();
+    let mut wrong_pk_bytes = wrong_pk.verifying_key().to_bytes();
+    wrong_pk_bytes[0] ^= 0x01;
+    let bad = store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            expected_revision: 0,
+            statement_raw_bytes: good_raw.clone(),
+            expected_signer_pk: wrong_pk_bytes,
+        })
+        .await;
+    check(
+        bad.err().map(ServerError::code) == Some(ErrorCode::VerificationFailed),
+        "wrong signer key must fail with VERIFICATION_FAILED",
+    )?;
+
+    // Binding negatives -> INVALID_INPUT (pre-lock, identical on both backends):
+    // workspace mismatch, resource mismatch, revision != expected_revision + 1,
+    // key_version == 0, authority_seq == 0, and authority_seq > i64::MAX.
+    let binding_negatives: Vec<Vec<u8>> = vec![
+        signed_blob_commitment_bytes(
+            &signing_key,
+            &workspace_id()?,
+            &resource,
+            BlobCommitmentMeta {
+                revision: 1,
+                key_version: 1,
+                authority_seq: 1,
+                prev_blob_sha256: [0u8; 32],
+                blob_sha256: [1u8; 32],
+            },
+        )?,
+        signed_blob_commitment_bytes(
+            &signing_key,
+            &workspace,
+            &resource_id()?,
+            BlobCommitmentMeta {
+                revision: 1,
+                key_version: 1,
+                authority_seq: 1,
+                prev_blob_sha256: [0u8; 32],
+                blob_sha256: [1u8; 32],
+            },
+        )?,
+        signed_blob_commitment_bytes(
+            &signing_key,
+            &workspace,
+            &resource,
+            BlobCommitmentMeta {
+                revision: 7,
+                key_version: 1,
+                authority_seq: 1,
+                prev_blob_sha256: [0u8; 32],
+                blob_sha256: [1u8; 32],
+            },
+        )?,
+        signed_blob_commitment_bytes(
+            &signing_key,
+            &workspace,
+            &resource,
+            BlobCommitmentMeta {
+                revision: 1,
+                key_version: 0,
+                authority_seq: 1,
+                prev_blob_sha256: [0u8; 32],
+                blob_sha256: [1u8; 32],
+            },
+        )?,
+        signed_blob_commitment_bytes(
+            &signing_key,
+            &workspace,
+            &resource,
+            BlobCommitmentMeta {
+                revision: 1,
+                key_version: 1,
+                authority_seq: 0,
+                prev_blob_sha256: [0u8; 32],
+                blob_sha256: [1u8; 32],
+            },
+        )?,
+        signed_blob_commitment_bytes(
+            &signing_key,
+            &workspace,
+            &resource,
+            BlobCommitmentMeta {
+                revision: 1,
+                key_version: 1,
+                authority_seq: u64::MAX,
+                prev_blob_sha256: [0u8; 32],
+                blob_sha256: [1u8; 32],
+            },
+        )?,
+    ];
+    for raw in binding_negatives {
+        let bad = store
+            .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+                workspace_id: workspace.clone(),
+                resource_id: resource.clone(),
+                expected_revision: 0,
+                statement_raw_bytes: raw,
+                expected_signer_pk: pk,
+            })
+            .await;
+        check(
+            bad.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+            "binding violation must fail with INVALID_INPUT",
+        )?;
+    }
+
+    // Valid revision 1 commit persists with EXACT canonical bytes and is
+    // observable through the read accessor in ascending revision order.
+    let stored1 = store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            expected_revision: 0,
+            statement_raw_bytes: good_raw.clone(),
+            expected_signer_pk: pk,
+        })
+        .await?;
+    check(
+        stored1.statement_raw_bytes == good_raw,
+        "stored commitment must preserve the exact canonical bytes",
+    )?;
+    check(
+        stored1.revision == 1 && stored1.prev_blob_sha256 == [0u8; 32],
+        "first commit must land at revision 1 chained from all-zero prev",
+    )?;
+
+    // Rotate to epoch 2 and commit revision 2 under the new key_version.
+    store
+        .rotate_wkek_epoch(&rotation_payload(&signing_key, &workspace, 1, 1)?)
+        .await?;
+    let raw2 = signed_blob_commitment_bytes(
+        &signing_key,
+        &workspace,
+        &resource,
+        BlobCommitmentMeta {
+            revision: 2,
+            key_version: 2,
+            authority_seq: 1,
+            prev_blob_sha256: [1u8; 32],
+            blob_sha256: [2u8; 32],
+        },
+    )?;
+    let stored2 = store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            expected_revision: 1,
+            statement_raw_bytes: raw2.clone(),
+            expected_signer_pk: pk,
+        })
+        .await?;
+    check(
+        stored2.revision == 2 && stored2.key_version == 2,
+        "second commit must land revision 2 under epoch 2",
+    )?;
+
+    // Persisted read-back: ascending revision order, exact raw bytes, and
+    // full metadata round-trip on BOTH backends.
+    let all = store
+        .get_blob_freshness_commitments(workspace.clone(), resource.clone())
+        .await?;
+    check(all.len() == 2, "must observe both persisted commitments")?;
+    check(
+        all[0].revision == 1 && all[1].revision == 2,
+        "commitments must be ordered by ascending revision",
+    )?;
+    check(
+        all[0].statement_raw_bytes == good_raw,
+        "read-back must preserve the exact canonical bytes of revision 1",
+    )?;
+    check(
+        all[1].statement_raw_bytes == raw2,
+        "read-back must preserve the exact canonical bytes of revision 2",
+    )?;
+    check(
+        all[0].workspace_id == workspace && all[0].resource_id == resource,
+        "read-back must bind to the queried (workspace, resource) pair",
+    )?;
+    check(
+        all[0].opaque_blob_id == stored1.opaque_blob_id
+            && all[1].opaque_blob_id == stored2.opaque_blob_id,
+        "read-back must round-trip the opaque blob id",
+    )?;
+    check(
+        all[0].blob_sha256 == [1u8; 32] && all[1].blob_sha256 == [2u8; 32],
+        "read-back must round-trip the blob digests",
+    )?;
+    check(
+        all[0].prev_blob_sha256 == [0u8; 32] && all[1].prev_blob_sha256 == [1u8; 32],
+        "read-back must round-trip the prev blob digests",
+    )?;
+    check(
+        all[0].key_version == 1 && all[1].key_version == 2,
+        "read-back must round-trip the key_version binding",
+    )?;
+    check(
+        all[0].authority_seq == 1 && all[1].authority_seq == 1,
+        "read-back must round-trip the authority_seq binding",
+    )?;
+
+    // An unknown (workspace, resource) pair yields an empty history, never an
+    // error and never another resource's rows.
+    let empty = store
+        .get_blob_freshness_commitments(workspace.clone(), resource_id()?)
+        .await?;
+    check(
+        empty.is_empty(),
+        "unknown resource must yield an empty commitment history",
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Backend factories & test entry points
 // ---------------------------------------------------------------------------
@@ -2487,6 +2834,15 @@ fn conf_signed_authority_verification_entry() -> TestResult {
     run_dual(
         |store: InMemoryKeyVaultStore| Box::pin(conf_signed_authority_verification(store)),
         |store: PostgresKeyVaultStore| Box::pin(conf_signed_authority_verification(store)),
+    )
+}
+
+/// Signed `BlobFreshnessCommitment` fail-closed verification and binding.
+#[test]
+fn conf_blob_freshness_commitment_verification_entry() -> TestResult {
+    run_dual(
+        |store: InMemoryKeyVaultStore| Box::pin(conf_blob_freshness_commitment_verification(store)),
+        |store: PostgresKeyVaultStore| Box::pin(conf_blob_freshness_commitment_verification(store)),
     )
 }
 
@@ -2623,6 +2979,18 @@ fn conf_postgres_backend_uses_only_bound_parameters() -> TestResult {
     check(
         !migration.contains("format"),
         "migration must contain no format-style interpolation",
+    )?;
+    // Migration 0002 (blob_freshness_commitments) is held to the identical
+    // rule: zero format-style placeholders or string interpolation — every
+    // runtime value travels through bound `$n` parameters only.
+    let migration_0002 = include_str!("../migrations/0002_blob_freshness_commitments.sql");
+    check(
+        !migration_0002.contains("{"),
+        "migration 0002 must contain no format-style `{}` placeholders",
+    )?;
+    check(
+        !migration_0002.contains("format"),
+        "migration 0002 must contain no format-style interpolation",
     )?;
     Ok(())
 }

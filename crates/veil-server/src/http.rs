@@ -185,6 +185,20 @@ pub trait DynKeyVaultStore: Send + Sync + 'static {
                 + 'a,
         >,
     >;
+
+    /// Fetch every persisted `BlobFreshnessCommitment` for a resource,
+    /// ordered by ascending revision (see [`KeyVaultStore`]).
+    fn get_blob_freshness_commitments<'a>(
+        &'a self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = crate::error::Result<Vec<BlobFreshnessCommitment>>>
+                + Send
+                + 'a,
+        >,
+    >;
 }
 
 /// Blanket object-safe adapter: every [`KeyVaultStore`] implementation is
@@ -356,6 +370,24 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
         Box::pin(KeyVaultStore::get_wkek_epoch_commitments(
             self,
             workspace_id,
+        ))
+    }
+
+    fn get_blob_freshness_commitments<'a>(
+        &'a self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = crate::error::Result<Vec<BlobFreshnessCommitment>>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(KeyVaultStore::get_blob_freshness_commitments(
+            self,
+            workspace_id,
+            resource_id,
         ))
     }
 }
@@ -810,6 +842,7 @@ async fn post_envelope(
 /// Legacy unsigned JSON bodies (e.g. `prev_blob_sha256_hex`) are rejected
 /// with `400 INVALID_INPUT`.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CommitmentRequest {
     /// Revision the client believes is current (CAS precondition).
     expected_revision: u64,

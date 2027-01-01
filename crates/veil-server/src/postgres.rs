@@ -731,6 +731,54 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             })
             .collect()
     }
+
+    async fn get_blob_freshness_commitments(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> Result<Vec<BlobFreshnessCommitment>> {
+        type Row = (
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT workspace_id, resource_id, opaque_blob_id, revision, key_version, \
+             authority_seq, prev_blob_sha256, blob_sha256, statement_bytes \
+             FROM blob_freshness_commitments \
+             WHERE workspace_id = $1 AND resource_id = $2 ORDER BY revision ASC",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        rows.into_iter()
+            .map(|row| {
+                let row_workspace_id =
+                    WorkspaceId::new(&row.0).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+                let row_resource_id =
+                    ResourceId::new(&row.1).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+                Ok(BlobFreshnessCommitment {
+                    workspace_id: row_workspace_id,
+                    resource_id: row_resource_id,
+                    revision: u64_try(row.3)?,
+                    key_version: u64_try(row.4)?,
+                    authority_seq: u64_try(row.5)?,
+                    opaque_blob_id: row.2,
+                    prev_blob_sha256: to_sha256(row.6)?,
+                    blob_sha256: to_sha256(row.7)?,
+                    statement_raw_bytes: row.8,
+                })
+            })
+            .collect()
+    }
 }
 
 /// Convert a DB `i64` to a validated `u64`.
