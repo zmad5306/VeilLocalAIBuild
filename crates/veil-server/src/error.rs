@@ -52,6 +52,8 @@ pub enum ErrorCode {
     /// can never be re-registered through the generic `put_resource` path.
     /// Only `commit_blob_freshness` may advance a committed resource.
     BlobCommitmentRequired,
+    /// Missing, malformed, or duplicate authentication credentials.
+    Unauthorized,
     /// The supplied statement, envelope, or key failed strict verification.
     VerificationFailed,
     /// The request is malformed or violates a policy bound.
@@ -96,6 +98,7 @@ impl ErrorCode {
             Self::SignedAuthorityRequired => "SIGNED_AUTHORITY_REQUIRED",
             Self::NotFound => "NOT_FOUND",
             Self::BlobCommitmentRequired => "BLOB_COMMITMENT_REQUIRED",
+            Self::Unauthorized => "UNAUTHORIZED",
             Self::VerificationFailed => "VERIFICATION_FAILED",
             Self::InvalidInput => "INVALID_INPUT",
             Self::Internal => "INTERNAL",
@@ -221,5 +224,6 @@ mod tests {
         let as_error: &dyn std::error::Error = &err;
         assert!(as_error.to_string().contains("WKEK_EPOCH_STALE"));
         assert_eq!(err.code(), ErrorCode::WkekEpochStale);
+        assert_eq!(ErrorCode::Unauthorized.as_str(), "UNAUTHORIZED");
     }
 }
