@@ -13,7 +13,7 @@ use veil_core::{ResourceId, WorkspaceId};
 use crate::error::{ErrorCode, Result};
 use crate::store::{
     check_authority_transition, check_blob_commitment, epoch_is_stale, validate_rotation_envelopes,
-    verify_authority_statement_input, KeyVaultStore,
+    verify_authority_statement_input, verify_blob_freshness_input, KeyVaultStore,
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
@@ -122,17 +122,24 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         &self,
         input: &BlobFreshnessCommitmentInput,
     ) -> Result<BlobFreshnessCommitment> {
+        // Strict Ed25519 verification, workspace/resource binding,
+        // revision == expected_revision + 1, and key_version >= 1 /
+        // authority_seq >= 1 bounds ALL run BEFORE any RwLock write guard is
+        // acquired — identical rule to the PostgreSQL backend.
+        let statement = verify_blob_freshness_input(input)?;
         let mut state = self.lock_state()?;
         // Fail closed when the workspace has no current epoch, mirroring the
         // PostgreSQL backend (no epoch row -> WKEK_EPOCH_STALE). The shared
-        // check_blob_commitment applies the same staleness gate.
-        let epoch_stale = state
+        // check_blob_commitment additionally enforces the fail-closed binding
+        // statement.key_version == current epoch.
+        let current_epoch = state
             .wkek_epochs
             .get(&input.workspace_id)
-            .is_none_or(|epoch| epoch_is_stale(epoch.status));
+            .filter(|epoch| !epoch_is_stale(epoch.status))
+            .map(|epoch| epoch.epoch);
         let key = (input.workspace_id.clone(), input.resource_id.clone());
         let stored = state.resources.get(&key);
-        let commitment = check_blob_commitment(input, stored, epoch_stale)?;
+        let commitment = check_blob_commitment(&statement, input, stored, current_epoch)?;
         // Fail closed: the CAS only updates an EXISTING resource row (the
         // shared check already returned NOT_FOUND when absent), so this
         // `if let` can never silently drop a write.

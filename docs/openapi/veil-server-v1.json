@@ -271,7 +271,7 @@
     "/v1/workspaces/{id}/resources/{res}/commitment": {
       "post": {
         "summary": "Apply a BlobFreshnessCommitment CAS",
-        "description": "Applies expected_revision -> revision + 1 with prev_blob_sha256 chaining and the one-way commitment ratchet. Stale WKEK epochs reject uploads with WKEK_EPOCH_STALE.",
+        "description": "Applies expected_revision -> revision + 1 with prev_blob_sha256 chaining and the one-way commitment ratchet. Strict Ed25519 verification of the canonical signed statement runs before any lock; the statement's key_version must equal the workspace's current WKEK epoch (stale or absent epochs reject uploads with WKEK_EPOCH_STALE). Legacy unsigned JSON bodies are rejected with 400 INVALID_INPUT.",
         "operationId": "postBlobFreshnessCommitment",
         "parameters": [
           {
@@ -438,20 +438,18 @@
       },
       "CommitmentRequest": {
         "type": "object",
-        "required": ["expected_revision", "prev_blob_sha256_hex", "new_blob_sha256_hex"],
+        "required": ["expected_revision", "statement_hex"],
+        "additionalProperties": false,
         "properties": {
           "expected_revision": {
             "type": "integer",
             "format": "uint64",
-            "minimum": 0
+            "minimum": 0,
+            "description": "Revision the client believes is current (CAS precondition). The store applies expected_revision -> expected_revision + 1."
           },
-          "prev_blob_sha256_hex": {
+          "statement_hex": {
             "type": "string",
-            "description": "Hex-encoded SHA-256 of the previous committed blob (32 bytes)."
-          },
-          "new_blob_sha256_hex": {
-            "type": "string",
-            "description": "Hex-encoded SHA-256 of the newly committed blob (32 bytes)."
+            "description": "Hex-encoded canonical signed BlobFreshnessCommitment wire bytes. Strict Ed25519 verification against the server-configured authority signer public key runs before any lock; every commitment field (revision chaining, blob digests, key version, authority sequence, opaque blob id) comes exclusively from the verified signed transcript. Legacy unsigned JSON bodies are rejected with 400 INVALID_INPUT."
           }
         }
       },

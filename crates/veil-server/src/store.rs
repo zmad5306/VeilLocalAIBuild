@@ -19,7 +19,9 @@
 
 use veil_core::{ResourceId, WorkspaceId};
 
-use veil_crypto::signing::{SignedStatement, WorkspaceAuthorityStatement};
+use veil_crypto::signing::{
+    BlobFreshnessCommitment as SignedBlobCommitment, SignedStatement, WorkspaceAuthorityStatement,
+};
 
 use crate::error::{ErrorCode, Result, ServerError};
 use crate::types::{
@@ -27,7 +29,7 @@ use crate::types::{
     OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus,
     WrappedKeyEnvelope,
 };
-use crate::verify::verify_workspace_authority_statement;
+use crate::verify::{verify_blob_freshness_commitment, verify_workspace_authority_statement};
 
 /// Construct the typed stale-WKEK error (never carries raw SQL or secrets).
 #[must_use]
@@ -68,22 +70,80 @@ pub fn blob_commitment_required() -> ServerError {
     ServerError::new(ErrorCode::BlobCommitmentRequired)
 }
 
-/// Validate a `BlobFreshnessCommitment` CAS input against the stored resource
-/// head, shared by every backend so both fail closed identically.
+/// Verify a `BlobFreshnessCommitment` CAS input BEFORE any lock is acquired
+/// (stateless, no stored state involved): strict Ed25519 signature
+/// verification, workspace/resource binding, `revision == expected_revision +
+/// 1`, `key_version >= 1`, `authority_seq >= 1`, and the DB column-domain
+/// invariants. This is the ONLY place strict crypto runs for
+/// `commit_blob_freshness` on both backends — it must be called exactly once,
+/// strictly before any `RwLock` write guard, DB transaction, or row lock.
 ///
 /// # Errors
 ///
+/// - [`ErrorCode::VerificationFailed`] when the statement is forged,
+///   truncated, malleable, wrong-key, or non-canonical (delegated to the
+///   shared strict verifier).
+/// - [`ErrorCode::InvalidInput`] when the statement targets a different
+///   workspace or resource than the one being mutated, when `key_version` or
+///   `authority_seq` is `< 1`, or when a sequence overflows the DB `i64`
+///   domain.
+pub fn verify_blob_freshness_input(
+    input: &BlobFreshnessCommitmentInput,
+) -> Result<SignedBlobCommitment> {
+    // Strict Ed25519 verification via the shared canonical decoder.
+    let statement =
+        verify_blob_freshness_commitment(&input.statement_raw_bytes, &input.expected_signer_pk)?;
+    // Fail closed on the binding BEFORE any lock is acquired: the signed
+    // transcript must target exactly the workspace/resource being mutated.
+    if statement.workspace_id != input.workspace_id || statement.resource_id != input.resource_id {
+        return Err(invalid_input());
+    }
+    // Fail closed on the DB column domain and positive-sequence invariants.
+    i64_bound(statement.revision)?;
+    i64_bound(statement.key_version)?;
+    i64_bound(statement.authority_seq)?;
+    if statement.key_version < 1 {
+        return Err(invalid_input());
+    }
+    if statement.authority_seq < 1 {
+        return Err(invalid_input());
+    }
+    // Overflow-safe revision invariant: the signed transcript's revision MUST
+    // equal expected_revision + 1. `checked_add` (never `+ 1`) so an
+    // attacker-supplied `expected_revision == u64::MAX` fails closed with
+    // INVALID_INPUT instead of panicking (debug) or wrapping (release).
+    match input.expected_revision.checked_add(1) {
+        Some(next) if statement.revision == next => {}
+        _ => return Err(invalid_input()),
+    }
+    Ok(statement)
+}
+
+/// Validate a strictly verified `BlobFreshnessCommitment` CAS statement against
+/// the stored resource head, shared by every backend so both fail closed
+/// identically. The statement is the ALREADY-verified canonical transcript
+/// (via [`verify_blob_freshness_input`]); this helper only applies the CAS
+/// state invariants under the backend's write lock / DB transaction.
+///
+/// # Errors
+///
+/// - [`ErrorCode::WkekEpochStale`] when the workspace WKEK epoch is stale, or
+///   when the statement's `key_version` does not equal the current epoch.
 /// - [`ErrorCode::NotFound`] when the resource does not exist yet.
-/// - [`ErrorCode::WkekEpochStale`] when the workspace WKEK epoch is stale.
 /// - [`ErrorCode::CommitmentConflict`] when `expected_revision` mismatches the
 ///   stored head, when `prev_blob_sha256` does not chain against the stored
-///   head, or when the commitment regresses the one-way ratchet.
+///   head, or when the statement's `revision` is not `expected_revision + 1`.
 pub fn check_blob_commitment(
+    statement: &SignedBlobCommitment,
     input: &BlobFreshnessCommitmentInput,
     stored: Option<&OpaqueResource>,
-    epoch_stale: bool,
+    current_epoch: Option<u64>,
 ) -> Result<BlobFreshnessCommitment> {
-    if epoch_stale {
+    // Fail closed on the epoch gate: an absent current epoch rejects the
+    // write, and a strictly-signed statement whose `key_version` does not
+    // equal the workspace's CURRENT epoch is rejected even when the epoch is
+    // ACTIVE (fail-closed key_version == current-epoch binding).
+    if current_epoch != Some(statement.key_version) {
         return Err(wkek_epoch_stale());
     }
     let resource = stored.ok_or_else(not_found)?;
@@ -91,19 +151,26 @@ pub fn check_blob_commitment(
         return Err(commitment_conflict());
     }
     let expected_prev = resource.head_blob_sha256.unwrap_or_default();
-    if input.prev_blob_sha256 != expected_prev {
+    if statement.prev_blob_sha256 != expected_prev {
         return Err(commitment_conflict());
     }
-    let revision = input
-        .expected_revision
-        .checked_add(1)
-        .ok_or_else(invalid_input)?;
+    // The signed transcript's revision MUST be exactly expected_revision + 1
+    // (checked pre-lock in `verify_blob_freshness_input` against the raw
+    // input, re-checked here for defense in depth). `checked_add` keeps this
+    // overflow-safe for attacker-supplied `expected_revision == u64::MAX`.
+    if statement.revision != input.expected_revision.saturating_add(1) {
+        return Err(commitment_conflict());
+    }
     Ok(BlobFreshnessCommitment {
-        workspace_id: input.workspace_id.clone(),
-        resource_id: input.resource_id.clone(),
-        revision,
-        prev_blob_sha256: input.prev_blob_sha256,
-        blob_sha256: input.new_blob_sha256,
+        workspace_id: statement.workspace_id.clone(),
+        resource_id: statement.resource_id.clone(),
+        revision: statement.revision,
+        key_version: statement.key_version,
+        authority_seq: statement.authority_seq,
+        opaque_blob_id: statement.opaque_blob_id.as_str().to_owned(),
+        prev_blob_sha256: statement.prev_blob_sha256,
+        blob_sha256: statement.blob_sha256,
+        statement_raw_bytes: input.statement_raw_bytes.clone(),
     })
 }
 

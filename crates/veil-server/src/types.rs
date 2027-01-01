@@ -67,7 +67,11 @@ pub struct OpaqueResource {
 ///
 /// The store enforces `expected_revision -> revision + 1`, validates
 /// `prev_blob_sha256` chaining against the stored head, and enforces the
-/// one-way commitment ratchet.
+/// one-way commitment ratchet. Every commitment field (revision chaining,
+/// blob digests, key version, authority sequence, opaque blob id) comes
+/// STRICTLY from the verified signed transcript — the store runs strict
+/// Ed25519 verification of `statement_raw_bytes` against
+/// `expected_signer_pk` BEFORE any lock is acquired.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobFreshnessCommitmentInput {
     /// Workspace the commitment targets.
@@ -76,13 +80,17 @@ pub struct BlobFreshnessCommitmentInput {
     pub resource_id: ResourceId,
     /// Revision the client believes is current (CAS precondition).
     pub expected_revision: CommitmentRevision,
-    /// SHA-256 of the previous committed blob (chaining).
-    pub prev_blob_sha256: [u8; 32],
-    /// SHA-256 of the newly committed blob.
-    pub new_blob_sha256: [u8; 32],
+    /// Exact canonical signed `BlobFreshnessCommitment` wire bytes.
+    pub statement_raw_bytes: Vec<u8>,
+    /// The authority signer public key (32 bytes) the statement MUST verify
+    /// against; both backends run strict Ed25519 verification pre-lock.
+    pub expected_signer_pk: [u8; 32],
 }
 
-/// A persisted `BlobFreshnessCommitment` row.
+/// A persisted, strictly verified `BlobFreshnessCommitment` row.
+///
+/// Every field is derived EXCLUSIVELY from the verified canonical signed
+/// transcript — zero client-supplied values are trusted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobFreshnessCommitment {
     /// Workspace the commitment belongs to.
@@ -91,10 +99,19 @@ pub struct BlobFreshnessCommitment {
     pub resource_id: ResourceId,
     /// Committed revision (`expected_revision + 1` on success).
     pub revision: CommitmentRevision,
+    /// Workspace key version that wraps the document DEK (must equal the
+    /// workspace's current WKEK epoch).
+    pub key_version: CommitmentRevision,
+    /// Authority sequence active at write time.
+    pub authority_seq: CommitmentRevision,
+    /// Canonical blind-storage opaque blob name from the signed transcript.
+    pub opaque_blob_id: String,
     /// SHA-256 of the previous committed blob (all zeros for revision 1).
     pub prev_blob_sha256: [u8; 32],
     /// SHA-256 of the committed blob.
     pub blob_sha256: [u8; 32],
+    /// Exact canonical signed-statement bytes (verified strict Ed25519).
+    pub statement_raw_bytes: Vec<u8>,
 }
 
 /// A `WorkspaceAuthorityStatement` record locked by strict Ed25519

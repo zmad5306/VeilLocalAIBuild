@@ -9,8 +9,8 @@
 //! 3. **L3** `sessions`
 //! 4. **L4** `workspace_roles` / `workspace_authority_statements` /
 //!    `workspace_wkek_epochs`
-//! 5. **L5** `opaque_resources` / `wrapped_key_envelopes` /
-//!    `document_edit_leases`
+//! 5. **L5** `opaque_resources` / `blob_freshness_commitments` /
+//!    `wrapped_key_envelopes` / `document_edit_leases`
 //!
 //! SQL errors are mapped strictly by SQLSTATE through
 //! [`crate::error::ErrorCode::from_sqlstate`]; raw SQL text, query
@@ -23,7 +23,7 @@ use veil_core::{ResourceId, WorkspaceId};
 use crate::error::{ErrorCode, Result, ServerError};
 use crate::store::{
     check_authority_transition, check_blob_commitment, epoch_is_stale, gate_workspace_epoch,
-    verify_authority_statement_input, KeyVaultStore,
+    verify_authority_statement_input, verify_blob_freshness_input, KeyVaultStore,
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
@@ -229,11 +229,21 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         &self,
         input: &BlobFreshnessCommitmentInput,
     ) -> Result<BlobFreshnessCommitment> {
+        // Strict Ed25519 verification, workspace/resource binding,
+        // revision == expected_revision + 1, and key_version >= 1 /
+        // authority_seq >= 1 bounds ALL run BEFORE any DB transaction or row
+        // lock is acquired — identical rule to the in-memory backend.
+        let statement = verify_blob_freshness_input(input)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         // L4 first: stale (or absent) WKEK epochs reject writes with
         // WKEK_EPOCH_STALE — identical rule to the in-memory backend.
         let current_epoch = lock_current_epoch(&mut tx, input.workspace_id.as_str()).await?;
-        let epoch_stale = current_epoch.is_none_or(|epoch| epoch_is_stale(epoch.status));
+        // Pass the locked epoch NUMBER (not a pre-folded staleness boolean) so
+        // the shared check enforces the fail-closed binding
+        // statement.key_version == current epoch on top of the staleness gate.
+        let current_epoch_number = current_epoch
+            .filter(|epoch| !epoch_is_stale(epoch.status))
+            .map(|epoch| epoch.epoch);
         // L5: lock the resource row and apply the CAS.
         let row: Option<(Option<Vec<u8>>, i64)> = sqlx::query_as(
             "SELECT head_blob_sha256, revision FROM opaque_resources \
@@ -257,7 +267,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         // short-circuit (identical rule to the in-memory backend): a stale or
         // absent epoch always yields WKEK_EPOCH_STALE regardless of the
         // resource row's existence.
-        let commitment = check_blob_commitment(input, stored.as_ref(), epoch_stale)?;
+        let commitment =
+            check_blob_commitment(&statement, input, stored.as_ref(), current_epoch_number)?;
         let updated = sqlx::query(
             "UPDATE opaque_resources SET head_blob_sha256 = $3, revision = $4, updated_at = now() \
              WHERE workspace_id = $1 AND resource_id = $2 AND revision = $5",
@@ -274,6 +285,27 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         if updated != 1 {
             return Err(crate::store::commitment_conflict());
         }
+        // L5: persist the strictly verified canonical signed statement and its
+        // bound metadata atomically in the SAME transaction, after the L4 epoch
+        // gate and the L5 opaque_resources row lock (L4 -> L5 order preserved).
+        sqlx::query(
+            "INSERT INTO blob_freshness_commitments \
+             (workspace_id, resource_id, opaque_blob_id, revision, key_version, \
+              authority_seq, prev_blob_sha256, blob_sha256, statement_bytes) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(input.workspace_id.as_str())
+        .bind(input.resource_id.as_str())
+        .bind(&commitment.opaque_blob_id)
+        .bind(i64_try(commitment.revision)?)
+        .bind(i64_try(commitment.key_version)?)
+        .bind(i64_try(commitment.authority_seq)?)
+        .bind(&commitment.prev_blob_sha256[..])
+        .bind(&commitment.blob_sha256[..])
+        .bind(&commitment.statement_raw_bytes[..])
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(commitment)
     }

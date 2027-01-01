@@ -22,7 +22,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
 
-use veil_core::{ResourceId, UserId, WorkspaceId};
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_crypto::blob_stream::OpaqueBlobName;
 use veil_crypto::signing::{
     CanonicalStatement, SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement,
     WorkspaceMember, WorkspaceRole,
@@ -144,6 +145,55 @@ fn signed_authority_bytes_with_genesis(
     let signed =
         SignedStatement::sign(signing_key, statement).map_err(|_| contract_fail("sign"))?;
     signed.encode().map_err(|_| contract_fail("encode"))
+}
+
+/// Build a strictly-signed canonical [`BlobFreshnessCommitment`] wire envelope
+/// for the given workspace/resource binding, epoch version, and blob digests.
+/// All commitment metadata (revision, prev/new sha, key_version, authority_seq)
+/// now travels INSIDE the signed transcript — the store verifies it strictly
+/// before any lock is acquired.
+/// Bound metadata for a signed [`BlobFreshnessCommitment`] wire envelope:
+/// the statement's revision/key_version/authority_seq triple plus the
+/// prev/new blob digests. Grouping these keeps the builder signature
+/// within the workspace lint budget without weakening any check.
+#[derive(Clone, Copy)]
+struct BlobCommitmentMeta {
+    revision: u64,
+    key_version: u64,
+    authority_seq: u64,
+    prev_blob_sha256: [u8; 32],
+    blob_sha256: [u8; 32],
+}
+
+fn signed_blob_commitment_bytes(
+    signing_key: &ed25519_dalek::SigningKey,
+    workspace: &WorkspaceId,
+    resource: &ResourceId,
+    meta: BlobCommitmentMeta,
+) -> TestResult<Vec<u8>> {
+    let statement = veil_crypto::signing::BlobFreshnessCommitment {
+        workspace_id: workspace.clone(),
+        resource_id: resource.clone(),
+        revision: meta.revision,
+        key_version: meta.key_version,
+        opaque_blob_id: OpaqueBlobName::random().map_err(|_| contract_fail("blob name"))?,
+        blob_sha256: meta.blob_sha256,
+        prev_blob_sha256: meta.prev_blob_sha256,
+        authority_seq: meta.authority_seq,
+        signer_user_id: UserId::new("user-conf-owner").map_err(|_| contract_fail("user id"))?,
+        signer_root_generation: 1,
+        signer_roster_seq: 1,
+        signer_device_id: DeviceId::new("device-conf-1").map_err(|_| contract_fail("device id"))?,
+    };
+    let signed =
+        SignedStatement::sign(signing_key, statement).map_err(|_| contract_fail("sign"))?;
+    signed.encode().map_err(|_| contract_fail("encode"))
+}
+
+/// The signer verifying key every [`signed_blob_commitment_bytes`] envelope is
+/// checked against in the conformance suite.
+fn blob_commitment_signer_pk() -> TestResult<[u8; 32]> {
+    Ok(test_signing_key().verifying_key().to_bytes())
 }
 
 fn signed_wkek_commitment_bytes(
@@ -372,13 +422,25 @@ async fn conf_blob_cas_chain_and_ratchet<S: KeyVaultStore + Send + Sync + 'stati
         })
         .await?;
 
+    let pk = blob_commitment_signer_pk()?;
     let first = store
         .commit_blob_freshness(&BlobFreshnessCommitmentInput {
             workspace_id: workspace.clone(),
             resource_id: resource.clone(),
             expected_revision: 0,
-            prev_blob_sha256: [0u8; 32],
-            new_blob_sha256: [1u8; 32],
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &resource,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [1u8; 32],
+                },
+            )?,
+            expected_signer_pk: pk,
         })
         .await?;
     check(first.revision == 1, "first commit must land revision 1")?;
@@ -396,8 +458,19 @@ async fn conf_blob_cas_chain_and_ratchet<S: KeyVaultStore + Send + Sync + 'stati
             workspace_id: workspace.clone(),
             resource_id: resource.clone(),
             expected_revision: 1,
-            prev_blob_sha256: [1u8; 32],
-            new_blob_sha256: [2u8; 32],
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &resource,
+                BlobCommitmentMeta {
+                    revision: 2,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [1u8; 32],
+                    blob_sha256: [2u8; 32],
+                },
+            )?,
+            expected_signer_pk: pk,
         })
         .await?;
     check(second.revision == 2, "second commit must land revision 2")?;
@@ -412,8 +485,19 @@ async fn conf_blob_cas_chain_and_ratchet<S: KeyVaultStore + Send + Sync + 'stati
             workspace_id: workspace.clone(),
             resource_id: resource.clone(),
             expected_revision: 0,
-            prev_blob_sha256: [0u8; 32],
-            new_blob_sha256: [3u8; 32],
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &resource,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [3u8; 32],
+                },
+            )?,
+            expected_signer_pk: pk,
         })
         .await;
     check(
@@ -427,8 +511,19 @@ async fn conf_blob_cas_chain_and_ratchet<S: KeyVaultStore + Send + Sync + 'stati
             workspace_id: workspace.clone(),
             resource_id: resource.clone(),
             expected_revision: 2,
-            prev_blob_sha256: [9u8; 32],
-            new_blob_sha256: [3u8; 32],
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &resource,
+                BlobCommitmentMeta {
+                    revision: 3,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [9u8; 32],
+                    blob_sha256: [3u8; 32],
+                },
+            )?,
+            expected_signer_pk: pk,
         })
         .await;
     check(
@@ -436,19 +531,92 @@ async fn conf_blob_cas_chain_and_ratchet<S: KeyVaultStore + Send + Sync + 'stati
         "broken prev_blob_sha256 chain must fail with COMMITMENT_CONFLICT",
     )?;
 
-    // Unknown resource -> NOT_FOUND.
+    // Unknown resource -> NOT_FOUND. The probe statement must bind to the
+    // SAME (workspace, resource) pair as the input so the pre-lock binding
+    // check passes and the store's NOT_FOUND lookup is what fails closed.
+    let missing_rid = resource_id()?;
     let missing = store
         .commit_blob_freshness(&BlobFreshnessCommitmentInput {
             workspace_id: workspace.clone(),
-            resource_id: resource_id()?,
+            resource_id: missing_rid.clone(),
             expected_revision: 0,
-            prev_blob_sha256: [0u8; 32],
-            new_blob_sha256: [3u8; 32],
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &missing_rid,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [3u8; 32],
+                },
+            )?,
+            expected_signer_pk: pk,
         })
         .await;
     check(
         missing.err().map(ServerError::code) == Some(ErrorCode::NotFound),
         "commit against unknown resource must fail with NOT_FOUND",
+    )?;
+
+    // Fail-closed key_version == current-epoch binding: a strictly-signed
+    // statement carrying key_version 9 (any value != the workspace's current
+    // epoch, here 1) must fail with WKEK_EPOCH_STALE, never be accepted.
+    let wrong_kv = store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            expected_revision: 2,
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &resource,
+                BlobCommitmentMeta {
+                    revision: 3,
+                    key_version: 9,
+                    authority_seq: 1,
+                    prev_blob_sha256: [2u8; 32],
+                    blob_sha256: [3u8; 32],
+                },
+            )?,
+            expected_signer_pk: pk,
+        })
+        .await;
+    check(
+        wrong_kv.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
+        "statement key_version != current epoch must fail with WKEK_EPOCH_STALE",
+    )?;
+
+    // Overflow-safety: attacker-controlled expected_revision == u64::MAX must
+    // fail closed with a typed error (InvalidInput/CommitmentConflict), never
+    // panic (debug arithmetic overflow) or wrap (release).
+    let overflow = store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            expected_revision: u64::MAX,
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &resource,
+                BlobCommitmentMeta {
+                    revision: 3,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [2u8; 32],
+                    blob_sha256: [3u8; 32],
+                },
+            )?,
+            expected_signer_pk: pk,
+        })
+        .await;
+    check(
+        matches!(
+            overflow.err().map(ServerError::code),
+            Some(ErrorCode::InvalidInput) | Some(ErrorCode::CommitmentConflict)
+        ),
+        "expected_revision u64::MAX must fail closed with a typed 4xx, never panic",
     )?;
     Ok(())
 }
@@ -537,8 +705,19 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
             workspace_id: workspace.clone(),
             resource_id: resource.clone(),
             expected_revision: 0,
-            prev_blob_sha256: [0u8; 32],
-            new_blob_sha256: [7u8; 32],
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &resource,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [7u8; 32],
+                },
+            )?,
+            expected_signer_pk: blob_commitment_signer_pk()?,
         })
         .await;
     check(
@@ -683,8 +862,19 @@ async fn conf_mutation_without_epoch_fails_closed<S: KeyVaultStore + Send + Sync
             workspace_id: workspace.clone(),
             resource_id: resource.clone(),
             expected_revision: 0,
-            prev_blob_sha256: [0u8; 32],
-            new_blob_sha256: [1u8; 32],
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &resource,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [1u8; 32],
+                },
+            )?,
+            expected_signer_pk: blob_commitment_signer_pk()?,
         })
         .await;
     check(
@@ -723,8 +913,19 @@ async fn conf_mutation_without_epoch_fails_closed<S: KeyVaultStore + Send + Sync
             workspace_id: workspace.clone(),
             resource_id: resource.clone(),
             expected_revision: 0,
-            prev_blob_sha256: [0u8; 32],
-            new_blob_sha256: [1u8; 32],
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &resource,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [1u8; 32],
+                },
+            )?,
+            expected_signer_pk: blob_commitment_signer_pk()?,
         })
         .await?;
     store
@@ -1042,8 +1243,19 @@ async fn conf_concurrent_cas_no_deadlock<S: KeyVaultStore + Send + Sync + 'stati
                         workspace_id: workspace.clone(),
                         resource_id: resource.clone(),
                         expected_revision: expected,
-                        prev_blob_sha256: prev,
-                        new_blob_sha256: [writer as u8; 32],
+                        statement_raw_bytes: signed_blob_commitment_bytes(
+                            &test_signing_key(),
+                            &workspace,
+                            &resource,
+                            BlobCommitmentMeta {
+                                revision: expected + 1,
+                                key_version: 1,
+                                authority_seq: 1,
+                                prev_blob_sha256: prev,
+                                blob_sha256: [writer as u8; 32],
+                            },
+                        )?,
+                        expected_signer_pk: blob_commitment_signer_pk()?,
                     })
                     .await;
                 match result {
@@ -1117,8 +1329,19 @@ async fn conf_put_resource_one_way_ratchet<S: KeyVaultStore + Send + Sync + 'sta
             workspace_id: workspace.clone(),
             resource_id: resource.clone(),
             expected_revision: 0,
-            prev_blob_sha256: [0u8; 32],
-            new_blob_sha256: [0xab; 32],
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &resource,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [0xab; 32],
+                },
+            )?,
+            expected_signer_pk: blob_commitment_signer_pk()?,
         })
         .await?;
     let reset = store
@@ -1196,8 +1419,19 @@ async fn conf_put_resource_one_way_ratchet<S: KeyVaultStore + Send + Sync + 'sta
             workspace_id: workspace.clone(),
             resource_id: fresh.clone(),
             expected_revision: 0,
-            prev_blob_sha256: [0u8; 32],
-            new_blob_sha256: [0x11; 32],
+            statement_raw_bytes: signed_blob_commitment_bytes(
+                &test_signing_key(),
+                &workspace,
+                &fresh,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [0x11; 32],
+                },
+            )?,
+            expected_signer_pk: blob_commitment_signer_pk()?,
         })
         .await?;
     check(
@@ -1666,8 +1900,19 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
                                     workspace_id: workspace.clone(),
                                     resource_id: resource_a.clone(),
                                     expected_revision: 0,
-                                    prev_blob_sha256: [0u8; 32],
-                                    new_blob_sha256: [worker as u8; 32],
+                                    statement_raw_bytes: signed_blob_commitment_bytes(
+                                        &test_signing_key(),
+                                        &workspace,
+                                        &resource_a,
+                                        BlobCommitmentMeta {
+                                            revision: 1,
+                                            key_version: 1,
+                                            authority_seq: 1,
+                                            prev_blob_sha256: [0u8; 32],
+                                            blob_sha256: [worker as u8; 32],
+                                        },
+                                    )?,
+                                    expected_signer_pk: blob_commitment_signer_pk()?,
                                 })
                                 .await,
                         )?;
