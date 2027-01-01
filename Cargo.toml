@@ -5,6 +5,7 @@ members = [
     "crates/veil-crypto",
     "crates/veil-storage",
     "crates/veil-server",
+    "crates/veil-cli",
 ]
 
 [workspace.package]
