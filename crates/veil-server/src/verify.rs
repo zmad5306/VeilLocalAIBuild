@@ -9,7 +9,7 @@
 //! Ed25519 verification are delegated to `veil_crypto::signing` (which uses
 //! `ed25519_dalek::VerifyingKey::verify_strict` internally).
 
-use veil_crypto::signing::{SignedStatement, WorkspaceAuthorityStatement};
+use veil_crypto::signing::{SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement};
 
 use crate::error::{ErrorCode, ServerError};
 
@@ -36,6 +36,62 @@ pub fn verify_workspace_authority_statement(
     expected_signer_pk: &[u8; 32],
 ) -> Result<WorkspaceAuthorityStatement, ServerError> {
     let signed: SignedStatement<WorkspaceAuthorityStatement> =
+        SignedStatement::decode(raw).map_err(|_| verification_failed())?;
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(expected_signer_pk)
+        .map_err(|_| verification_failed())?;
+    signed
+        .verify(&verifying_key)
+        .map_err(|_| verification_failed())?;
+    Ok(signed.statement)
+}
+
+/// Decode a canonical signed `WorkspaceAuthorityStatement` WITHOUT verifying its
+/// signature (framing/structure only) to read its `authority_seq`.
+///
+/// This is used solely to inspect the monotonic governance sequence of an
+/// ALREADY-verified statement; callers must never persist bytes accepted by
+/// this helper without strict signature verification.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::VerificationFailed`] for malformed, truncated,
+/// trailing-byte, or non-canonical statements.
+pub fn decode_authority_seq(raw: &[u8]) -> Result<u64, ServerError> {
+    let signed: SignedStatement<WorkspaceAuthorityStatement> =
+        SignedStatement::decode(raw).map_err(|_| verification_failed())?;
+    Ok(signed.statement.authority_seq)
+}
+
+/// Decode a canonical signed `WkekEpochCommitment` WITHOUT verifying its
+/// signature (framing/structure only) to read its `wk_version`.
+///
+/// This is used solely to order/index ALREADY-verified commitments; callers
+/// must never persist bytes accepted by this helper without strict signature
+/// verification.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::VerificationFailed`] for malformed, truncated,
+/// trailing-byte, or non-canonical commitments.
+pub fn decode_wkek_epoch_version(raw: &[u8]) -> Result<u64, ServerError> {
+    let signed: SignedStatement<WkekEpochCommitment> =
+        SignedStatement::decode(raw).map_err(|_| verification_failed())?;
+    Ok(signed.statement.wk_version)
+}
+
+/// Verify a canonical `WkekEpochCommitment` against the expected signer public
+/// key using strict Ed25519 verification, mirroring
+/// [`verify_workspace_authority_statement`].
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::VerificationFailed`] for malformed, truncated,
+/// trailing-byte, malleable, wrong-key, or non-canonical commitments.
+pub fn verify_wkek_epoch_commitment(
+    raw: &[u8],
+    expected_signer_pk: &[u8; 32],
+) -> Result<WkekEpochCommitment, ServerError> {
+    let signed: SignedStatement<WkekEpochCommitment> =
         SignedStatement::decode(raw).map_err(|_| verification_failed())?;
     let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(expected_signer_pk)
         .map_err(|_| verification_failed())?;
@@ -137,11 +193,20 @@ mod tests {
     #[test]
     fn rejects_forged_signature_bytes() -> Result<(), ServerError> {
         let signing_key = test_signing_key();
-        let mut raw = signed_bytes(&signing_key)?;
-        let last = raw.len() - 1;
-        raw[last] ^= 0x01;
+        let raw = signed_bytes(&signing_key)?;
+        // Decode first, flip `ed25519_signature[0]`, re-encode (wire format
+        // appends a trailing 1-byte `pq_flag` after the 64-byte signature).
+        let mut signed: SignedStatement<WorkspaceAuthorityStatement> =
+            SignedStatement::decode(&raw).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        signed.signature.ed25519_signature[0] ^= 0x01;
+        let forged = signed
+            .encode()
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        // Framing must still decode cleanly so we prove `verify_strict` rejected it.
+        let _: SignedStatement<WorkspaceAuthorityStatement> =
+            SignedStatement::decode(&forged).map_err(|_| ServerError::new(ErrorCode::Internal))?;
         let pk = signing_key.verifying_key().to_bytes();
-        let err = verify_workspace_authority_statement(&raw, &pk)
+        let err = verify_workspace_authority_statement(&forged, &pk)
             .err()
             .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
         assert_eq!(err.code(), ErrorCode::VerificationFailed);
@@ -163,20 +228,60 @@ mod tests {
 
     #[test]
     fn rejects_malleable_high_s_signature() -> Result<(), ServerError> {
+        // Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493.
+        const ORDER_L: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xef, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
         let signing_key = test_signing_key();
-        let signed = SignedStatement::sign(&signing_key, test_statement()?)
-            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
-        let mut raw = signed
+        let raw = signed_bytes(&signing_key)?;
+        // Decode first so we mutate `ed25519_signature[32..64]` (the S scalar)
+        // without hitting the trailing 1-byte `pq_flag`.
+        let mut signed: SignedStatement<WorkspaceAuthorityStatement> =
+            SignedStatement::decode(&raw).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        let mut s_malleable = [0u8; 32];
+        let mut carry = 0u16;
+        for (i, out) in s_malleable.iter_mut().enumerate() {
+            let sum = u16::from(signed.signature.ed25519_signature[32 + i])
+                + u16::from(ORDER_L[i])
+                + carry;
+            *out = sum as u8;
+            carry = sum >> 8;
+        }
+        assert_eq!(carry, 0);
+        signed.signature.ed25519_signature[32..64].copy_from_slice(&s_malleable);
+        let malleable = signed
             .encode()
             .map_err(|_| ServerError::new(ErrorCode::Internal))?;
-        // The Ed25519 signature occupies the final 64 bytes. Flip a high bit
-        // in the S half (bytes 32..64): a malleable high-S signature must be
-        // rejected by `verify_strict`.
-        let sig_start = raw.len() - 64;
-        raw[sig_start + 63] ^= 0x80;
+        // Framing must still decode cleanly so we prove `verify_strict` rejected it.
+        let _: SignedStatement<WorkspaceAuthorityStatement> =
+            SignedStatement::decode(&malleable)
+                .map_err(|_| ServerError::new(ErrorCode::Internal))?;
         let pk = signing_key.verifying_key().to_bytes();
-        let result = verify_workspace_authority_statement(&raw, &pk);
-        assert!(result.is_err(), "malleable high-S signature was accepted");
+        let err = verify_workspace_authority_statement(&malleable, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unexpected_pq_signature_slot() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let raw = signed_bytes(&signing_key)?;
+        // `SignedStatement::encode` ends with a 1-byte `pq_flag` (`0` = None).
+        // Replace it with `1` + length-prefixed PQ payload to simulate a
+        // `pq_signature.is_some()` envelope under `SignatureAlgorithm::Ed25519`.
+        let mut with_pq = raw[..raw.len() - 1].to_vec();
+        with_pq.push(1u8);
+        with_pq.extend_from_slice(&4u32.to_be_bytes());
+        with_pq.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        let pk = signing_key.verifying_key().to_bytes();
+        let err = verify_workspace_authority_statement(&with_pq, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
         Ok(())
     }
 

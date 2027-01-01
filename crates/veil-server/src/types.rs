@@ -111,6 +111,19 @@ pub struct AuthorityStatementRecord {
     pub raw_bytes: Vec<u8>,
 }
 
+/// A persisted `WkekEpochCommitment` row bound to a workspace WKEK epoch.
+///
+/// `raw_bytes` holds the exact canonical signed-statement bytes that verified
+/// successfully under strict Ed25519; both backends only ever persist bytes
+/// that passed the shared strict verifier in [`crate::verify`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WkekEpochCommitmentRecord {
+    /// Workspace the commitment governs.
+    pub workspace_id: WorkspaceId,
+    /// Exact canonical signed-statement bytes (verified strict Ed25519).
+    pub raw_bytes: Vec<u8>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{WkekEpoch, WkekEpochStatus};

@@ -16,8 +16,9 @@ use crate::store::{
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, WkekEpoch, WkekEpochStatus, WrappedKeyEnvelope,
+    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochStatus, WrappedKeyEnvelope,
 };
+use crate::verify::{decode_wkek_epoch_version, verify_wkek_epoch_commitment};
 
 type ResourceKey = (WorkspaceId, ResourceId);
 
@@ -31,6 +32,8 @@ struct MemoryState {
     envelopes: BTreeMap<(WorkspaceId, u64, [u8; 32]), WrappedKeyEnvelope>,
     /// L4: latest verified authority statement per workspace.
     authority_statements: BTreeMap<WorkspaceId, AuthorityStatementRecord>,
+    /// L4: verified WKEK epoch commitments per workspace (ascending wk_version).
+    wkek_epoch_commitments: BTreeMap<WorkspaceId, Vec<WkekEpochCommitmentRecord>>,
 }
 
 /// In-memory [`KeyVaultStore`] backend used for tests and local parity runs.
@@ -74,8 +77,22 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             None,
         )?;
         let key = (resource.workspace_id.clone(), resource.resource_id.clone());
-        state.resources.insert(key, resource.clone());
-        Ok(resource.clone())
+        // One-way ratchet: insert the opaque resource row exactly once.
+        // Existing rows (especially committed rows with revision > 0 or a
+        // head blob) can NEVER be re-registered through the generic
+        // put_resource path — only commit_blob_freshness may advance them.
+        // Matches Postgres `ON CONFLICT DO NOTHING` + `rows_affected` check.
+        if state.resources.contains_key(&key) {
+            return Err(crate::store::blob_commitment_required());
+        }
+        let stored = OpaqueResource {
+            workspace_id: resource.workspace_id.clone(),
+            resource_id: resource.resource_id.clone(),
+            head_blob_sha256: resource.head_blob_sha256,
+            revision: 0,
+        };
+        state.resources.insert(key, stored.clone());
+        Ok(stored)
     }
 
     async fn get_resource(
@@ -151,9 +168,8 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .get(&workspace_id)
             .copied()
             .ok_or_else(crate::store::not_found)?;
-        if epoch_is_stale(current.status) {
-            return Err(crate::store::wkek_epoch_stale());
-        }
+        // A STALE current epoch is accepted: rotation is the recovery path that
+        // wraps WKEK(v+1) ACTIVE, so a stale workspace is never bricked.
         let next = WkekEpoch {
             epoch: current
                 .epoch
@@ -173,7 +189,9 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .copied()
             .ok_or_else(crate::store::not_found)?;
         if epoch_is_stale(current.status) {
-            return Err(crate::store::wkek_epoch_stale());
+            // Idempotent: re-marking an already-stale epoch is a no-op that
+            // returns the current STALE epoch (identical on both backends).
+            return Ok(current);
         }
         let stale = WkekEpoch {
             epoch: current.epoch,
@@ -223,12 +241,13 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         record: &AuthorityStatementRecord,
         expected_signer_pk: &[u8; 32],
     ) -> Result<AuthorityStatementRecord> {
+        let mut state = self.lock_state()?;
         let raw = check_authority_statement(
             &record.raw_bytes,
             expected_signer_pk,
             record.workspace_id.clone(),
+            state.authority_statements.get(&record.workspace_id),
         )?;
-        let mut state = self.lock_state()?;
         state.authority_statements.insert(
             record.workspace_id.clone(),
             AuthorityStatementRecord {
@@ -265,5 +284,61 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .read()
             .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
         Ok(state.authority_statements.contains_key(&workspace_id))
+    }
+
+    async fn put_wkek_epoch_commitment(
+        &self,
+        commitment: &WkekEpochCommitmentRecord,
+        expected_signer_pk: &[u8; 32],
+    ) -> Result<WkekEpochCommitmentRecord> {
+        let statement = verify_wkek_epoch_commitment(&commitment.raw_bytes, expected_signer_pk)?;
+        if statement.workspace_id != commitment.workspace_id {
+            return Err(crate::store::invalid_input());
+        }
+        if statement.authority_seq < 1 {
+            return Err(crate::error::ServerError::new(ErrorCode::InvalidInput));
+        }
+        let mut state = self.lock_state()?;
+        // Bind to the workspace's CURRENT epoch: a commitment must always
+        // reference the live WKEK version, never a stale or future one.
+        let current = state
+            .wkek_epochs
+            .get(&commitment.workspace_id)
+            .copied()
+            .ok_or_else(crate::store::wkek_epoch_stale)?;
+        if statement.wk_version != current.epoch {
+            return Err(crate::store::invalid_input());
+        }
+        let entries = state
+            .wkek_epoch_commitments
+            .entry(commitment.workspace_id.clone())
+            .or_default();
+        if entries.iter().any(|existing| {
+            decode_wkek_epoch_version(&existing.raw_bytes).ok() == Some(statement.wk_version)
+        }) {
+            return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+        }
+        entries.push(WkekEpochCommitmentRecord {
+            workspace_id: commitment.workspace_id.clone(),
+            raw_bytes: commitment.raw_bytes.clone(),
+        });
+        Ok(commitment.clone())
+    }
+
+    async fn get_wkek_epoch_commitments(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<WkekEpochCommitmentRecord>> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        let mut rows = state
+            .wkek_epoch_commitments
+            .get(&workspace_id)
+            .cloned()
+            .unwrap_or_default();
+        rows.sort_by_key(|record| decode_wkek_epoch_version(&record.raw_bytes).unwrap_or_default());
+        Ok(rows)
     }
 }

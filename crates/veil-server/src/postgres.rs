@@ -27,29 +27,18 @@ use crate::store::{
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, WkekEpoch, WkekEpochStatus, WrappedKeyEnvelope,
+    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochStatus, WrappedKeyEnvelope,
 };
+use crate::verify::{decode_authority_seq, verify_wkek_epoch_commitment};
 
 /// Map a SQLx error to the typed, SQLSTATE-safe [`ServerError`].
 ///
 /// Only the PostgreSQL SQLSTATE class is inspected; raw SQL text, query
-/// parameters, and connection strings are never propagated. Unique violations
-/// (`23505`) are normalized to [`ErrorCode::CommitmentConflict`] so a logical
-/// CAS race yields the identical typed code on both backends; callers that need
-/// the generic [`ErrorCode::Conflict`] (duplicate epoch creation) map it
-/// explicitly at the store boundary.
+/// parameters, and connection strings are never propagated.
 fn map_sqlx(err: sqlx::Error) -> ServerError {
     let code = err
         .as_database_error()
-        .and_then(|db_err| {
-            db_err.code().map(|c| {
-                if c == "23505" {
-                    ErrorCode::CommitmentConflict
-                } else {
-                    ErrorCode::from_sqlstate(&c)
-                }
-            })
-        })
+        .and_then(|db_err| db_err.code().map(|c| ErrorCode::from_sqlstate(&c)))
         .unwrap_or(ErrorCode::Internal);
     ServerError::new(code)
 }
@@ -107,15 +96,21 @@ impl PostgresKeyVaultStore {
     }
 }
 
-/// Lock the workspace's current WKEK epoch row (L4) with `FOR UPDATE`,
+/// Lock the workspace's current WKEK epoch (L4 anchor row) with `FOR UPDATE`,
 /// returning the typed [`WkekEpoch`] when one exists.
+///
+/// The single-row-per-workspace `workspace_wkek_state` anchor table is locked
+/// instead of scanning the append-only `workspace_wkek_epochs` history: under
+/// READ COMMITTED, PostgreSQL's EvalPlanQual re-reads the LATEST committed
+/// anchor row on contention, so two concurrent rotations can never observe a
+/// phantom epoch (no `ORDER BY ... LIMIT 1 FOR UPDATE` on the history table).
 async fn lock_current_epoch(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: &str,
 ) -> Result<Option<WkekEpoch>> {
     let row: Option<(i64, String)> = sqlx::query_as(
-        "SELECT epoch, wkek_epoch_status FROM workspace_wkek_epochs \
-         WHERE workspace_id = $1 ORDER BY epoch DESC LIMIT 1 FOR UPDATE",
+        "SELECT current_epoch, wkek_epoch_status FROM workspace_wkek_state \
+         WHERE workspace_id = $1 FOR UPDATE",
     )
     .bind(workspace_id)
     .fetch_optional(&mut **tx)
@@ -166,20 +161,31 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         // absent or stale — identical rule to the in-memory backend).
         let current_epoch = lock_current_epoch(&mut tx, resource.workspace_id.as_str()).await?;
         gate_epoch(current_epoch, None)?;
-        // L5: upsert the opaque resource row.
-        let row: (i64,) = sqlx::query_as(
+        // L5: one-way ratchet — insert the opaque resource row exactly once.
+        // A committed row (revision > 0 or a head blob exists) can NEVER be
+        // re-registered through the generic put_resource path; only
+        // commit_blob_freshness may advance it.
+        let inserted = sqlx::query(
             "INSERT INTO opaque_resources (workspace_id, resource_id, head_blob_sha256, revision) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (workspace_id, resource_id) DO UPDATE \
-             SET head_blob_sha256 = EXCLUDED.head_blob_sha256, \
-                 revision = EXCLUDED.revision, \
-                 updated_at = now() \
-             RETURNING revision",
+             VALUES ($1, $2, $3, 0) \
+             ON CONFLICT (workspace_id, resource_id) DO NOTHING",
         )
         .bind(resource.workspace_id.as_str())
         .bind(resource.resource_id.as_str())
         .bind(resource.head_blob_sha256.as_ref().map(|h| &h[..]))
-        .bind(i64_try(resource.revision)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        if inserted != 1 {
+            return Err(crate::store::blob_commitment_required());
+        }
+        let row: (i64,) = sqlx::query_as(
+            "SELECT revision FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id = $2",
+        )
+        .bind(resource.workspace_id.as_str())
+        .bind(resource.resource_id.as_str())
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx)?;
@@ -231,17 +237,20 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        let stored: Result<OpaqueResource> = match row {
-            Some((head, revision)) => Ok(OpaqueResource {
+        let stored: Option<OpaqueResource> = match row {
+            Some((head, revision)) => Some(OpaqueResource {
                 workspace_id: input.workspace_id.clone(),
                 resource_id: input.resource_id.clone(),
                 head_blob_sha256: head.map(to_sha256).transpose()?,
                 revision: u64_try(revision)?,
             }),
-            None => Err(crate::store::not_found()),
+            None => None,
         };
-        let stored = stored?;
-        let commitment = check_blob_commitment(input, Some(&stored), epoch_stale)?;
+        // Epoch staleness is evaluated BEFORE the resource NotFound
+        // short-circuit (identical rule to the in-memory backend): a stale or
+        // absent epoch always yields WKEK_EPOCH_STALE regardless of the
+        // resource row's existence.
+        let commitment = check_blob_commitment(input, stored.as_ref(), epoch_stale)?;
         let updated = sqlx::query(
             "UPDATE opaque_resources SET head_blob_sha256 = $3, revision = $4, updated_at = now() \
              WHERE workspace_id = $1 AND resource_id = $2 AND revision = $5",
@@ -264,16 +273,32 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
     async fn create_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let row: Option<(i64,)> = sqlx::query_as(
-            "INSERT INTO workspace_wkek_epochs (workspace_id, epoch, wkek_epoch_status) \
+        // Seed the single-row-per-workspace anchor (L4) with epoch 1 ACTIVE.
+        // The partial unique index on workspace_wkek_epochs (WHERE ACTIVE)
+        // fails closed with a unique violation on duplicate creation.
+        let seeded = sqlx::query(
+            "INSERT INTO workspace_wkek_state (workspace_id, current_epoch, wkek_epoch_status) \
              VALUES ($1, 1, 'ACTIVE') \
-             ON CONFLICT (workspace_id, epoch) DO NOTHING RETURNING id",
+             ON CONFLICT (workspace_id) DO NOTHING",
         )
         .bind(workspace_id.as_str())
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await
-        .map_err(map_sqlx)?;
-        if row.is_none() {
+        .map_err(map_sqlx)?
+        .rows_affected();
+        if seeded != 1 {
+            return Err(ServerError::new(ErrorCode::Conflict));
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO workspace_wkek_epochs (workspace_id, epoch, wkek_epoch_status) \
+             VALUES ($1, 1, 'ACTIVE')",
+        )
+        .bind(workspace_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        if inserted != 1 {
             return Err(ServerError::new(ErrorCode::Conflict));
         }
         tx.commit().await.map_err(map_sqlx)?;
@@ -297,12 +322,13 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
     async fn rotate_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // A STALE current epoch is accepted: rotation is the recovery path that
+        // wraps WKEK(v+1) ACTIVE, so a stale workspace is never bricked. The
+        // anchor row is locked FOR UPDATE, so READ COMMITTED EvalPlanQual
+        // always re-reads the latest committed epoch under contention.
         let current = lock_current_epoch(&mut tx, workspace_id.as_str())
             .await?
             .ok_or_else(crate::store::not_found)?;
-        if epoch_is_stale(current.status) {
-            return Err(crate::store::wkek_epoch_stale());
-        }
         let next_epoch = current
             .epoch
             .checked_add(1)
@@ -325,6 +351,16 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        // Update the anchor row in place (single row per workspace, EPQ-safe).
+        sqlx::query(
+            "UPDATE workspace_wkek_state SET current_epoch = $2, wkek_epoch_status = 'ACTIVE' \
+             WHERE workspace_id = $1",
+        )
+        .bind(workspace_id.as_str())
+        .bind(i64_try(next_epoch)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(WkekEpoch {
             epoch: next_epoch,
@@ -337,18 +373,27 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         let epoch = lock_current_epoch(&mut tx, workspace_id.as_str())
             .await?
             .ok_or_else(crate::store::not_found)?;
-        if epoch_is_stale(epoch.status) {
-            return Err(crate::store::wkek_epoch_stale());
+        if !epoch_is_stale(epoch.status) {
+            sqlx::query(
+                "UPDATE workspace_wkek_epochs SET wkek_epoch_status = 'STALE' \
+                 WHERE workspace_id = $1 AND epoch = $2",
+            )
+            .bind(workspace_id.as_str())
+            .bind(i64_try(epoch.epoch)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            sqlx::query(
+                "UPDATE workspace_wkek_state SET wkek_epoch_status = 'STALE' \
+                 WHERE workspace_id = $1",
+            )
+            .bind(workspace_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
         }
-        sqlx::query(
-            "UPDATE workspace_wkek_epochs SET wkek_epoch_status = 'STALE' \
-             WHERE workspace_id = $1 AND epoch = $2",
-        )
-        .bind(workspace_id.as_str())
-        .bind(i64_try(epoch.epoch)?)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
+        // Idempotent: re-marking an already-stale epoch is a no-op that
+        // returns the current STALE epoch (identical on both backends).
         tx.commit().await.map_err(map_sqlx)?;
         Ok(WkekEpoch {
             epoch: epoch.epoch,
@@ -371,7 +416,9 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         )
         .bind(envelope.workspace_id.as_str())
         .bind(i64_try(envelope.epoch)?)
-        .bind(&envelope.device_id[..])
+        // `device_id` is a TEXT column (aligned with `veil_core::DeviceId`);
+        // bind the hex string, never the raw 32-byte slice.
+        .bind(hex::encode(envelope.device_id))
         .bind(&envelope.envelope_bytes[..])
         .execute(&mut *tx)
         .await
@@ -392,7 +439,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         )
         .bind(workspace_id.as_str())
         .bind(i64_try(epoch)?)
-        .bind(&device_id[..])
+        // TEXT column: bind the hex string, matching the write path.
+        .bind(hex::encode(device_id))
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx)?;
@@ -410,29 +458,54 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         record: &AuthorityStatementRecord,
         expected_signer_pk: &[u8; 32],
     ) -> Result<AuthorityStatementRecord> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // L4 first: serialize concurrent governance mutations for this workspace
+        // even before any workspace_wkek_state or authority row exists (prevents
+        // READ COMMITTED EPQ rollback races where seq=3 commits before seq=2).
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(record.workspace_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        let _current_epoch = lock_current_epoch(&mut tx, record.workspace_id.as_str()).await?;
+        let current: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT statement_bytes FROM workspace_authority_statements \
+             WHERE workspace_id = $1 ORDER BY authority_seq DESC LIMIT 1 FOR UPDATE",
+        )
+        .bind(record.workspace_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         let raw = check_authority_statement(
             &record.raw_bytes,
             expected_signer_pk,
             record.workspace_id.clone(),
+            current
+                .as_ref()
+                .map(|(bytes,)| AuthorityStatementRecord {
+                    workspace_id: record.workspace_id.clone(),
+                    raw_bytes: bytes.clone(),
+                })
+                .as_ref(),
         )?;
-        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        // Decode the authority_seq from the canonical statement bytes by
-        // re-verifying and reading the decoded statement's seq is done in
-        // verify; here we persist with a monotonic seq derived from the
-        // statement itself.
-        let seq = authority_seq_of(&raw)?;
-        sqlx::query(
+        let seq = decode_authority_seq(&raw)?;
+        // History is immutable: never ON CONFLICT DO UPDATE. The monotonic
+        // seq check above plus the CHECK (authority_seq >= 1) constraint make
+        // rollbacks and duplicate replays fail closed.
+        let inserted = sqlx::query(
             "INSERT INTO workspace_authority_statements (workspace_id, authority_seq, statement_bytes) \
-             VALUES ($1, $2, $3) \
-             ON CONFLICT (workspace_id, authority_seq) DO UPDATE \
-             SET statement_bytes = EXCLUDED.statement_bytes",
+             VALUES ($1, $2, $3)",
         )
         .bind(record.workspace_id.as_str())
         .bind(i64_try(seq)?)
         .bind(&raw[..])
         .execute(&mut *tx)
         .await
-        .map_err(map_sqlx)?;
+        .map_err(map_sqlx)?
+        .rows_affected();
+        if inserted != 1 {
+            return Err(ServerError::new(ErrorCode::Conflict));
+        }
         tx.commit().await.map_err(map_sqlx)?;
         Ok(AuthorityStatementRecord {
             workspace_id: record.workspace_id.clone(),
@@ -469,15 +542,72 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .map_err(map_sqlx)?;
         Ok(exists)
     }
-}
 
-/// Extract the authority sequence number from verified canonical statement
-/// bytes by decoding through the shared strict verifier path.
-fn authority_seq_of(raw: &[u8]) -> Result<u64> {
-    use veil_crypto::signing::{SignedStatement, WorkspaceAuthorityStatement};
-    let signed: SignedStatement<WorkspaceAuthorityStatement> = SignedStatement::decode(raw)
-        .map_err(|_| ServerError::new(ErrorCode::VerificationFailed))?;
-    Ok(signed.statement.authority_seq)
+    async fn put_wkek_epoch_commitment(
+        &self,
+        commitment: &WkekEpochCommitmentRecord,
+        expected_signer_pk: &[u8; 32],
+    ) -> Result<WkekEpochCommitmentRecord> {
+        let statement = verify_wkek_epoch_commitment(&commitment.raw_bytes, expected_signer_pk)?;
+        if statement.workspace_id != commitment.workspace_id {
+            return Err(crate::store::invalid_input());
+        }
+        if statement.authority_seq < 1 {
+            return Err(ServerError::new(ErrorCode::InvalidInput));
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // Bind to the workspace's CURRENT epoch (anchor row locked FOR UPDATE):
+        // a commitment must always reference the live WKEK version.
+        let current = lock_current_epoch(&mut tx, commitment.workspace_id.as_str())
+            .await?
+            .ok_or_else(crate::store::wkek_epoch_stale)?;
+        if statement.wk_version != current.epoch {
+            return Err(crate::store::invalid_input());
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO wkek_epoch_commitments \
+                 (workspace_id, wk_version, authority_seq, wkek_key_commitment, recipient_devices_hash, statement_bytes) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(commitment.workspace_id.as_str())
+        .bind(i64_try(statement.wk_version)?)
+        .bind(i64_try(statement.authority_seq)?)
+        .bind(&statement.wkek_key_commitment[..])
+        .bind(&statement.recipient_devices_hash[..])
+        .bind(&commitment.raw_bytes[..])
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        if inserted != 1 {
+            return Err(ServerError::new(ErrorCode::Conflict));
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(commitment.clone())
+    }
+
+    async fn get_wkek_epoch_commitments(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<WkekEpochCommitmentRecord>> {
+        let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT statement_bytes FROM wkek_epoch_commitments \
+             WHERE workspace_id = $1 ORDER BY wk_version ASC",
+        )
+        .bind(workspace_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        rows.into_iter()
+            .map(|(bytes,)| {
+                let workspace_id = workspace_id.clone();
+                Ok(WkekEpochCommitmentRecord {
+                    workspace_id,
+                    raw_bytes: bytes,
+                })
+            })
+            .collect()
+    }
 }
 
 /// Convert a DB `i64` to a validated `u64`.

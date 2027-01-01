@@ -24,10 +24,12 @@ use std::sync::OnceLock;
 
 use veil_core::{ResourceId, UserId, WorkspaceId};
 use veil_crypto::signing::{
-    SignedStatement, WorkspaceAuthorityStatement, WorkspaceMember, WorkspaceRole,
+    CanonicalStatement, SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement,
+    WorkspaceMember, WorkspaceRole,
 };
 use veil_server::types::{
-    AuthorityStatementRecord, BlobFreshnessCommitmentInput, OpaqueResource, WrappedKeyEnvelope,
+    AuthorityStatementRecord, BlobFreshnessCommitmentInput, OpaqueResource,
+    WkekEpochCommitmentRecord, WrappedKeyEnvelope,
 };
 use veil_server::{
     ErrorCode, InMemoryKeyVaultStore, KeyVaultStore, PostgresKeyVaultStore, ServerError,
@@ -58,6 +60,12 @@ impl std::error::Error for TestFailure {}
 impl From<ServerError> for TestFailure {
     fn from(err: ServerError) -> Self {
         Self(format!("{err}"))
+    }
+}
+
+impl From<tokio::task::JoinError> for TestFailure {
+    fn from(err: tokio::task::JoinError) -> Self {
+        Self(format!("task join failure: {err}"))
     }
 }
 
@@ -129,32 +137,61 @@ fn signed_authority_bytes(
     signed.encode().map_err(|_| contract_fail("encode"))
 }
 
+fn signed_wkek_commitment_bytes(
+    signing_key: &ed25519_dalek::SigningKey,
+    workspace: &WorkspaceId,
+    wk_version: u64,
+    authority_seq: u64,
+    tag: u8,
+) -> TestResult<Vec<u8>> {
+    let statement = WkekEpochCommitment {
+        workspace_id: workspace.clone(),
+        wk_version,
+        authority_seq,
+        wkek_key_commitment: [tag; 32],
+        recipient_devices_hash: [tag.wrapping_add(1); 32],
+    };
+    let signed =
+        SignedStatement::sign(signing_key, statement).map_err(|_| contract_fail("sign"))?;
+    signed.encode().map_err(|_| contract_fail("encode"))
+}
+
+/// Rebuild the encoded statement wire bytes with `ed25519_signature[0]`
+/// flipped via the public `SignedStatement` field (the wire format appends a
+/// trailing 1-byte `pq_flag` after the 64-byte signature, so mutating raw
+/// tail offsets would hit `pq_flag` instead of the signature). Asserts
+/// `SignedStatement::decode` still succeeds so callers prove `verify_strict`
+/// rejected the forged signature.
+fn forged_signature_bytes<T: CanonicalStatement>(raw: &[u8]) -> TestResult<Vec<u8>> {
+    let mut signed: SignedStatement<T> =
+        SignedStatement::decode(raw).map_err(|_| contract_fail("decode before forge"))?;
+    signed.signature.ed25519_signature[0] ^= 0x01;
+    let forged = signed
+        .encode()
+        .map_err(|_| contract_fail("encode forged"))?;
+    let _: SignedStatement<T> = SignedStatement::decode(&forged)
+        .map_err(|_| contract_fail("forged statement must still frame-decode"))?;
+    Ok(forged)
+}
+
 /// Rebuild the encoded statement wire bytes with the Ed25519 `S` scalar
-/// replaced by `S + L` (mod L), producing a *malleable* signature: the same
-/// public key verifies the same message against both the canonical and the
-/// high-S form, but `verify_strict` MUST reject the high-S form.
-///
-/// The statement wire format (see `veil_crypto::signing::SignedStatement`)
-/// appends the raw 64-byte Ed25519 signature as the final field, so the
-/// signature bytes are the trailing `ED25519_SIG_LEN` bytes of the encoding.
-fn malleable_high_s_bytes(raw: &[u8]) -> TestResult<Vec<u8>> {
-    const SIG_LEN: usize = 64;
+/// (`ed25519_signature[32..64]`) replaced by `S + L`, producing a *malleable*
+/// high-S signature. Decodes through `SignedStatement` so the trailing 1-byte
+/// `pq_flag` is preserved, and asserts `SignedStatement::decode` succeeds on
+/// the rebuilt bytes so callers prove `verify_strict` rejected the signature.
+fn malleable_high_s_bytes<T: CanonicalStatement>(raw: &[u8]) -> TestResult<Vec<u8>> {
     // Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493.
     const ORDER_L: [u8; 32] = [
         0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xef,
         0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x10,
     ];
-    if raw.len() < SIG_LEN {
-        return Err(contract_fail(
-            "statement wire bytes too short for malleability test",
-        ));
-    }
-    let sig_start = raw.len() - SIG_LEN;
-    let s_canonical: [u8; 32] = raw[sig_start..sig_start + 32]
+    let mut signed: SignedStatement<T> =
+        SignedStatement::decode(raw).map_err(|_| contract_fail("decode before malleable"))?;
+    let s_canonical: [u8; 32] = signed.signature.ed25519_signature[32..64]
         .try_into()
         .map_err(|_| contract_fail("signature S slice length"))?;
-    // S + L (little-endian, 256-bit wraparound): the non-canonical twin of S.
+    // S + L (little-endian): since S < L < 2^253, there is no 2^256 overflow.
     let mut s_malleable = [0u8; 32];
     let mut carry = 0u16;
     for i in 0..32 {
@@ -162,13 +199,33 @@ fn malleable_high_s_bytes(raw: &[u8]) -> TestResult<Vec<u8>> {
         s_malleable[i] = sum as u8;
         carry = sum >> 8;
     }
+    check(carry == 0, "S + L must not overflow 256 bits")?;
     check(
         s_malleable != s_canonical,
         "malleable reconstruction must actually change the S scalar bytes",
     )?;
-    let mut out = raw.to_vec();
-    out[sig_start..sig_start + 32].copy_from_slice(&s_malleable);
+    signed.signature.ed25519_signature[32..64].copy_from_slice(&s_malleable);
+    let out = signed
+        .encode()
+        .map_err(|_| contract_fail("encode malleable"))?;
+    let _: SignedStatement<T> = SignedStatement::decode(&out)
+        .map_err(|_| contract_fail("malleable statement must still frame-decode"))?;
     Ok(out)
+}
+
+/// Replace the trailing `pq_flag = 0` byte with `1` + a length-prefixed PQ
+/// payload to simulate an unexpected `pq_signature.is_some()` envelope under
+/// `SignatureAlgorithm::Ed25519`.
+fn unexpected_pq_signature_bytes(raw: &[u8]) -> TestResult<Vec<u8>> {
+    check(
+        raw.last() == Some(&0u8),
+        "encoded Ed25519 statement must end with pq_flag = 0",
+    )?;
+    let mut with_pq = raw[..raw.len() - 1].to_vec();
+    with_pq.push(1u8);
+    with_pq.extend_from_slice(&4u32.to_be_bytes());
+    with_pq.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+    Ok(with_pq)
 }
 
 fn u16_from(byte: u8) -> u16 {
@@ -392,17 +449,16 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
         "envelope write on retired epoch must fail with WKEK_EPOCH_STALE",
     )?;
 
-    // Marking stale locks mutations with WKEK_EPOCH_STALE.
+    // Marking stale locks mutations with WKEK_EPOCH_STALE and is idempotent.
     let stale = store.mark_wkek_epoch_stale(workspace.clone()).await?;
     check(
         stale.status == veil_server::types::WkekEpochStatus::Stale,
         "marked epoch must be STALE",
     )?;
-
-    let rotate_after_stale = store.rotate_wkek_epoch(workspace.clone()).await;
+    let stale_again = store.mark_wkek_epoch_stale(workspace.clone()).await?;
     check(
-        rotate_after_stale.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
-        "rotation on stale epoch must fail with WKEK_EPOCH_STALE",
+        stale_again == stale,
+        "mark_wkek_epoch_stale must be idempotent per current epoch",
     )?;
 
     let commit_after_stale = store
@@ -444,6 +500,23 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
         put_after_stale.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
         "envelope write on stale epoch must fail with WKEK_EPOCH_STALE",
     )?;
+
+    // Recovery rotation on a STALE epoch MUST succeed and wrap WKEK(v+1)
+    // ACTIVE so stale workspaces are never bricked.
+    let recovered = store.rotate_wkek_epoch(workspace.clone()).await?;
+    check(recovered.epoch == 3, "recovery rotation must wrap WKEK(3)")?;
+    check(
+        recovered.status == veil_server::types::WkekEpochStatus::Active,
+        "recovered epoch must be ACTIVE",
+    )?;
+    store
+        .put_wrapped_key_envelope(&WrappedKeyEnvelope {
+            workspace_id: workspace.clone(),
+            epoch: 3,
+            device_id: [4u8; 32],
+            envelope_bytes: vec![9, 9, 9],
+        })
+        .await?;
 
     // Missing epoch -> NOT_FOUND across get/rotate/mark_stale.
     let unknown_ws = workspace_id()?;
@@ -519,11 +592,8 @@ async fn conf_mutation_without_epoch_fails_closed<S: KeyVaultStore + Send + Sync
     )?;
 
     // commit_blob_freshness against an unversioned workspace fails closed
-    // BEFORE any resource row exists: the epoch gate rejects the CAS with
-    // WKEK_EPOCH_STALE on both backends. Once an epoch exists, the same
-    // call is gated by resource existence instead (NOT_FOUND until the
-    // opaque resource row is created), so the typed code is backend-neutral
-    // but the exact code depends on whether the resource row exists yet.
+    // BEFORE the resource NotFound short-circuit on BOTH backends: exact
+    // WKEK_EPOCH_STALE regardless of whether the resource row exists yet.
     let commit_no_resource = store
         .commit_blob_freshness(&BlobFreshnessCommitmentInput {
             workspace_id: workspace.clone(),
@@ -534,11 +604,8 @@ async fn conf_mutation_without_epoch_fails_closed<S: KeyVaultStore + Send + Sync
         })
         .await;
     check(
-        matches!(
-            commit_no_resource.err().map(ServerError::code),
-            Some(ErrorCode::WkekEpochStale) | Some(ErrorCode::NotFound)
-        ),
-        "commit_blob_freshness without a WKEK epoch must fail closed",
+        commit_no_resource.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
+        "commit_blob_freshness without a WKEK epoch must fail with WKEK_EPOCH_STALE",
     )?;
 
     // put_wrapped_key_envelope against an unversioned workspace ->
@@ -650,11 +717,9 @@ async fn conf_signed_authority_verification<S: KeyVaultStore + Send + Sync + 'st
         "trailing-byte statement must fail with VERIFICATION_FAILED",
     )?;
 
-    // Forged signature byte -> VERIFICATION_FAILED.
-    let mut forged = raw.clone();
-    if let Some(last) = forged.last_mut() {
-        *last ^= 0x01;
-    }
+    // Forged signature byte -> VERIFICATION_FAILED (flips ed25519_signature[0],
+    // preserving framing so verify_strict is exercised).
+    let forged = forged_signature_bytes::<WorkspaceAuthorityStatement>(&raw)?;
     let bad = store
         .put_authority_statement(
             &AuthorityStatementRecord {
@@ -689,7 +754,7 @@ async fn conf_signed_authority_verification<S: KeyVaultStore + Send + Sync + 'st
     // S scalar replaced by `S + L` (same public key, same message, still a
     // valid algebraic signature) and assert BOTH backends reject it.
     // `verify_strict` must fail closed — no silent non-strict fallback.
-    let malleable = malleable_high_s_bytes(&raw)?;
+    let malleable = malleable_high_s_bytes::<WorkspaceAuthorityStatement>(&raw)?;
     check(
         malleable.len() == raw.len(),
         "malleable reconstruction must preserve wire framing length",
@@ -710,6 +775,68 @@ async fn conf_signed_authority_verification<S: KeyVaultStore + Send + Sync + 'st
     check(
         bad.err().map(ServerError::code) == Some(ErrorCode::VerificationFailed),
         "malleable (high-S) signature must fail with VERIFICATION_FAILED",
+    )?;
+
+    // Unexpected pq_signature slot under Ed25519 -> VERIFICATION_FAILED.
+    let with_pq = unexpected_pq_signature_bytes(&raw)?;
+    let bad = store
+        .put_authority_statement(
+            &AuthorityStatementRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: with_pq,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        bad.err().map(ServerError::code) == Some(ErrorCode::VerificationFailed),
+        "statement with pq_signature.is_some() must fail with VERIFICATION_FAILED",
+    )?;
+
+    // Governance rollback & replay: seq == 0, duplicate seq == 1, and rollback
+    // after seq == 2 all fail closed with CONFLICT, preserving immutable history.
+    let seq_zero = signed_authority_bytes(&signing_key, &workspace, 0)?;
+    let bad = store
+        .put_authority_statement(
+            &AuthorityStatementRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: seq_zero,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        bad.err().map(ServerError::code) == Some(ErrorCode::Conflict),
+        "authority_seq == 0 must fail with CONFLICT",
+    )?;
+    let replay = store.put_authority_statement(&record, &pk).await;
+    check(
+        replay.err().map(ServerError::code) == Some(ErrorCode::Conflict),
+        "replaying current authority_seq must fail with CONFLICT",
+    )?;
+    let raw_seq2 = signed_authority_bytes(&signing_key, &workspace, 2)?;
+    let stored_seq2 = store
+        .put_authority_statement(
+            &AuthorityStatementRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: raw_seq2.clone(),
+            },
+            &pk,
+        )
+        .await?;
+    check(
+        stored_seq2.raw_bytes == raw_seq2,
+        "strictly monotonic authority_seq == 2 must be accepted",
+    )?;
+    let rollback = store.put_authority_statement(&record, &pk).await;
+    check(
+        rollback.err().map(ServerError::code) == Some(ErrorCode::Conflict),
+        "rolling back to authority_seq == 1 must fail with CONFLICT",
+    )?;
+    let latest = store.get_authority_statement(workspace.clone()).await?;
+    check(
+        latest.raw_bytes == raw_seq2,
+        "authority history must remain at sequence 2 after rejected rollback",
     )?;
 
     // Unknown workspace authority -> NOT_FOUND.
@@ -749,7 +876,7 @@ async fn conf_concurrent_cas_no_deadlock<S: KeyVaultStore + Send + Sync + 'stati
         let store = std::sync::Arc::clone(&store);
         let workspace = workspace.clone();
         let resource = resource.clone();
-        handles.push(sqlx::__rt::spawn(async move {
+        handles.push(tokio::spawn(async move {
             let mut expected = 0u64;
             let mut prev = [0u8; 32];
             let mut successes = 0u64;
@@ -802,7 +929,7 @@ async fn conf_concurrent_cas_no_deadlock<S: KeyVaultStore + Send + Sync + 'stati
     }
     let mut total = 0u64;
     for handle in handles {
-        total += handle.await?;
+        total += handle.await??;
     }
     let final_state = store
         .get_resource(workspace.clone(), resource.clone())
@@ -818,16 +945,234 @@ async fn conf_concurrent_cas_no_deadlock<S: KeyVaultStore + Send + Sync + 'stati
     Ok(())
 }
 
+/// One-way ratchet: `put_resource` can never overwrite or re-register an
+/// already-committed (or already-registered) resource row; only
+/// `commit_blob_freshness` may advance it.
+async fn conf_put_resource_one_way_ratchet<S: KeyVaultStore + Send + Sync + 'static>(
+    store: S,
+) -> TestResult {
+    let workspace = workspace_id()?;
+    let resource = resource_id()?;
+    store.create_wkek_epoch(workspace.clone()).await?;
+    store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await?;
+    store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            expected_revision: 0,
+            prev_blob_sha256: [0u8; 32],
+            new_blob_sha256: [0xab; 32],
+        })
+        .await?;
+    let reset = store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await;
+    check(
+        reset.err().map(ServerError::code) == Some(ErrorCode::BlobCommitmentRequired),
+        "put_resource on committed row must fail with BLOB_COMMITMENT_REQUIRED",
+    )?;
+    let head = store.get_resource(workspace, resource).await?;
+    check(
+        head.revision == 1 && head.head_blob_sha256 == Some([0xab; 32]),
+        "rejected put_resource must leave committed head untouched",
+    )?;
+    Ok(())
+}
+
+/// Signed `WkekEpochCommitment` lifecycle: strict Ed25519 verification,
+/// workspace & current-epoch binding, duplicate rejection, and ascending
+/// `wk_version` ordering on both backends.
+async fn conf_wkek_epoch_commitment<S: KeyVaultStore + Send + Sync + 'static>(
+    store: S,
+) -> TestResult {
+    let workspace = workspace_id()?;
+    let other_ws = workspace_id()?;
+    let signing_key = test_signing_key();
+    let pk = signing_key.verifying_key().to_bytes();
+
+    // Absent epoch -> WKEK_EPOCH_STALE.
+    let c1_raw = signed_wkek_commitment_bytes(&signing_key, &workspace, 1, 1, 0x11)?;
+    let c1 = WkekEpochCommitmentRecord {
+        workspace_id: workspace.clone(),
+        raw_bytes: c1_raw.clone(),
+    };
+    let no_epoch = store.put_wkek_epoch_commitment(&c1, &pk).await;
+    check(
+        no_epoch.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
+        "commitment without current epoch must fail with WKEK_EPOCH_STALE",
+    )?;
+
+    store.create_wkek_epoch(workspace.clone()).await?;
+
+    // Wrong workspace binding -> INVALID_INPUT.
+    let wrong_ws = store
+        .put_wkek_epoch_commitment(
+            &WkekEpochCommitmentRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: signed_wkek_commitment_bytes(&signing_key, &other_ws, 1, 1, 0x12)?,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        wrong_ws.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+        "wrong-workspace commitment must fail with INVALID_INPUT",
+    )?;
+
+    // Non-current epoch binding -> INVALID_INPUT.
+    let wrong_epoch = store
+        .put_wkek_epoch_commitment(
+            &WkekEpochCommitmentRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: signed_wkek_commitment_bytes(&signing_key, &workspace, 2, 1, 0x13)?,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        wrong_epoch.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+        "non-current-epoch commitment must fail with INVALID_INPUT",
+    )?;
+
+    // authority_seq == 0 -> INVALID_INPUT.
+    let zero_seq = store
+        .put_wkek_epoch_commitment(
+            &WkekEpochCommitmentRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: signed_wkek_commitment_bytes(&signing_key, &workspace, 1, 0, 0x14)?,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        zero_seq.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+        "commitment with authority_seq == 0 must fail with INVALID_INPUT",
+    )?;
+
+    // Forged, malleable, and pq_signature.is_some() -> VERIFICATION_FAILED.
+    for bad_raw in [
+        forged_signature_bytes::<WkekEpochCommitment>(&c1_raw)?,
+        malleable_high_s_bytes::<WkekEpochCommitment>(&c1_raw)?,
+        unexpected_pq_signature_bytes(&c1_raw)?,
+    ] {
+        let bad = store
+            .put_wkek_epoch_commitment(
+                &WkekEpochCommitmentRecord {
+                    workspace_id: workspace.clone(),
+                    raw_bytes: bad_raw,
+                },
+                &pk,
+            )
+            .await;
+        check(
+            bad.err().map(ServerError::code) == Some(ErrorCode::VerificationFailed),
+            "invalid commitment signature must fail with VERIFICATION_FAILED",
+        )?;
+    }
+
+    // Valid epoch-1 commitment persists and duplicate wk_version fails CONFLICT.
+    let stored1 = store.put_wkek_epoch_commitment(&c1, &pk).await?;
+    check(
+        stored1.raw_bytes == c1_raw,
+        "stored commitment must preserve canonical bytes",
+    )?;
+    let dup = store.put_wkek_epoch_commitment(&c1, &pk).await;
+    check(
+        dup.err().map(ServerError::code) == Some(ErrorCode::Conflict),
+        "duplicate wk_version commitment must fail with CONFLICT",
+    )?;
+
+    // Rotate to epoch 2, store commitment 2 (with LOWER authority_seq to prove
+    // ordering is by ascending wk_version, not authority_seq).
+    store.rotate_wkek_epoch(workspace.clone()).await?;
+    let c2_raw = signed_wkek_commitment_bytes(&signing_key, &workspace, 2, 1, 0x22)?;
+    store
+        .put_wkek_epoch_commitment(
+            &WkekEpochCommitmentRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: c2_raw.clone(),
+            },
+            &pk,
+        )
+        .await?;
+    let all = store.get_wkek_epoch_commitments(workspace).await?;
+    check(all.len() == 2, "must return both persisted commitments")?;
+    check(
+        all[0].raw_bytes == c1_raw && all[1].raw_bytes == c2_raw,
+        "commitments must be ordered by ascending wk_version",
+    )?;
+    Ok(())
+}
+
+/// Concurrent `rotate_wkek_epoch` writers serialize through the single-row
+/// workspace anchor (`workspace_wkek_state`) without EPQ phantom-row races or
+/// deadlocks: every writer gets a unique sequential epoch number.
+async fn conf_concurrent_rotate_no_race<S: KeyVaultStore + Send + Sync + 'static>(
+    store: S,
+) -> TestResult {
+    let workspace = workspace_id()?;
+    store.create_wkek_epoch(workspace.clone()).await?;
+    let workers = 8usize;
+    let store = std::sync::Arc::new(store);
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let store = std::sync::Arc::clone(&store);
+        let workspace = workspace.clone();
+        handles.push(tokio::spawn(async move {
+            let rotated = store.rotate_wkek_epoch(workspace).await?;
+            Ok::<u64, TestFailure>(rotated.epoch)
+        }));
+    }
+    let mut epochs = Vec::with_capacity(workers);
+    for handle in handles {
+        epochs.push(handle.await??);
+    }
+    epochs.sort_unstable();
+    let expected: Vec<u64> = (2..=(workers as u64 + 1)).collect();
+    check(
+        epochs == expected,
+        "concurrent rotations must produce unique contiguous epochs 2..=N+1",
+    )?;
+    let final_epoch = store.get_wkek_epoch(workspace).await?;
+    check(
+        final_epoch.epoch == workers as u64 + 1,
+        "final current epoch must equal N+1",
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Backend factories & test entry points
 // ---------------------------------------------------------------------------
 
-/// Read `DATABASE_URL` when configured. Returns `Ok(None)` only when the
-/// variable is unset; any other error (e.g. non-UTF-8) fails closed.
+/// Read `DATABASE_URL` when configured. Fails closed when unset if
+/// `VEIL_REQUIRE_POSTGRES=1` or `CI=true`; any non-UTF-8 value also fails closed.
 fn database_url() -> TestResult<Option<String>> {
     match std::env::var("DATABASE_URL") {
         Ok(url) => Ok(Some(url)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotPresent) => {
+            let require_pg = std::env::var("VEIL_REQUIRE_POSTGRES").ok().as_deref() == Some("1");
+            let in_ci = std::env::var("CI").ok().as_deref() == Some("true");
+            if require_pg || in_ci {
+                Err(contract_fail(
+                    "DATABASE_URL must be set when VEIL_REQUIRE_POSTGRES=1 or CI=true",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
         Err(std::env::VarError::NotUnicode(_)) => {
             Err(contract_fail("DATABASE_URL must be valid UTF-8"))
         }
@@ -920,6 +1265,33 @@ fn conf_mutation_without_epoch_fails_closed_entry() -> TestResult {
     run_dual(
         |store: InMemoryKeyVaultStore| Box::pin(conf_mutation_without_epoch_fails_closed(store)),
         |store: PostgresKeyVaultStore| Box::pin(conf_mutation_without_epoch_fails_closed(store)),
+    )
+}
+
+/// One-way ratchet on `put_resource` after a resource is committed.
+#[test]
+fn conf_put_resource_one_way_ratchet_entry() -> TestResult {
+    run_dual(
+        |store: InMemoryKeyVaultStore| Box::pin(conf_put_resource_one_way_ratchet(store)),
+        |store: PostgresKeyVaultStore| Box::pin(conf_put_resource_one_way_ratchet(store)),
+    )
+}
+
+/// Signed `WkekEpochCommitment` verification, binding, and ordering.
+#[test]
+fn conf_wkek_epoch_commitment_entry() -> TestResult {
+    run_dual(
+        |store: InMemoryKeyVaultStore| Box::pin(conf_wkek_epoch_commitment(store)),
+        |store: PostgresKeyVaultStore| Box::pin(conf_wkek_epoch_commitment(store)),
+    )
+}
+
+/// Concurrent `rotate_wkek_epoch` serialization via the EPQ anchor table.
+#[test]
+fn conf_concurrent_rotate_no_race_entry() -> TestResult {
+    run_dual(
+        |store: InMemoryKeyVaultStore| Box::pin(conf_concurrent_rotate_no_race(store)),
+        |store: PostgresKeyVaultStore| Box::pin(conf_concurrent_rotate_no_race(store)),
     )
 }
 

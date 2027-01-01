@@ -47,6 +47,11 @@ pub enum ErrorCode {
     SignedAuthorityRequired,
     /// A required record does not exist.
     NotFound,
+    /// A one-way commitment ratchet was violated: the target resource row is
+    /// already committed (`revision > 0` or a head blob exists) and therefore
+    /// can never be re-registered through the generic `put_resource` path.
+    /// Only `commit_blob_freshness` may advance a committed resource.
+    BlobCommitmentRequired,
     /// The supplied statement, envelope, or key failed strict verification.
     VerificationFailed,
     /// The request is malformed or violates a policy bound.
@@ -90,6 +95,7 @@ impl ErrorCode {
             Self::WkekEpochStale => "WKEK_EPOCH_STALE",
             Self::SignedAuthorityRequired => "SIGNED_AUTHORITY_REQUIRED",
             Self::NotFound => "NOT_FOUND",
+            Self::BlobCommitmentRequired => "BLOB_COMMITMENT_REQUIRED",
             Self::VerificationFailed => "VERIFICATION_FAILED",
             Self::InvalidInput => "INVALID_INPUT",
             Self::Internal => "INTERNAL",

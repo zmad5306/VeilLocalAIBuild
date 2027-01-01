@@ -25,5 +25,6 @@ pub use postgres::PostgresKeyVaultStore;
 pub use store::KeyVaultStore;
 pub use types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    CommitmentRevision, OpaqueResource, WkekEpoch, WkekEpochStatus, WrappedKeyEnvelope,
+    CommitmentRevision, OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochStatus,
+    WrappedKeyEnvelope,
 };

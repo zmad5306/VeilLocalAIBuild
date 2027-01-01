@@ -22,9 +22,9 @@ use veil_core::{ResourceId, WorkspaceId};
 use crate::error::{ErrorCode, Result, ServerError};
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, WkekEpoch, WkekEpochStatus, WrappedKeyEnvelope,
+    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochStatus, WrappedKeyEnvelope,
 };
-use crate::verify::verify_workspace_authority_statement;
+use crate::verify::{decode_authority_seq, verify_workspace_authority_statement};
 
 /// Construct the typed stale-WKEK error (never carries raw SQL or secrets).
 #[must_use]
@@ -54,6 +54,15 @@ pub fn not_found() -> ServerError {
 #[must_use]
 pub fn invalid_input() -> ServerError {
     ServerError::new(ErrorCode::InvalidInput)
+}
+
+/// Construct the typed one-way-ratchet error: the target resource row is
+/// already committed (`revision > 0` or a head blob exists) and can never be
+/// re-registered through the generic `put_resource` path — only
+/// `commit_blob_freshness` may advance a committed resource.
+#[must_use]
+pub fn blob_commitment_required() -> ServerError {
+    ServerError::new(ErrorCode::BlobCommitmentRequired)
 }
 
 /// Validate a `BlobFreshnessCommitment` CAS input against the stored resource
@@ -98,6 +107,10 @@ pub fn check_blob_commitment(
 /// Validate a `WorkspaceAuthorityStatement` against the expected signer key and
 /// return the exact canonical bytes to persist.
 ///
+/// Governance is strictly monotonic: a statement whose `authority_seq` does not
+/// exceed the currently stored statement's `authority_seq` is rejected with
+/// [`ErrorCode::Conflict`] (no rollback, no duplicate replay).
+///
 /// # Errors
 ///
 /// - [`ErrorCode::VerificationFailed`] when the statement is forged,
@@ -105,14 +118,26 @@ pub fn check_blob_commitment(
 ///   shared strict verifier).
 /// - [`ErrorCode::InvalidInput`] when the statement targets a different
 ///   workspace than the one being mutated.
+/// - [`ErrorCode::Conflict`] when `authority_seq` is `< 1` or does not strictly
+///   exceed the stored statement's sequence.
 pub fn check_authority_statement(
     raw: &[u8],
     expected_signer_pk: &[u8; 32],
     workspace_id: WorkspaceId,
+    current: Option<&AuthorityStatementRecord>,
 ) -> Result<Vec<u8>> {
     let statement = verify_workspace_authority_statement(raw, expected_signer_pk)?;
     if statement.workspace_id != workspace_id {
         return Err(invalid_input());
+    }
+    if statement.authority_seq < 1 {
+        return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+    }
+    if let Some(current) = current {
+        let current_seq = decode_authority_seq(&current.raw_bytes)?;
+        if statement.authority_seq <= current_seq {
+            return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+        }
     }
     Ok(raw.to_vec())
 }
@@ -123,7 +148,11 @@ pub trait KeyVaultStore: Send + Sync {
     /// Register or update the opaque resource row for `(workspace, resource)`.
     ///
     /// Returns the stored resource after the write. Fails closed with
-    /// [`ErrorCode::WkekEpochStale`] when the workspace WKEK epoch is stale.
+    /// [`ErrorCode::WkekEpochStale`] when the workspace WKEK epoch is stale,
+    /// and with [`ErrorCode::BlobCommitmentRequired`] (one-way ratchet) when
+    /// the target resource row is already committed (`revision > 0` or a head
+    /// blob exists) — only `commit_blob_freshness` may advance a committed
+    /// resource.
     ///
     /// # Errors
     ///
@@ -178,13 +207,13 @@ pub trait KeyVaultStore: Send + Sync {
     ) -> impl std::future::Future<Output = Result<WkekEpoch>> + Send;
 
     /// Rotate the workspace WKEK to `WKEK(v+1)`; the previous epoch becomes
-    /// `STALE` and the new epoch starts `ACTIVE`. Only permitted while the
-    /// current epoch is `ACTIVE`.
+    /// `STALE` and the new epoch starts `ACTIVE`. A `STALE` current epoch is
+    /// accepted (recovery rotation) and never bricks the workspace.
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::WkekEpochStale`] when the current epoch is stale or
-    /// retired; [`ErrorCode::NotFound`] when no epoch exists.
+    /// [`ErrorCode::NotFound`] when no epoch exists;
+    /// [`ErrorCode::InvalidInput`] on epoch overflow.
     fn rotate_wkek_epoch(
         &self,
         workspace_id: WorkspaceId,
@@ -195,8 +224,7 @@ pub trait KeyVaultStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::WkekEpochStale`] when the current epoch is stale or
-    /// retired; [`ErrorCode::NotFound`] when no epoch exists.
+    /// [`ErrorCode::NotFound`] when no epoch exists.
     fn mark_wkek_epoch_stale(
         &self,
         workspace_id: WorkspaceId,
@@ -224,7 +252,9 @@ pub trait KeyVaultStore: Send + Sync {
         device_id: &[u8; 32],
     ) -> impl std::future::Future<Output = Result<WrappedKeyEnvelope>> + Send;
 
-    /// Persist a strictly verified `WorkspaceAuthorityStatement`.
+    /// Persist a strictly verified `WorkspaceAuthorityStatement` with strictly
+    /// monotonic governance: `authority_seq >= 1` and every accepted statement
+    /// must exceed the stored sequence (no rollback, no duplicate replay).
     ///
     /// Legacy (unsigned) role mutations are locked behind
     /// [`ErrorCode::SignedAuthorityRequired`]: only statements that pass the
@@ -235,7 +265,8 @@ pub trait KeyVaultStore: Send + Sync {
     ///
     /// [`ErrorCode::VerificationFailed`] for forged/truncated/malleable/
     /// wrong-key statements; [`ErrorCode::InvalidInput`] when the statement
-    /// targets another workspace.
+    /// targets another workspace; [`ErrorCode::Conflict`] when the sequence is
+    /// `< 1` or does not strictly exceed the stored sequence.
     fn put_authority_statement(
         &self,
         record: &AuthorityStatementRecord,
@@ -262,6 +293,37 @@ pub trait KeyVaultStore: Send + Sync {
         &self,
         workspace_id: WorkspaceId,
     ) -> impl std::future::Future<Output = Result<bool>> + Send;
+
+    /// Persist a strictly verified `WkekEpochCommitment` bound to the
+    /// workspace's CURRENT WKEK epoch.
+    ///
+    /// The commitment's `wk_version` must equal the current epoch, its
+    /// `workspace_id` must match the store key, and its `authority_seq` must
+    /// be `>= 1`; wrong-workspace bindings and forged/malleable bytes fail
+    /// closed identically on every backend.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::VerificationFailed`] for forged/truncated/malleable/
+    /// wrong-key commitments; [`ErrorCode::InvalidInput`] when the commitment
+    /// targets another workspace or a non-current epoch;
+    /// [`ErrorCode::WkekEpochStale`] when the workspace has no current epoch.
+    fn put_wkek_epoch_commitment(
+        &self,
+        commitment: &WkekEpochCommitmentRecord,
+        expected_signer_pk: &[u8; 32],
+    ) -> impl std::future::Future<Output = Result<WkekEpochCommitmentRecord>> + Send;
+
+    /// Fetch every persisted `WkekEpochCommitment` for a workspace, ordered by
+    /// ascending `wk_version`.
+    ///
+    /// # Errors
+    ///
+    /// Typed [`ServerError`] only.
+    fn get_wkek_epoch_commitments(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> impl std::future::Future<Output = Result<Vec<WkekEpochCommitmentRecord>>> + Send;
 }
 
 /// Map the current epoch status for staleness gating.
