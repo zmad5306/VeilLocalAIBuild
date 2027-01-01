@@ -399,34 +399,62 @@ pub trait KeyVaultStore: Send + Sync {
         workspace_id: WorkspaceId,
     ) -> impl std::future::Future<Output = Result<WkekEpoch>> + Send;
 
-    /// Store a wrapped key envelope for `(workspace, epoch, device)`, bound to
-    /// its owning opaque resource row.
+    /// Store a resource-scoped DEK envelope for `(workspace, resource, epoch,
+    /// device)` in the isolated `resource_dek_envelopes` namespace.
     ///
     /// Enforces, atomically in ONE critical section on every backend, the L4
     /// WKEK epoch gate (absent or `STALE` epoch, or an envelope epoch that is
-    /// not the current epoch -> `WKEK_EPOCH_STALE`) BEFORE the L5 one-way
-    /// commitment ratchet (a committed resource row — `revision > 0` or a head
-    /// blob exists — can never receive further uncommitted envelope writes ->
-    /// `BLOB_COMMITMENT_REQUIRED`), then stores the envelope. Strict
-    /// `L4 -> L5` ordering; identical error codes on both backends.
+    /// not the current epoch -> `WKEK_EPOCH_STALE`) BEFORE the L5 checks: the
+    /// owning opaque resource row must exist (`FOR UPDATE` -> `NOT_FOUND` for
+    /// an unregistered `resource_id`), then the one-way commitment ratchet (a
+    /// committed resource row — `revision > 0` or a head blob exists — can
+    /// never receive further uncommitted envelope writes ->
+    /// `BLOB_COMMITMENT_REQUIRED`), then the immutable insert (a duplicate
+    /// `(workspace, resource, epoch, device)` tuple -> `CONFLICT`; never
+    /// `DO UPDATE`). Strict `L4 -> L5` ordering; identical error codes on both
+    /// backends.
     ///
     /// # Errors
     ///
     /// [`ErrorCode::WkekEpochStale`] when the workspace epoch is absent or
-    /// stale; [`ErrorCode::BlobCommitmentRequired`] when the owning resource
-    /// row is already committed.
+    /// stale; [`ErrorCode::NotFound`] when the owning resource row is
+    /// unregistered; [`ErrorCode::BlobCommitmentRequired`] when the owning
+    /// resource row is already committed; [`ErrorCode::Conflict`] on a
+    /// duplicate `(workspace, resource, epoch, device)` tuple.
     fn put_wrapped_key_envelope(
         &self,
         envelope: &WrappedKeyEnvelope,
         resource_id: &ResourceId,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 
-    /// Fetch the wrapped key envelope for `(workspace, epoch, device)`.
+    /// Fetch the resource-scoped DEK envelope for the exact tuple
+    /// `(workspace, resource, epoch, device)` from the isolated
+    /// `resource_dek_envelopes` namespace. Workspace-scoped WKEK rotation
+    /// envelopes are NEVER returned by this path — they live exclusively in
+    /// the separate `wrapped_key_envelopes` namespace read via
+    /// [`KeyVaultStore::get_wkek_envelope`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when the resource or envelope is missing.
+    fn get_wrapped_key_envelope(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+        epoch: u64,
+        device_id: &[u8; 32],
+    ) -> impl std::future::Future<Output = Result<WrappedKeyEnvelope>> + Send;
+
+    /// Fetch the workspace-scoped WKEK rotation envelope for
+    /// `(workspace, epoch, device)` from the isolated
+    /// `wrapped_key_envelopes` namespace (written exclusively by
+    /// [`KeyVaultStore::rotate_wkek_epoch`]). Resource-scoped DEK envelopes
+    /// are NEVER returned by this path.
     ///
     /// # Errors
     ///
     /// [`ErrorCode::NotFound`] when absent.
-    fn get_wrapped_key_envelope(
+    fn get_wkek_envelope(
         &self,
         workspace_id: WorkspaceId,
         epoch: u64,
