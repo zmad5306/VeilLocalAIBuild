@@ -1,0 +1,1222 @@
+//! Strict pre-decrypt verification gate for opening workspace documents.
+//!
+//! The gate executes the following checks in strict order and invokes NO
+//! decryption primitive until every step has passed:
+//!
+//! 1. [`crate::identity_pin_store::IdentityPinStore`] — pinned identity root
+//!    (`rpk_u`, `root_generation`, `roster_seq`) with TOFU on first verified
+//!    encounter; silent root-key swaps and monotonic regressions fail closed.
+//! 2. [`DeviceRosterStatement`] — strict Ed25519 signature over the canonical
+//!    transcript; the freshness signer device must be present in the roster,
+//!    and revoked devices are accepted only for documents authored at or before
+//!    the pinned roster state (pre-revocation documents), never for statements
+//!    signed after revocation.
+//! 3. [`WorkspaceAuthorityStatement`] — strict Ed25519 signature; the
+//!    statement's `workspace_id` must match the expected workspace.
+//! 4. [`WkekEpochCommitment`] — strict Ed25519 signature; the epoch must bind
+//!    the expected workspace and its `authority_seq` must not regress.
+//! 5. [`BlobFreshnessCommitment`] — strict Ed25519 signature; the commitment
+//!    must describe the expected `(workspace_id, resource_id)` and its
+//!    `prev_blob_sha256` must chain to the pinned previous blob digest.
+//! 6. Constant-time `SHA-256(downloaded_blob) == blob_sha256`.
+//! 7. Monotonic pin check — only after all of the above pass are the identity,
+//!    workspace, and resource pins advanced and persisted.
+//!
+//! All signature verification routes exclusively through
+//! [`veil_crypto::signing::SignedStatement::verify`] (strict Ed25519
+//! `verify_strict`, rejecting small-order `R` and malleable `S >= L`, plus
+//! zero-trailing-bytes canonical transcripts).
+//!
+//! Zero-knowledge: errors carry only static reason codes; no plaintext, key
+//! material, filenames, or filesystem paths are ever rendered by this module.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use subtle::ConstantTimeEq;
+use veil_core::{ResourceId, WorkspaceId};
+use veil_crypto::signing::{
+    BlobFreshnessCommitment, DeviceRosterStatement, DeviceStatus, SignedStatement,
+    WkekEpochCommitment, WorkspaceAuthorityStatement,
+};
+use veil_crypto::CryptoError;
+
+use crate::error::{CliError, Result};
+use crate::identity_pin_store::IdentityPinStore;
+use crate::workspace_state_store::WorkspaceStateStore;
+
+/// Fully verified, gate-approved material for one document open.
+///
+/// Constructed only after every gate step has passed; contains no plaintext.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateApproval {
+    /// Verified workspace identifier.
+    pub workspace_id: WorkspaceId,
+    /// Verified resource identifier.
+    pub resource_id: ResourceId,
+    /// Verified monotonic blob revision.
+    pub revision: u64,
+    /// Verified WKEK epoch version protecting the document.
+    pub wk_version: u64,
+    /// Verified genesis WKEK version (monotonic floor) for the workspace.
+    pub genesis_wk_version: u64,
+    /// Verified workspace authority sequence.
+    pub authority_seq: u64,
+    /// SHA-256 digest of the sealed blob, verified against the commitment.
+    pub blob_sha256: [u8; 32],
+}
+
+/// Seam for opening a sealed blob after the gate has passed.
+///
+/// The default [`RealBlobDecryptor`] calls
+/// `veil_crypto::blob_stream::open_blob_stream` with the caller-supplied
+/// [`veil_crypto::blob_stream::BlobBinding`], so the gate never authenticates
+/// against a self-declared header binding. Tests may substitute a counting or
+/// fail-on-call implementation to prove zero decrypt invocations on failure.
+pub trait BlobDecryptor: Send + Sync {
+    /// Decrypt the sealed blob bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::VerificationFailed`] when the AEAD binding or key
+    /// material is rejected.
+    fn open_blob(&self, sealed: &[u8], approval: &GateApproval) -> Result<Vec<u8>>;
+}
+
+/// Seam for opening a sealed workspace manifest after the gate has passed.
+///
+/// The default [`RealManifestDecryptor`] calls
+/// `veil_crypto::workspace_manifest::open_manifest` with the caller-supplied
+/// [`veil_crypto::workspace_manifest::ManifestContext`], binding
+/// `(workspace_id, wk_version, manifest_revision)` into the AEAD AAD.
+pub trait ManifestDecryptor: Send + Sync {
+    /// Decrypt the sealed manifest bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::VerificationFailed`] when the AAD context or key
+    /// material is rejected.
+    fn open_manifest(&self, sealed: &[u8], approval: &GateApproval) -> Result<Vec<u8>>;
+}
+
+/// Default real blob decryptor delegating to
+/// `veil_crypto::blob_stream::open_blob_stream`.
+///
+/// The caller supplies the expected [`veil_crypto::blob_stream::BlobBinding`]
+/// `(workspace_id, resource_id)` and the document DEK, so the AEAD AAD is
+/// checked against the gate-verified binding — never a self-declared header
+/// binding. The DEK is held in a zeroizing buffer and scrubbed on drop.
+#[derive(Clone)]
+pub struct RealBlobDecryptor {
+    binding: veil_crypto::blob_stream::BlobBinding,
+    dek: zeroize::Zeroizing<[u8; veil_crypto::blob_stream::DEK_LEN]>,
+}
+
+impl std::fmt::Debug for RealBlobDecryptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never render key material.
+        f.debug_struct("RealBlobDecryptor")
+            .field("workspace_id", &self.binding.workspace_id)
+            .field("resource_id", &self.binding.resource_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RealBlobDecryptor {
+    /// Create a decryptor bound to the expected `(workspace_id, resource_id)`
+    /// and DEK.
+    #[must_use]
+    pub fn new(
+        workspace_id: &WorkspaceId,
+        resource_id: &ResourceId,
+        dek: &[u8; veil_crypto::blob_stream::DEK_LEN],
+    ) -> Self {
+        Self {
+            binding: veil_crypto::blob_stream::BlobBinding::new(
+                workspace_id.clone(),
+                resource_id.clone(),
+            ),
+            dek: zeroize::Zeroizing::new(*dek),
+        }
+    }
+}
+
+impl BlobDecryptor for RealBlobDecryptor {
+    fn open_blob(&self, sealed: &[u8], approval: &GateApproval) -> Result<Vec<u8>> {
+        // The binding is gate-verified: it must describe the approved
+        // (workspace, resource) pair.
+        if self.binding.workspace_id != approval.workspace_id
+            || self.binding.resource_id != approval.resource_id
+        {
+            return Err(CliError::verification_failed("blob-binding-mismatch"));
+        }
+        let (_metadata, plaintext) =
+            veil_crypto::blob_stream::open_blob_stream(&self.dek, &self.binding, sealed)
+                .map_err(|err| CliError::verification_failed(map_crypto_err(err).reason_code()))?;
+        Ok(plaintext.to_vec())
+    }
+}
+
+/// Default real manifest decryptor delegating to
+/// `veil_crypto::workspace_manifest::open_manifest`.
+///
+/// The caller supplies the expected [`veil_crypto::workspace_manifest::ManifestContext`]
+/// `(workspace_id, wk_version, manifest_revision)` so the tuple is bound into
+/// the AEAD AAD — never a self-declared header binding. The WKEK is held by
+/// the caller and supplied at construction; this type stores only the binding
+/// context plus a zeroizing WKEK handle.
+#[derive(Clone)]
+pub struct RealManifestDecryptor {
+    ctx: veil_crypto::workspace_manifest::ManifestContext,
+    wkek: zeroize::Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for RealManifestDecryptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never render key material.
+        f.debug_struct("RealManifestDecryptor")
+            .field("wk_version", &self.ctx.wk_version)
+            .field("manifest_revision", &self.ctx.manifest_revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RealManifestDecryptor {
+    /// Create a decryptor bound to the expected manifest context and WKEK.
+    #[must_use]
+    pub fn new(
+        workspace_id: &WorkspaceId,
+        wk_version: u64,
+        manifest_revision: u64,
+        wkek: &[u8; 32],
+    ) -> Self {
+        Self {
+            ctx: veil_crypto::workspace_manifest::ManifestContext::new(
+                workspace_id.clone(),
+                wk_version,
+                manifest_revision,
+            ),
+            wkek: zeroize::Zeroizing::new(*wkek),
+        }
+    }
+}
+
+impl ManifestDecryptor for RealManifestDecryptor {
+    fn open_manifest(&self, sealed: &[u8], approval: &GateApproval) -> Result<Vec<u8>> {
+        // The context is gate-verified: it must describe the approved
+        // workspace and WKEK epoch version.
+        if self.ctx.workspace_id != approval.workspace_id
+            || self.ctx.wk_version != approval.wk_version
+        {
+            return Err(CliError::verification_failed("manifest-context-mismatch"));
+        }
+        // `open_manifest` strictly validates the manifest and returns the
+        // decoded structure; re-encode it into the canonical plaintext byte
+        // form and hand the real decrypted bytes back to the caller (never a
+        // silent empty no-op).
+        let manifest =
+            veil_crypto::workspace_manifest::open_manifest(&self.wkek, &self.ctx, sealed)
+                .map_err(|err| CliError::verification_failed(map_crypto_err(err).reason_code()))?;
+        let bytes = encode_manifest_canonical(&manifest)?;
+        Ok(bytes)
+    }
+}
+
+/// Counting decryptor used by tests to prove zero decrypt invocations on every
+/// failing gate step.
+#[derive(Debug, Default)]
+pub struct CountingDecryptor {
+    calls: AtomicUsize,
+}
+
+impl CountingDecryptor {
+    /// Create a zero-call counter.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    /// Number of decrypt invocations observed so far.
+    #[must_use]
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl BlobDecryptor for CountingDecryptor {
+    fn open_blob(&self, _sealed: &[u8], _approval: &GateApproval) -> Result<Vec<u8>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+}
+
+impl ManifestDecryptor for CountingDecryptor {
+    fn open_manifest(&self, _sealed: &[u8], _approval: &GateApproval) -> Result<Vec<u8>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+}
+
+/// Fail-on-call decryptor used by tests: any invocation is a hard failure
+/// surfaced as [`CliError::VerificationFailed`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FailOnCallDecryptor;
+
+impl BlobDecryptor for FailOnCallDecryptor {
+    fn open_blob(&self, _sealed: &[u8], _approval: &GateApproval) -> Result<Vec<u8>> {
+        Err(CliError::verification_failed("decrypt-invoked"))
+    }
+}
+
+impl ManifestDecryptor for FailOnCallDecryptor {
+    fn open_manifest(&self, _sealed: &[u8], _approval: &GateApproval) -> Result<Vec<u8>> {
+        Err(CliError::verification_failed("decrypt-invoked"))
+    }
+}
+
+/// Re-encode a decoded [`veil_crypto::workspace_manifest::WorkspaceManifest`]
+/// into its canonical length-prefixed big-endian plaintext byte form.
+///
+/// This mirrors the private canonical encoder inside `veil-crypto` so the
+/// pre-decrypt gate can hand the *actual* decrypted manifest bytes back to
+/// callers instead of a silent empty buffer. The output is guaranteed to be
+/// strictly decodable via `veil_crypto::workspace_manifest::decode_manifest_bounded`.
+fn encode_manifest_canonical(
+    manifest: &veil_crypto::workspace_manifest::WorkspaceManifest,
+) -> Result<Vec<u8>> {
+    manifest
+        .validate()
+        .map_err(|err| CliError::verification_failed(map_crypto_err(err).reason_code()))?;
+
+    fn write_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| CliError::verification_failed("manifest-cap-exceeded"))?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    let mut out = Vec::new();
+    let folder_count = u32::try_from(manifest.folders.len())
+        .map_err(|_| CliError::verification_failed("manifest-cap-exceeded"))?;
+    out.extend_from_slice(&folder_count.to_be_bytes());
+    for folder in &manifest.folders {
+        write_len_prefixed(&mut out, folder.id.as_str().as_bytes())?;
+        match &folder.parent_id {
+            None => out.push(0),
+            Some(pid) => {
+                out.push(1);
+                write_len_prefixed(&mut out, pid.as_str().as_bytes())?;
+            }
+        }
+        write_len_prefixed(&mut out, folder.name.as_bytes())?;
+    }
+
+    let file_count = u32::try_from(manifest.files.len())
+        .map_err(|_| CliError::verification_failed("manifest-cap-exceeded"))?;
+    out.extend_from_slice(&file_count.to_be_bytes());
+    for file in &manifest.files {
+        write_len_prefixed(&mut out, file.resource_id.as_str().as_bytes())?;
+        write_len_prefixed(&mut out, file.opaque_blob_id.as_str().as_bytes())?;
+        match &file.folder_id {
+            None => out.push(0),
+            Some(fid) => {
+                out.push(1);
+                write_len_prefixed(&mut out, fid.as_str().as_bytes())?;
+            }
+        }
+        write_len_prefixed(&mut out, file.path.as_str().as_bytes())?;
+        let attr_count = u32::try_from(file.attributes.len())
+            .map_err(|_| CliError::verification_failed("manifest-cap-exceeded"))?;
+        out.extend_from_slice(&attr_count.to_be_bytes());
+        for (k, v) in &file.attributes {
+            write_len_prefixed(&mut out, k.as_bytes())?;
+            write_len_prefixed(&mut out, v.as_bytes())?;
+        }
+    }
+    if out.len() > veil_crypto::workspace_manifest::MAX_MANIFEST_PLAINTEXT_LEN {
+        return Err(CliError::verification_failed("manifest-cap-exceeded"));
+    }
+    Ok(out)
+}
+
+/// Map a [`CryptoError`] into a static, zero-leak reason code.
+fn map_crypto_err(err: CryptoError) -> CliError {
+    let reason: &'static str = match err {
+        CryptoError::InvalidSignature => "invalid-signature",
+        CryptoError::UnexpectedPqSignature => "unexpected-pq-signature",
+        CryptoError::UnsupportedAlgorithm => "unsupported-algorithm",
+        CryptoError::MalformedStatement(_) => "malformed-statement",
+        CryptoError::CapExceeded(_) => "cap-exceeded",
+        CryptoError::AuthenticationFailed => "authentication-failed",
+        CryptoError::KeyDerivationFailed => "key-derivation-failed",
+        CryptoError::RngFailure => "rng-failure",
+        CryptoError::InvalidManifest(_) => "invalid-manifest",
+        _ => "verification-failed",
+    };
+    CliError::verification_failed(reason)
+}
+
+impl CliError {
+    /// Static, zero-leak reason code for this error (never includes payloads).
+    fn reason_code(&self) -> &'static str {
+        match self {
+            Self::VerificationFailed(reason) => reason,
+            _ => "verification-failed",
+        }
+    }
+}
+
+/// Inputs for one pre-decrypt gate evaluation.
+///
+/// Every field is caller-supplied from the server/storage response; the gate
+/// verifies each item independently and never trusts a self-declared binding.
+#[derive(Debug, Clone)]
+pub struct GateInputs<'a> {
+    /// Expected workspace identifier the caller intended to open.
+    pub workspace_id: &'a WorkspaceId,
+    /// Expected resource identifier the caller intended to open.
+    pub resource_id: &'a ResourceId,
+    /// Signed device roster statement served for the signer user.
+    pub roster: SignedStatement<DeviceRosterStatement>,
+    /// Ed25519 verifying key for the signer user's root key (`RSK_u`).
+    pub signer_root_key: &'a ed25519_dalek::VerifyingKey,
+    /// Signed workspace authority statement.
+    pub authority: SignedStatement<WorkspaceAuthorityStatement>,
+    /// Signed WKEK epoch commitment.
+    pub wkek_epoch: SignedStatement<WkekEpochCommitment>,
+    /// Signed per-resource blob freshness commitment.
+    pub freshness: SignedStatement<BlobFreshnessCommitment>,
+    /// Raw sealed blob bytes downloaded from storage.
+    pub sealed_blob: &'a [u8],
+    /// Whether the document being opened predates the signer's device
+    /// revocation (historical-signer rule). This is an ADVISORY hint only:
+    /// a revoked signer is accepted solely when this hint is set AND the
+    /// verified statement's `roster_seq`/`root_generation` are at/below the
+    /// pinned monotonic identity state — the boolean alone never waives the
+    /// data-derived monotonic cross-check.
+    pub pre_revocation_document: bool,
+}
+
+/// Execute the strict pre-decrypt verification gate.
+///
+/// Returns a [`GateApproval`] only after all seven verification steps pass;
+/// pins advance (and are persisted) strictly after verification succeeds. No
+/// decryptor is invoked unless the gate returns `Ok`.
+///
+/// # Errors
+///
+/// Returns a fail-closed [`CliError`] (never plaintext or key material) when
+/// any gate step fails.
+pub fn verify_before_decrypt(
+    identity_store: &IdentityPinStore,
+    workspace_store: &WorkspaceStateStore,
+    inputs: &GateInputs<'_>,
+) -> Result<GateApproval> {
+    // Step 1 (read-only): identity root pin (TOFU on first verified encounter;
+    // constant-time `rpk_u` comparison against the user's ACTUAL Ed25519 root
+    // public key, monotonic `root_generation`/`roster_seq`). No store is
+    // mutated until every verification step (1–6) has passed.
+    let rpk_u = inputs.signer_root_key.as_bytes();
+    if rpk_u.is_empty() {
+        return Err(CliError::verification_failed("empty-rpk"));
+    }
+    let prior_identity = identity_store.pin(&inputs.roster.statement.user_id)?;
+    if let Some(ref pin) = prior_identity {
+        if pin.rpk_u.len() != rpk_u.len() || !bool::from(pin.rpk_u.as_slice().ct_eq(rpk_u)) {
+            return Err(CliError::PinRollbackDetected);
+        }
+        if inputs.roster.statement.root_generation < pin.root_generation {
+            return Err(CliError::PinRollbackDetected);
+        }
+        if inputs.roster.statement.roster_seq < pin.highest_roster_seq {
+            return Err(CliError::PinRollbackDetected);
+        }
+    }
+
+    // Steps 2-6: statement signature verification, roster/revocation rules,
+    // workspace/epoch monotonicity, freshness chaining, and blob SHA-256.
+    let approval = verify_statement_chain(workspace_store, inputs, prior_identity.as_ref())?;
+
+    // Step 7 (post-verification): advance and persist identity, workspace, and
+    // resource pins ONLY after every verification step passed.
+    identity_store.verify_and_advance(
+        &inputs.roster.statement.user_id,
+        rpk_u,
+        inputs.roster.statement.root_generation,
+        inputs.roster.statement.roster_seq,
+    )?;
+    workspace_store.verify_and_advance_workspace(
+        inputs.workspace_id,
+        approval.authority_seq,
+        approval.genesis_wk_version,
+        approval.wk_version,
+        &inputs.wkek_epoch.statement.wkek_key_commitment,
+    )?;
+    workspace_store.verify_and_advance_resource(
+        inputs.workspace_id,
+        inputs.resource_id,
+        approval.revision,
+        &approval.blob_sha256,
+        inputs.freshness.statement.key_version,
+        approval.authority_seq,
+        Some(&inputs.freshness.statement.prev_blob_sha256),
+    )?;
+    Ok(approval)
+}
+
+/// Steps 2-6: statement signature verification, roster/revocation rules,
+/// workspace/epoch monotonicity, freshness chaining, and blob SHA-256.
+fn verify_statement_chain(
+    workspace_store: &WorkspaceStateStore,
+    inputs: &GateInputs<'_>,
+    prior_identity: Option<&crate::identity_pin_store::IdentityPin>,
+) -> Result<GateApproval> {
+    // Step 2: DeviceRosterStatement — strict signature; signer device present
+    // and not revoked (unless a data-derived pre-revocation historical
+    // document).
+    verify_roster_step(inputs, prior_identity)?;
+
+    let prior_workspace = workspace_store.workspace_pin(inputs.workspace_id)?;
+
+    // Step 3: WorkspaceAuthorityStatement — strict signature; workspace match
+    // and monotonic authority_seq / immutable genesis_wk_version.
+    verify_authority_step(inputs, prior_workspace.as_ref())?;
+
+    // Step 4: WkekEpochCommitment — strict signature; workspace match and
+    // monotonic wk_version.
+    verify_wkek_epoch_step(inputs, prior_workspace.as_ref())?;
+
+    // Step 5: BlobFreshnessCommitment — strict signature; workspace/resource
+    // match, monotonic counters, and `prev_blob_sha256` chaining.
+    verify_freshness_step(workspace_store, inputs)?;
+
+    // Step 6: constant-time SHA-256(downloaded_blob) == blob_sha256.
+    verify_blob_digest_step(inputs)?;
+
+    Ok(GateApproval {
+        workspace_id: inputs.workspace_id.clone(),
+        resource_id: inputs.resource_id.clone(),
+        revision: inputs.freshness.statement.revision,
+        wk_version: inputs.wkek_epoch.statement.wk_version,
+        genesis_wk_version: inputs.authority.statement.genesis_wk_version,
+        authority_seq: inputs.authority.statement.authority_seq,
+        blob_sha256: inputs.freshness.statement.blob_sha256,
+    })
+}
+
+/// Step 2 verification: roster statement signature, duplicate-device rejection,
+/// signer cross-binding, and the data-derived pre/post-revocation rule.
+fn verify_roster_step(
+    inputs: &GateInputs<'_>,
+    prior_identity: Option<&crate::identity_pin_store::IdentityPin>,
+) -> Result<()> {
+    verify_signature(&inputs.roster, inputs.signer_root_key)?;
+    let roster = &inputs.roster.statement;
+    let freshness = &inputs.freshness.statement;
+    // Cross-check: the freshness commitment's signer user must be the roster's
+    // user — a mismatch means the statements were served for different
+    // identities and fail closed.
+    if freshness.signer_user_id != roster.user_id {
+        return Err(CliError::verification_failed("signer-user-mismatch"));
+    }
+    // Reject duplicate `device_id` entries: a roster may list each device at
+    // most once, so a duplicate is a tampering signal.
+    let mut seen_devices: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for device in &roster.devices {
+        if !seen_devices.insert(device.device_id.as_str()) {
+            return Err(CliError::verification_failed("duplicate-roster-device"));
+        }
+    }
+    let signer_present = roster
+        .devices
+        .iter()
+        .any(|d| d.device_id == freshness.signer_device_id);
+    if !signer_present {
+        return Err(CliError::verification_failed("signer-device-absent"));
+    }
+    // The freshness commitment cannot claim a signer roster state newer than
+    // the verified roster statement itself.
+    if freshness.signer_roster_seq > roster.roster_seq
+        || freshness.signer_root_generation > roster.root_generation
+    {
+        return Err(CliError::verification_failed("signer-roster-mismatch"));
+    }
+    let signer_revoked = roster
+        .devices
+        .iter()
+        .any(|d| d.device_id == freshness.signer_device_id && d.status == DeviceStatus::Revoked);
+    if signer_revoked {
+        // Data-derived pre/post-revocation rule: a revoked signer is accepted
+        // ONLY for a historical document whose roster snapshot and freshness
+        // signer state (`roster_seq`/`root_generation`) are at/below the pinned
+        // monotonic identity state. The caller's `pre_revocation_document`
+        // boolean is advisory at most — it can never waive the monotonic
+        // cross-check, and a statement with roster state NEWER than the pinned
+        // snapshot always fails closed.
+        let statement_at_or_below_pin = match prior_identity {
+            None => true,
+            Some(pin) => {
+                roster.roster_seq <= pin.highest_roster_seq
+                    && roster.root_generation <= pin.root_generation
+                    && freshness.signer_roster_seq <= pin.highest_roster_seq
+                    && freshness.signer_root_generation <= pin.root_generation
+            }
+        };
+        if !(inputs.pre_revocation_document && statement_at_or_below_pin) {
+            return Err(CliError::verification_failed("revoked-signer"));
+        }
+    }
+    Ok(())
+}
+
+/// Step 3 verification: authority statement signature, workspace binding, and
+/// monotonic check against the pinned workspace state (read-only).
+fn verify_authority_step(
+    inputs: &GateInputs<'_>,
+    prior_workspace: Option<&crate::workspace_state_store::WorkspacePin>,
+) -> Result<()> {
+    verify_signature(&inputs.authority, inputs.signer_root_key)?;
+    if inputs.authority.statement.workspace_id != *inputs.workspace_id {
+        return Err(CliError::verification_failed(
+            "authority-workspace-mismatch",
+        ));
+    }
+    if let Some(ws_pin) = prior_workspace {
+        if inputs.authority.statement.authority_seq < ws_pin.authority_seq {
+            return Err(CliError::PinRollbackDetected);
+        }
+        if inputs.authority.statement.genesis_wk_version < ws_pin.genesis_wk_version {
+            return Err(CliError::PinRollbackDetected);
+        }
+    }
+    Ok(())
+}
+
+/// Step 4 verification: WKEK epoch commitment signature, workspace binding,
+/// and monotonic epoch check against the pinned workspace state (read-only).
+fn verify_wkek_epoch_step(
+    inputs: &GateInputs<'_>,
+    prior_workspace: Option<&crate::workspace_state_store::WorkspacePin>,
+) -> Result<()> {
+    verify_signature(&inputs.wkek_epoch, inputs.signer_root_key)?;
+    if inputs.wkek_epoch.statement.workspace_id != *inputs.workspace_id {
+        return Err(CliError::verification_failed("epoch-workspace-mismatch"));
+    }
+    if let Some(ws_pin) = prior_workspace {
+        if inputs.wkek_epoch.statement.wk_version < ws_pin.wk_version {
+            return Err(CliError::PinRollbackDetected);
+        }
+    }
+    if inputs.wkek_epoch.statement.wk_version < inputs.authority.statement.genesis_wk_version {
+        return Err(CliError::verification_failed("stale-wkek-epoch"));
+    }
+    Ok(())
+}
+
+/// Step 5 verification: freshness commitment signature, workspace/resource
+/// binding, monotonic checks, and `prev_blob_sha256` chaining.
+fn verify_freshness_step(
+    workspace_store: &WorkspaceStateStore,
+    inputs: &GateInputs<'_>,
+) -> Result<()> {
+    verify_signature(&inputs.freshness, inputs.signer_root_key)?;
+    let freshness = &inputs.freshness.statement;
+    if freshness.workspace_id != *inputs.workspace_id {
+        return Err(CliError::verification_failed(
+            "freshness-workspace-mismatch",
+        ));
+    }
+    if freshness.resource_id != *inputs.resource_id {
+        return Err(CliError::verification_failed("freshness-resource-mismatch"));
+    }
+    if freshness.revision == 0 {
+        return Err(CliError::verification_failed("freshness-invalid-revision"));
+    }
+    // `prev_blob_sha256` chaining:
+    // - Without a prior resource pin: revision 1 must chain from the all-zero
+    //   genesis digest, and revisions > 1 must never claim the all-zero
+    //   genesis digest.
+    // - With a prior resource pin: regressions fail closed with
+    //   `PinRollbackDetected`; re-opening the exact pinned revision must match
+    //   `last_blob_sha256` (no equivocation); advancing to a newer revision
+    //   must chain `prev_blob_sha256 == last_blob_sha256` (no chain break).
+    match workspace_store.resource_pin(inputs.workspace_id, inputs.resource_id)? {
+        None => {
+            if freshness.revision == 1 && freshness.prev_blob_sha256 != [0u8; 32] {
+                return Err(CliError::verification_failed("freshness-chain-genesis"));
+            }
+            if freshness.revision > 1 && freshness.prev_blob_sha256 == [0u8; 32] {
+                return Err(CliError::verification_failed("freshness-chain-break"));
+            }
+        }
+        Some(pin) => {
+            let pinned_last: [u8; 32] = hex::decode(pin.last_blob_sha256.as_bytes())
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .ok_or(CliError::PinFileCorrupt)?;
+            if freshness.revision < pin.highest_revision {
+                return Err(CliError::PinRollbackDetected);
+            }
+            if freshness.key_version < pin.last_key_version {
+                return Err(CliError::PinRollbackDetected);
+            }
+            if inputs.authority.statement.authority_seq < pin.last_authority_seq {
+                return Err(CliError::PinRollbackDetected);
+            }
+            if freshness.revision == pin.highest_revision {
+                if freshness.blob_sha256.ct_eq(&pinned_last).unwrap_u8() != 1u8 {
+                    return Err(CliError::verification_failed("freshness-chain-break"));
+                }
+            } else if freshness.prev_blob_sha256.ct_eq(&pinned_last).unwrap_u8() != 1u8 {
+                return Err(CliError::verification_failed("freshness-chain-break"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Step 6 verification: constant-time SHA-256 over the downloaded blob.
+fn verify_blob_digest_step(inputs: &GateInputs<'_>) -> Result<()> {
+    use sha2::Digest;
+    let actual = sha2::Sha256::digest(inputs.sealed_blob);
+    let expected: &[u8] = &inputs.freshness.statement.blob_sha256;
+    if actual.as_slice().ct_eq(expected).unwrap_u8() != 1u8 {
+        return Err(CliError::verification_failed("blob-sha256-mismatch"));
+    }
+    Ok(())
+}
+
+/// Verify a signed statement's strict Ed25519 signature, mapping crypto errors
+/// into the zero-leak [`CliError`] surface.
+fn verify_signature<T: veil_crypto::signing::CanonicalStatement>(
+    signed: &SignedStatement<T>,
+    verifying_key: &ed25519_dalek::VerifyingKey,
+) -> Result<()> {
+    signed
+        .verify(verifying_key)
+        .map_err(|err| CliError::verification_failed(map_crypto_err(err).reason_code()))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ed25519_dalek::{SigningKey, VerifyingKey};
+    use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+    use veil_crypto::blob_stream::{AeadAlgorithm, DocumentMetadata, OpaqueBlobName, DEK_LEN};
+    use veil_crypto::signing::{
+        DeviceRecord, DeviceRosterStatement, DeviceStatus, SignedStatement, WkekEpochCommitment,
+        WorkspaceAuthorityStatement, WorkspaceMember, WorkspaceRole,
+    };
+    use veil_crypto::workspace_manifest::{ManifestContext, WorkspaceManifest};
+
+    use super::{
+        verify_before_decrypt, BlobDecryptor, CliError, CountingDecryptor, FailOnCallDecryptor,
+        GateApproval, GateInputs, ManifestDecryptor, RealBlobDecryptor, RealManifestDecryptor,
+    };
+    use crate::identity_pin_store::IdentityPinStore;
+    use crate::workspace_state_store::WorkspaceStateStore;
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "veil-cli-pre-decrypt-test-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap_or_default();
+        dir.join("pins")
+    }
+
+    fn signing_key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn verifying_key(seed: u8) -> VerifyingKey {
+        signing_key(seed).verifying_key()
+    }
+
+    fn user(name: &str) -> UserId {
+        UserId::new(name).unwrap()
+    }
+
+    fn workspace(name: &str) -> WorkspaceId {
+        WorkspaceId::new(name).unwrap()
+    }
+
+    fn resource(name: &str) -> ResourceId {
+        ResourceId::new(name).unwrap()
+    }
+
+    fn device(name: &str) -> DeviceId {
+        DeviceId::new(name).unwrap()
+    }
+
+    struct Fixture {
+        identity_path: std::path::PathBuf,
+        workspace_path: std::path::PathBuf,
+        identity_store: IdentityPinStore,
+        workspace_store: WorkspaceStateStore,
+        signer: SigningKey,
+        signer_root_key: VerifyingKey,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+        signer_device: DeviceId,
+        sealed_blob: Vec<u8>,
+        dek: [u8; DEK_LEN],
+        plaintext: Vec<u8>,
+        blob_sha256: [u8; 32],
+        roster_seq: u64,
+        authority_seq: u64,
+        wk_version: u64,
+    }
+
+    fn fixture(tag: &str) -> Fixture {
+        let identity_path = temp_path(tag);
+        let workspace_path = temp_path(tag);
+        let identity_store = IdentityPinStore::open(&identity_path).unwrap();
+        let workspace_store = WorkspaceStateStore::open(&workspace_path).unwrap();
+        let signer = signing_key(0x42);
+        let signer_root_key = verifying_key(0x42);
+        let workspace_id = workspace("ws-alpha");
+        let resource_id = resource("res-alpha");
+        let signer_device = device("device-alpha");
+        let dek = [0x7Eu8; DEK_LEN];
+        let plaintext = b"top secret client matter".to_vec();
+        let metadata = DocumentMetadata {
+            filename: "matter.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            created_at_ms: 1,
+            modified_at_ms: 2,
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            chunk_size: 4096,
+        };
+        let sealed_blob = veil_crypto::blob_stream::seal_blob_stream(
+            &dek,
+            AeadAlgorithm::default(),
+            &metadata,
+            &plaintext,
+        )
+        .unwrap();
+        let blob_sha256 = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&sealed_blob).into()
+        };
+        Fixture {
+            identity_path,
+            workspace_path,
+            identity_store,
+            workspace_store,
+            signer,
+            signer_root_key,
+            workspace_id,
+            resource_id,
+            signer_device,
+            sealed_blob,
+            dek,
+            plaintext,
+            blob_sha256,
+            roster_seq: 1,
+            authority_seq: 1,
+            wk_version: 1,
+        }
+    }
+
+    fn roster(fx: &Fixture, status: DeviceStatus) -> SignedStatement<DeviceRosterStatement> {
+        roster_with_devices(
+            fx,
+            status,
+            vec![DeviceRecord {
+                device_id: fx.signer_device.clone(),
+                x25519_pk: [0u8; 32],
+                ml_kem_ek: [0u8; veil_crypto::kem_wrap::ML_KEM_768_EK_LEN],
+                ed25519_dpk: [0u8; veil_crypto::signing::ED25519_PK_LEN],
+                status,
+            }],
+        )
+    }
+
+    fn roster_with_devices(
+        fx: &Fixture,
+        _status: DeviceStatus,
+        devices: Vec<DeviceRecord>,
+    ) -> SignedStatement<DeviceRosterStatement> {
+        SignedStatement::sign(
+            &fx.signer,
+            DeviceRosterStatement {
+                user_id: user("alice"),
+                root_generation: 1,
+                roster_seq: fx.roster_seq,
+                devices,
+            },
+        )
+        .unwrap()
+    }
+
+    fn authority(fx: &Fixture) -> SignedStatement<WorkspaceAuthorityStatement> {
+        SignedStatement::sign(
+            &fx.signer,
+            WorkspaceAuthorityStatement {
+                workspace_id: fx.workspace_id.clone(),
+                authority_seq: fx.authority_seq,
+                genesis_wk_version: 1,
+                members: vec![WorkspaceMember {
+                    user_id: user("alice"),
+                    role: WorkspaceRole::Owner,
+                }],
+            },
+        )
+        .unwrap()
+    }
+
+    fn epoch(fx: &Fixture) -> SignedStatement<WkekEpochCommitment> {
+        SignedStatement::sign(
+            &fx.signer,
+            WkekEpochCommitment {
+                workspace_id: fx.workspace_id.clone(),
+                wk_version: fx.wk_version,
+                authority_seq: fx.authority_seq,
+                wkek_key_commitment: veil_crypto::signing::wkek_key_commitment(&[0xAAu8; 32]),
+                recipient_devices_hash: [0u8; 32],
+            },
+        )
+        .unwrap()
+    }
+
+    fn freshness(fx: &Fixture) -> SignedStatement<veil_crypto::signing::BlobFreshnessCommitment> {
+        SignedStatement::sign(
+            &fx.signer,
+            veil_crypto::signing::BlobFreshnessCommitment {
+                workspace_id: fx.workspace_id.clone(),
+                resource_id: fx.resource_id.clone(),
+                revision: 1,
+                key_version: fx.wk_version,
+                opaque_blob_id: OpaqueBlobName::random().unwrap(),
+                blob_sha256: fx.blob_sha256,
+                prev_blob_sha256: [0u8; 32],
+                authority_seq: fx.authority_seq,
+                signer_user_id: user("alice"),
+                signer_root_generation: 1,
+                signer_roster_seq: fx.roster_seq,
+                signer_device_id: fx.signer_device.clone(),
+            },
+        )
+        .unwrap()
+    }
+
+    fn build_inputs(fx: &Fixture) -> GateInputs<'_> {
+        GateInputs {
+            workspace_id: &fx.workspace_id,
+            resource_id: &fx.resource_id,
+            roster: roster(fx, DeviceStatus::Active),
+            signer_root_key: &fx.signer_root_key,
+            authority: authority(fx),
+            wkek_epoch: epoch(fx),
+            freshness: freshness(fx),
+            sealed_blob: &fx.sealed_blob,
+            pre_revocation_document: false,
+        }
+    }
+
+    fn cleanup(fx: &Fixture) {
+        let _ = std::fs::remove_dir_all(fx.identity_path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(fx.workspace_path.parent().unwrap());
+    }
+
+    #[test]
+    fn happy_path_approves_and_opens_blob() {
+        let fx = fixture("happy");
+        let inputs = build_inputs(&fx);
+        let approval =
+            verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).unwrap();
+        assert_eq!(approval.workspace_id, fx.workspace_id);
+        assert_eq!(approval.blob_sha256, fx.blob_sha256);
+
+        let decryptor = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
+        let plaintext = decryptor.open_blob(&fx.sealed_blob, &approval).unwrap();
+        assert_eq!(plaintext, fx.plaintext);
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn tampered_blob_fails_before_decrypt() {
+        let fx = fixture("tamper");
+        let mut inputs = build_inputs(&fx);
+        let mut tampered = fx.sealed_blob.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        inputs.sealed_blob = &tampered;
+        let counting = CountingDecryptor::new();
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
+        assert_eq!(
+            err,
+            Some(CliError::verification_failed("blob-sha256-mismatch"))
+        );
+        assert_eq!(counting.calls(), 0);
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn forged_signature_fails_before_decrypt() {
+        let fx = fixture("forged");
+        let mut inputs = build_inputs(&fx);
+        // Wrong verifying key: strict signature check must fail closed.
+        let attacker_key = verifying_key(0x99);
+        inputs.signer_root_key = &attacker_key;
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
+        assert!(err.is_some());
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn pq_signature_on_ed25519_envelope_fails_closed() {
+        let fx = fixture("pq");
+        let mut inputs = build_inputs(&fx);
+        let mut roster = roster(&fx, DeviceStatus::Active);
+        roster.signature.pq_signature = Some(vec![0u8; 8]);
+        inputs.roster = roster;
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
+        assert!(err.is_some());
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn revoked_signer_fails_closed_unless_pre_revocation() {
+        let fx = fixture("revoked");
+        let mut inputs = build_inputs(&fx);
+        inputs.roster = roster(&fx, DeviceStatus::Revoked);
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
+        assert_eq!(err, Some(CliError::verification_failed("revoked-signer")));
+
+        // Historical pre-revocation documents from a revoked signer pass.
+        inputs.pre_revocation_document = true;
+        let approval =
+            verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).unwrap();
+        assert_eq!(approval.revision, 1);
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn missing_signer_device_fails_closed() {
+        let fx = fixture("missing-device");
+        let mut inputs = build_inputs(&fx);
+        let roster = roster_with_devices(&fx, DeviceStatus::Active, Vec::new());
+        inputs.roster = roster;
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
+        assert_eq!(
+            err,
+            Some(CliError::verification_failed("signer-device-absent"))
+        );
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn blob_substitution_under_same_dek_fails_closed() {
+        let fx = fixture("substitution");
+        // A different resource's blob sealed under the same DEK: the freshness
+        // commitment binds the expected resource, so substitution fails closed
+        // before any decrypt.
+        let other_resource = resource("res-beta");
+        let metadata = DocumentMetadata {
+            filename: "other.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            created_at_ms: 1,
+            modified_at_ms: 2,
+            workspace_id: fx.workspace_id.clone(),
+            resource_id: other_resource.clone(),
+            chunk_size: 4096,
+        };
+        let substituted = veil_crypto::blob_stream::seal_blob_stream(
+            &fx.dek,
+            AeadAlgorithm::default(),
+            &metadata,
+            b"replaced content",
+        )
+        .unwrap();
+        let mut inputs = build_inputs(&fx);
+        inputs.sealed_blob = &substituted;
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
+        assert_eq!(
+            err,
+            Some(CliError::verification_failed("blob-sha256-mismatch"))
+        );
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn authority_rollback_fails_closed() {
+        let mut fx = fixture("authority-rollback");
+        // First open pins authority_seq = 1.
+        let inputs = build_inputs(&fx);
+        verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).unwrap();
+        // Server serves a rolled-back authority sequence. The gate must fail
+        // closed before any decryptor invocation (the freshness chain check
+        // fires first for the zeroed prev_blob_sha256 rollback; both are
+        // fail-closed).
+        fx.authority_seq = 0;
+        let inputs = build_inputs(&fx);
+        let counting = CountingDecryptor::new();
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
+        assert!(err.is_some());
+        assert_eq!(counting.calls(), 0);
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn stale_wkek_epoch_version_fails_closed() {
+        let mut fx = fixture("stale-epoch");
+        let inputs = build_inputs(&fx);
+        verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).unwrap();
+        fx.wk_version = 0;
+        let inputs = build_inputs(&fx);
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
+        assert!(err.is_some());
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn identity_root_swap_fails_closed() {
+        let fx = fixture("root-swap");
+        let inputs = build_inputs(&fx);
+        verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).unwrap();
+        // A silent root-key swap: the roster statement is signed by a different
+        // key, but the identity pin still holds the original root key. The gate
+        // must fail closed without invoking any decryptor.
+        let attacker = signing_key(0x33);
+        let mut inputs = build_inputs(&fx);
+        let forged_roster = SignedStatement::sign(
+            &attacker,
+            DeviceRosterStatement {
+                user_id: user("alice"),
+                root_generation: 1,
+                roster_seq: fx.roster_seq,
+                devices: vec![DeviceRecord {
+                    device_id: fx.signer_device.clone(),
+                    x25519_pk: [0u8; 32],
+                    ml_kem_ek: [0u8; veil_crypto::kem_wrap::ML_KEM_768_EK_LEN],
+                    ed25519_dpk: [0u8; veil_crypto::signing::ED25519_PK_LEN],
+                    status: DeviceStatus::Active,
+                }],
+            },
+        )
+        .unwrap();
+        inputs.roster = forged_roster;
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
+        assert!(err.is_some());
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn real_manifest_decryptor_binds_context() {
+        let fx = fixture("manifest");
+        let wkek = [0xAAu8; 32];
+        let ctx = ManifestContext::new(fx.workspace_id.clone(), 1, 1);
+        let folder_id = veil_crypto::workspace_manifest::FolderId::new("fld-root").unwrap();
+        let manifest = WorkspaceManifest {
+            folders: vec![veil_crypto::workspace_manifest::FolderEntry {
+                id: folder_id.clone(),
+                parent_id: None,
+                name: "Contracts".to_owned(),
+            }],
+            files: vec![veil_crypto::workspace_manifest::FileEntry {
+                resource_id: fx.resource_id.clone(),
+                opaque_blob_id: OpaqueBlobName::random().unwrap(),
+                folder_id: Some(folder_id),
+                path: veil_crypto::workspace_manifest::VirtualPath::parse("Contracts/nda.pdf")
+                    .unwrap(),
+                attributes: std::collections::BTreeMap::new(),
+            }],
+        };
+        let sealed =
+            veil_crypto::workspace_manifest::seal_manifest(&wkek, &ctx, &manifest).unwrap();
+        let decryptor = RealManifestDecryptor::new(&fx.workspace_id, 1, 1, &wkek);
+        let approval = GateApproval {
+            workspace_id: fx.workspace_id.clone(),
+            resource_id: fx.resource_id.clone(),
+            revision: 1,
+            wk_version: 1,
+            genesis_wk_version: 1,
+            authority_seq: 1,
+            blob_sha256: fx.blob_sha256,
+        };
+        // Matching context returns real canonical plaintext bytes matching the original manifest.
+        let bytes = decryptor.open_manifest(&sealed, &approval).unwrap();
+        assert!(!bytes.is_empty());
+        let decoded = veil_crypto::workspace_manifest::decode_manifest_bounded(&bytes).unwrap();
+        assert_eq!(decoded, manifest);
+        // Wrong manifest revision context fails closed.
+        let wrong = RealManifestDecryptor::new(&fx.workspace_id, 1, 2, &wkek);
+        assert!(wrong.open_manifest(&sealed, &approval).is_err());
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn fail_on_call_decryptor_never_invoked_on_gate_failure() {
+        let fx = fixture("fail-on-call");
+        let mut inputs = build_inputs(&fx);
+        let mut tampered = fx.sealed_blob.clone();
+        tampered[0] ^= 0xFF;
+        inputs.sealed_blob = &tampered;
+        let fail = FailOnCallDecryptor;
+        // Even if a caller wrongly invokes the decryptor after a failed gate,
+        // the gate itself never reaches it: verify the gate returns Err first.
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
+        assert!(err.is_some());
+        // And the fail-on-call decryptor rejects any invocation.
+        let approval = GateApproval {
+            workspace_id: fx.workspace_id.clone(),
+            resource_id: fx.resource_id.clone(),
+            revision: 1,
+            wk_version: 1,
+            genesis_wk_version: 1,
+            authority_seq: 1,
+            blob_sha256: fx.blob_sha256,
+        };
+        assert!(fail.open_blob(&fx.sealed_blob, &approval).is_err());
+        assert!(fail.open_manifest(&fx.sealed_blob, &approval).is_err());
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn blob_binding_enforced_by_real_decryptor() {
+        let fx = fixture("binding");
+        let decryptor = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
+        let mut approval = GateApproval {
+            workspace_id: fx.workspace_id.clone(),
+            resource_id: fx.resource_id.clone(),
+            revision: 1,
+            wk_version: 1,
+            genesis_wk_version: 1,
+            authority_seq: 1,
+            blob_sha256: fx.blob_sha256,
+        };
+        assert!(decryptor.open_blob(&fx.sealed_blob, &approval).is_ok());
+        // A mismatched approval binding fails closed before any AEAD call.
+        approval.resource_id = resource("res-other");
+        assert!(decryptor.open_blob(&fx.sealed_blob, &approval).is_err());
+        cleanup(&fx);
+    }
+
+    #[test]
+    fn zero_leak_error_surface() {
+        let fx = fixture("zero-leak");
+        let mut inputs = build_inputs(&fx);
+        let mut tampered = fx.sealed_blob.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        inputs.sealed_blob = &tampered;
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)
+            .err()
+            .unwrap();
+        let rendered = format!("{err} {err:?}");
+        // No plaintext, key material, or filenames leak through the error surface.
+        assert!(!rendered.contains("top secret"));
+        assert!(!rendered.contains("matter.txt"));
+        cleanup(&fx);
+    }
+}

@@ -1,0 +1,1310 @@
+//! End-to-end pre-decrypt tamper/rollback gate tests (Issue #39).
+//!
+//! Dual-backend suite: the gate is exercised against the in-memory
+//! `veil_server::InMemoryKeyVaultStore` always, and against the real
+//! PostgreSQL 16 `veil_server::PostgresKeyVaultStore` whenever `DATABASE_URL`
+//! is set (zero `#[ignore]` carve-outs), paired with the `veil_storage`
+//! `LocalStorageBackend` conformance driver.
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
+use veil_cli::identity_pin_store::IdentityPinStore;
+use veil_cli::pre_decrypt::{
+    verify_before_decrypt, BlobDecryptor, CountingDecryptor, FailOnCallDecryptor, GateApproval,
+    GateInputs, ManifestDecryptor, RealBlobDecryptor, RealManifestDecryptor,
+};
+use veil_cli::workspace_state_store::WorkspaceStateStore;
+use veil_cli::CliError;
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
+use veil_crypto::blob_stream::{AeadAlgorithm, DocumentMetadata, OpaqueBlobName, DEK_LEN};
+use veil_crypto::signing::{
+    wkek_key_commitment, BlobFreshnessCommitment, DeviceRecord, DeviceRosterStatement,
+    DeviceStatus, SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement,
+    WorkspaceMember, WorkspaceRole, ED25519_PK_LEN, ED25519_SIG_LEN,
+};
+use veil_crypto::workspace_manifest::{
+    decode_manifest_bounded, seal_manifest, FileEntry, FolderEntry, FolderId, ManifestContext,
+    VirtualPath, WorkspaceManifest,
+};
+use veil_server::{
+    AuthorityStatementRecord, BlobFreshnessCommitmentInput, InMemoryKeyVaultStore, KeyVaultStore,
+    OpaqueResource, PostgresKeyVaultStore, WkekEpochCommitmentRecord,
+};
+use veil_storage::{BlobAddress, LocalStorageBackend, StorageBackend, WriteCondition};
+
+// ---------------------------------------------------------------------------
+// Zero-unwrap/expect/panic test harness
+// ---------------------------------------------------------------------------
+
+struct TestFailure(String);
+
+impl std::fmt::Debug for TestFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Display for TestFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for TestFailure {}
+
+type TestResult<T = ()> = Result<T, TestFailure>;
+
+fn fail(msg: impl Into<String>) -> TestFailure {
+    TestFailure(msg.into())
+}
+
+fn check(cond: bool, msg: &str) -> TestResult {
+    if cond {
+        Ok(())
+    } else {
+        Err(fail(msg))
+    }
+}
+
+fn unique_suffix() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    static EPOCH: OnceLock<u64> = OnceLock::new();
+    let epoch = *EPOCH.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or_default()
+    });
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("x{epoch:013x}-{n:04x}")
+}
+
+fn temp_dir(tag: &str) -> TestResult<PathBuf> {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "veil-cli-int-test-{}-{tag}-{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| fail(format!("create temp dir: {e}")))?;
+    Ok(dir)
+}
+
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+fn signing_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn user_id(name: &str) -> TestResult<UserId> {
+    UserId::new(name).map_err(|_| fail("user id"))
+}
+
+fn workspace_id(name: &str) -> TestResult<WorkspaceId> {
+    WorkspaceId::new(name).map_err(|_| fail("workspace id"))
+}
+
+fn resource_id(name: &str) -> TestResult<ResourceId> {
+    ResourceId::new(name).map_err(|_| fail("resource id"))
+}
+
+fn device_id(name: &str) -> TestResult<DeviceId> {
+    DeviceId::new(name).map_err(|_| fail("device id"))
+}
+
+/// Gate-then-decrypt helper proving the decryptor is called ONLY when
+/// `verify_before_decrypt` returns `Ok(approval)`.
+fn open_through_gate<D: BlobDecryptor>(
+    identity_store: &IdentityPinStore,
+    workspace_store: &WorkspaceStateStore,
+    inputs: &GateInputs<'_>,
+    decryptor: &D,
+) -> veil_cli::Result<(GateApproval, Vec<u8>)> {
+    let approval = verify_before_decrypt(identity_store, workspace_store, inputs)?;
+    let plaintext = decryptor.open_blob(inputs.sealed_blob, &approval)?;
+    Ok((approval, plaintext))
+}
+
+struct GateFixture {
+    dir: PathBuf,
+    identity_store: IdentityPinStore,
+    workspace_store: WorkspaceStateStore,
+    signer: SigningKey,
+    signer_root_key: VerifyingKey,
+    workspace_id: WorkspaceId,
+    resource_id: ResourceId,
+    user_id: UserId,
+    device_id: DeviceId,
+    dek: [u8; DEK_LEN],
+    wkek: [u8; 32],
+    plaintext: Vec<u8>,
+    sealed_blob: Vec<u8>,
+    blob_id: OpaqueBlobName,
+    blob_sha256: [u8; 32],
+}
+
+impl Drop for GateFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+type StandardStatements = (
+    SignedStatement<DeviceRosterStatement>,
+    SignedStatement<WorkspaceAuthorityStatement>,
+    SignedStatement<WkekEpochCommitment>,
+    SignedStatement<BlobFreshnessCommitment>,
+);
+
+impl GateFixture {
+    fn new(tag: &str) -> TestResult<Self> {
+        let dir = temp_dir(tag)?;
+        let identity_store =
+            IdentityPinStore::open(&dir.join("identity.json")).map_err(|e| fail(format!("{e}")))?;
+        let workspace_store = WorkspaceStateStore::open(&dir.join("workspace.json"))
+            .map_err(|e| fail(format!("{e}")))?;
+        let signer = signing_key(0x42);
+        let signer_root_key = signer.verifying_key();
+        let suffix = unique_suffix();
+        let workspace_id = workspace_id(&format!("ws-gate-{suffix}"))?;
+        let resource_id = resource_id(&format!("res-gate-{suffix}"))?;
+        let user_id = user_id("alice")?;
+        let device_id = device_id("device-laptop")?;
+        let dek = [0x5Au8; DEK_LEN];
+        let wkek = [0xAAu8; 32];
+        let plaintext = b"confidential client contract v1".to_vec();
+        let metadata = DocumentMetadata {
+            filename: "secret-contract.docx".to_owned(),
+            mime_type: "application/octet-stream".to_owned(),
+            created_at_ms: 100,
+            modified_at_ms: 200,
+            workspace_id: workspace_id.clone(),
+            resource_id: resource_id.clone(),
+            chunk_size: 4096,
+        };
+        let sealed_blob = veil_crypto::blob_stream::seal_blob_stream(
+            &dek,
+            AeadAlgorithm::default(),
+            &metadata,
+            &plaintext,
+        )
+        .map_err(|e| fail(format!("seal blob: {e}")))?;
+        let blob_id = OpaqueBlobName::random().map_err(|e| fail(format!("blob name: {e}")))?;
+        let blob_sha256 = sha256_bytes(&sealed_blob);
+        Ok(Self {
+            dir,
+            identity_store,
+            workspace_store,
+            signer,
+            signer_root_key,
+            workspace_id,
+            resource_id,
+            user_id,
+            device_id,
+            dek,
+            wkek,
+            plaintext,
+            sealed_blob,
+            blob_id,
+            blob_sha256,
+        })
+    }
+
+    fn seal_revision(&self, plaintext: &[u8]) -> TestResult<(Vec<u8>, OpaqueBlobName, [u8; 32])> {
+        let metadata = DocumentMetadata {
+            filename: "secret-contract.docx".to_owned(),
+            mime_type: "application/octet-stream".to_owned(),
+            created_at_ms: 100,
+            modified_at_ms: 300,
+            workspace_id: self.workspace_id.clone(),
+            resource_id: self.resource_id.clone(),
+            chunk_size: 4096,
+        };
+        let sealed = veil_crypto::blob_stream::seal_blob_stream(
+            &self.dek,
+            AeadAlgorithm::default(),
+            &metadata,
+            plaintext,
+        )
+        .map_err(|e| fail(format!("seal blob revision: {e}")))?;
+        let blob_id = OpaqueBlobName::random().map_err(|e| fail(format!("blob name: {e}")))?;
+        let digest = sha256_bytes(&sealed);
+        Ok((sealed, blob_id, digest))
+    }
+
+    fn device_record(&self, dev: DeviceId, status: DeviceStatus) -> DeviceRecord {
+        DeviceRecord {
+            device_id: dev,
+            x25519_pk: [0x11; 32],
+            ml_kem_ek: [0x22; veil_crypto::kem_wrap::ML_KEM_768_EK_LEN],
+            ed25519_dpk: [0x33; ED25519_PK_LEN],
+            status,
+        }
+    }
+
+    fn sign_roster(
+        &self,
+        signer: &SigningKey,
+        root_generation: u64,
+        roster_seq: u64,
+        devices: Vec<DeviceRecord>,
+    ) -> TestResult<SignedStatement<DeviceRosterStatement>> {
+        SignedStatement::sign(
+            signer,
+            DeviceRosterStatement {
+                user_id: self.user_id.clone(),
+                root_generation,
+                roster_seq,
+                devices,
+            },
+        )
+        .map_err(|e| fail(format!("sign roster: {e}")))
+    }
+
+    fn sign_authority(
+        &self,
+        signer: &SigningKey,
+        authority_seq: u64,
+        genesis_wk_version: u64,
+    ) -> TestResult<SignedStatement<WorkspaceAuthorityStatement>> {
+        SignedStatement::sign(
+            signer,
+            WorkspaceAuthorityStatement {
+                workspace_id: self.workspace_id.clone(),
+                authority_seq,
+                genesis_wk_version,
+                members: vec![WorkspaceMember {
+                    user_id: self.user_id.clone(),
+                    role: WorkspaceRole::Owner,
+                }],
+            },
+        )
+        .map_err(|e| fail(format!("sign authority: {e}")))
+    }
+
+    fn sign_epoch(
+        &self,
+        signer: &SigningKey,
+        wk_version: u64,
+        authority_seq: u64,
+    ) -> TestResult<SignedStatement<WkekEpochCommitment>> {
+        SignedStatement::sign(
+            signer,
+            WkekEpochCommitment {
+                workspace_id: self.workspace_id.clone(),
+                wk_version,
+                authority_seq,
+                wkek_key_commitment: wkek_key_commitment(&self.wkek),
+                recipient_devices_hash: [0x44; 32],
+            },
+        )
+        .map_err(|e| fail(format!("sign epoch: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_freshness(
+        &self,
+        signer: &SigningKey,
+        revision: u64,
+        key_version: u64,
+        authority_seq: u64,
+        blob_id: OpaqueBlobName,
+        blob_sha256: [u8; 32],
+        prev_blob_sha256: [u8; 32],
+        signer_user: UserId,
+        signer_root_generation: u64,
+        signer_roster_seq: u64,
+    ) -> TestResult<SignedStatement<BlobFreshnessCommitment>> {
+        SignedStatement::sign(
+            signer,
+            BlobFreshnessCommitment {
+                workspace_id: self.workspace_id.clone(),
+                resource_id: self.resource_id.clone(),
+                revision,
+                key_version,
+                opaque_blob_id: blob_id,
+                blob_sha256,
+                prev_blob_sha256,
+                authority_seq,
+                signer_user_id: signer_user,
+                signer_root_generation,
+                signer_roster_seq,
+                signer_device_id: self.device_id.clone(),
+            },
+        )
+        .map_err(|e| fail(format!("sign freshness: {e}")))
+    }
+
+    fn default_inputs<'a>(
+        &'a self,
+        roster: SignedStatement<DeviceRosterStatement>,
+        authority: SignedStatement<WorkspaceAuthorityStatement>,
+        wkek_epoch: SignedStatement<WkekEpochCommitment>,
+        freshness: SignedStatement<BlobFreshnessCommitment>,
+        sealed_blob: &'a [u8],
+    ) -> GateInputs<'a> {
+        GateInputs {
+            workspace_id: &self.workspace_id,
+            resource_id: &self.resource_id,
+            roster,
+            signer_root_key: &self.signer_root_key,
+            authority,
+            wkek_epoch,
+            freshness,
+            sealed_blob,
+            pre_revocation_document: false,
+        }
+    }
+
+    fn standard_statements(&self) -> TestResult<StandardStatements> {
+        let roster = self.sign_roster(
+            &self.signer,
+            1,
+            1,
+            vec![self.device_record(self.device_id.clone(), DeviceStatus::Active)],
+        )?;
+        let authority = self.sign_authority(&self.signer, 1, 1)?;
+        let epoch = self.sign_epoch(&self.signer, 1, 1)?;
+        let freshness = self.sign_freshness(
+            &self.signer,
+            1,
+            1,
+            1,
+            self.blob_id.clone(),
+            self.blob_sha256,
+            [0u8; 32],
+            self.user_id.clone(),
+            1,
+            1,
+        )?;
+        Ok((roster, authority, epoch, freshness))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Negative / cryptographic tamper tests (zero decrypt invocations proven)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn single_byte_tampering_of_blob_and_every_statement_never_invokes_decrypt() -> TestResult {
+    let fx = GateFixture::new("single-byte-tamper")?;
+    let counter = CountingDecryptor::new();
+    let fail_on_call = FailOnCallDecryptor;
+
+    // 1. Sealed blob single-byte flip.
+    let (r, a, e, f) = fx.standard_statements()?;
+    let mut bad_blob = fx.sealed_blob.clone();
+    if let Some(last) = bad_blob.last_mut() {
+        *last ^= 0x01;
+    }
+    let inputs = fx.default_inputs(r, a, e, f, &bad_blob);
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected tampered blob error"))?;
+    check(
+        err == CliError::verification_failed("blob-sha256-mismatch"),
+        "expected blob-sha256-mismatch",
+    )?;
+    check(counter.calls() == 0, "decryptor called on tampered blob")?;
+    check(
+        open_through_gate(
+            &fx.identity_store,
+            &fx.workspace_store,
+            &inputs,
+            &fail_on_call,
+        )
+        .err()
+            == Some(CliError::verification_failed("blob-sha256-mismatch")),
+        "FailOnCallDecryptor was invoked on tampered blob",
+    )?;
+
+    // Neither store may have been mutated by the failed attempt.
+    check(
+        fx.identity_store
+            .pin(&fx.user_id)
+            .map_err(|e| fail(format!("{e}")))?
+            .is_none(),
+        "identity store mutated on failed gate",
+    )?;
+    check(
+        fx.workspace_store
+            .workspace_pin(&fx.workspace_id)
+            .map_err(|e| fail(format!("{e}")))?
+            .is_none(),
+        "workspace store mutated on failed gate",
+    )?;
+
+    // 2. Tampered signature on each of the 4 statements.
+    let (mut r, a, e, f) = fx.standard_statements()?;
+    r.signature.ed25519_signature[0] ^= 0x01;
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).is_err(),
+        "tampered roster sig must fail",
+    )?;
+
+    let (r, mut a, e, f) = fx.standard_statements()?;
+    a.signature.ed25519_signature[0] ^= 0x01;
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).is_err(),
+        "tampered authority sig must fail",
+    )?;
+
+    let (r, a, mut e, f) = fx.standard_statements()?;
+    e.signature.ed25519_signature[0] ^= 0x01;
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).is_err(),
+        "tampered epoch sig must fail",
+    )?;
+
+    let (r, a, e, mut f) = fx.standard_statements()?;
+    f.statement.revision = 2; // transcript tamper without re-signing
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).is_err(),
+        "tampered freshness transcript must fail",
+    )?;
+
+    check(
+        counter.calls() == 0,
+        "decryptor called on tampered statement",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn malleable_high_s_small_order_r_trailing_bytes_and_pq_slot_fail_closed() -> TestResult {
+    let fx = GateFixture::new("ed25519-strict")?;
+    let counter = CountingDecryptor::new();
+
+    // Malleable high-S (S >= L): fill upper 32 bytes with 0xff.
+    let (r, a, e, mut f) = fx.standard_statements()?;
+    f.signature.ed25519_signature[32..].fill(0xff);
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected malleable S error"))?;
+    check(
+        err == CliError::verification_failed("invalid-signature"),
+        "expected invalid-signature for malleable S",
+    )?;
+
+    // Small-order R (all-zero signature = identity point R, S = 0).
+    let (r, a, mut e, f) = fx.standard_statements()?;
+    e.signature.ed25519_signature = [0u8; ED25519_SIG_LEN];
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected small-order R error"))?;
+    check(
+        err == CliError::verification_failed("invalid-signature"),
+        "expected invalid-signature for small-order R",
+    )?;
+
+    // Unexpected pq_signature on classical Ed25519 envelope.
+    let (r, mut a, e, f) = fx.standard_statements()?;
+    a.signature.pq_signature = Some(vec![1, 2, 3, 4]);
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected unexpected pq signature error"))?;
+    check(
+        err == CliError::verification_failed("unexpected-pq-signature"),
+        "expected unexpected-pq-signature",
+    )?;
+
+    // Non-canonical trailing bytes on wire decode for every statement type.
+    let (r, a, e, f) = fx.standard_statements()?;
+    let mut r_wire = r.encode().map_err(|e| fail(format!("{e}")))?;
+    r_wire.push(0x00);
+    check(
+        SignedStatement::<DeviceRosterStatement>::decode(&r_wire).is_err(),
+        "trailing byte in roster must fail decode",
+    )?;
+    let mut a_wire = a.encode().map_err(|e| fail(format!("{e}")))?;
+    a_wire.push(0x00);
+    check(
+        SignedStatement::<WorkspaceAuthorityStatement>::decode(&a_wire).is_err(),
+        "trailing byte in authority must fail decode",
+    )?;
+    let mut e_wire = e.encode().map_err(|e| fail(format!("{e}")))?;
+    e_wire.push(0x00);
+    check(
+        SignedStatement::<WkekEpochCommitment>::decode(&e_wire).is_err(),
+        "trailing byte in epoch must fail decode",
+    )?;
+    let mut f_wire = f.encode().map_err(|e| fail(format!("{e}")))?;
+    f_wire.push(0x00);
+    check(
+        SignedStatement::<BlobFreshnessCommitment>::decode(&f_wire).is_err(),
+        "trailing byte in freshness must fail decode",
+    )?;
+
+    check(counter.calls() == 0, "decryptor called on invalid Ed25519")?;
+    Ok(())
+}
+
+#[test]
+fn duplicate_missing_and_mismatched_roster_entries_fail_closed() -> TestResult {
+    let fx = GateFixture::new("roster-checks")?;
+    let counter = CountingDecryptor::new();
+
+    // Duplicate device_id in roster.
+    let dup_devices = vec![
+        fx.device_record(fx.device_id.clone(), DeviceStatus::Active),
+        fx.device_record(fx.device_id.clone(), DeviceStatus::Active),
+    ];
+    let r = fx.sign_roster(&fx.signer, 1, 1, dup_devices)?;
+    let (_, a, e, f) = fx.standard_statements()?;
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("duplicate-roster-device")),
+        "expected duplicate-roster-device",
+    )?;
+
+    // Missing signer device in roster.
+    let other_dev = device_id("device-other")?;
+    let r = fx.sign_roster(
+        &fx.signer,
+        1,
+        1,
+        vec![fx.device_record(other_dev, DeviceStatus::Active)],
+    )?;
+    let (_, a, e, f) = fx.standard_statements()?;
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("signer-device-absent")),
+        "expected signer-device-absent",
+    )?;
+
+    // Mismatched freshness.signer_user_id != roster.user_id.
+    let (r, a, e, _) = fx.standard_statements()?;
+    let f = fx.sign_freshness(
+        &fx.signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+        user_id("mallory")?,
+        1,
+        1,
+    )?;
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("signer-user-mismatch")),
+        "expected signer-user-mismatch",
+    )?;
+
+    check(counter.calls() == 0, "decryptor called on invalid roster")?;
+    Ok(())
+}
+
+#[test]
+fn historical_revoked_signer_cross_checks_pinned_identity_state() -> TestResult {
+    let fx = GateFixture::new("revocation")?;
+    let counter = CountingDecryptor::new();
+    let real = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
+
+    // Pin identity at (root_generation = 1, highest_roster_seq = 5).
+    fx.identity_store
+        .verify_and_advance(&fx.user_id, fx.signer_root_key.as_bytes(), 1, 5)
+        .map_err(|e| fail(format!("{e}")))?;
+
+    // Post-revocation document claiming roster_seq = 6 (NEWER than pinned 5)
+    // MUST fail closed even when pre_revocation_document = true.
+    let r_newer = fx.sign_roster(
+        &fx.signer,
+        1,
+        6,
+        vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Revoked)],
+    )?;
+    let a = fx.sign_authority(&fx.signer, 1, 1)?;
+    let e = fx.sign_epoch(&fx.signer, 1, 1)?;
+    let f_newer = fx.sign_freshness(
+        &fx.signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        6,
+    )?;
+    let mut inputs = fx.default_inputs(r_newer, a, e, f_newer, &fx.sealed_blob);
+    inputs.pre_revocation_document = true;
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("revoked-signer")),
+        "newer revoked signer must fail closed even with pre_revocation_document=true",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called for newer revoked signer",
+    )?;
+
+    // Verify pin was NOT advanced to 6.
+    let pin = fx
+        .identity_store
+        .pin(&fx.user_id)
+        .map_err(|e| fail(format!("{e}")))?
+        .ok_or_else(|| fail("pin missing"))?;
+    check(
+        pin.highest_roster_seq == 5,
+        "identity pin must not advance on rejected revoked signer",
+    )?;
+
+    // Historical document authored at signer_roster_seq = 4 with roster snapshot
+    // at pinned roster_seq = 5 (device revoked at 5): rejected without hint,
+    // accepted with pre_revocation_document = true.
+    let r_pinned = fx.sign_roster(
+        &fx.signer,
+        1,
+        5,
+        vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Revoked)],
+    )?;
+    let a = fx.sign_authority(&fx.signer, 1, 1)?;
+    let e = fx.sign_epoch(&fx.signer, 1, 1)?;
+    let f_hist = fx.sign_freshness(
+        &fx.signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        4,
+    )?;
+    let inputs_no_hint = fx.default_inputs(
+        r_pinned.clone(),
+        a.clone(),
+        e.clone(),
+        f_hist.clone(),
+        &fx.sealed_blob,
+    );
+    check(
+        open_through_gate(
+            &fx.identity_store,
+            &fx.workspace_store,
+            &inputs_no_hint,
+            &counter,
+        )
+        .err()
+            == Some(CliError::verification_failed("revoked-signer")),
+        "revoked signer without pre_revocation hint must fail",
+    )?;
+    check(counter.calls() == 0, "decryptor called without hint")?;
+
+    let mut inputs_hist = fx.default_inputs(r_pinned, a, e, f_hist, &fx.sealed_blob);
+    inputs_hist.pre_revocation_document = true;
+    let (_, pt) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs_hist, &real)
+        .map_err(|e| fail(format!("historical open failed: {e}")))?;
+    check(pt == fx.plaintext, "historical plaintext mismatch")?;
+
+    // Freshness claiming signer_roster_seq > roster.roster_seq fails closed.
+    let r_seq5 = fx.sign_roster(
+        &fx.signer,
+        1,
+        5,
+        vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Active)],
+    )?;
+    let a = fx.sign_authority(&fx.signer, 1, 1)?;
+    let e = fx.sign_epoch(&fx.signer, 1, 1)?;
+    let f_ahead = fx.sign_freshness(
+        &fx.signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        6,
+    )?;
+    let inputs_ahead = fx.default_inputs(r_seq5, a, e, f_ahead, &fx.sealed_blob);
+    check(
+        open_through_gate(
+            &fx.identity_store,
+            &fx.workspace_store,
+            &inputs_ahead,
+            &counter,
+        )
+        .err()
+            == Some(CliError::verification_failed("signer-roster-mismatch")),
+        "expected signer-roster-mismatch",
+    )?;
+    check(counter.calls() == 0, "decryptor called on roster mismatch")?;
+    Ok(())
+}
+
+#[test]
+fn prev_blob_sha256_chain_break_and_reopen_enforced_by_gate() -> TestResult {
+    let fx = GateFixture::new("chain-break")?;
+    let counter = CountingDecryptor::new();
+    let real = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
+
+    // Revision 1 with non-zero prev_blob_sha256 fails closed.
+    let (r, a, e, _) = fx.standard_statements()?;
+    let f_bad_genesis = fx.sign_freshness(
+        &fx.signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0x77u8; 32],
+        fx.user_id.clone(),
+        1,
+        1,
+    )?;
+    let inputs = fx.default_inputs(r, a, e, f_bad_genesis, &fx.sealed_blob);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("freshness-chain-genesis")),
+        "expected freshness-chain-genesis",
+    )?;
+
+    // Legitimate rev 1 succeeds and pins blob_sha256.
+    let (r, a, e, f1) = fx.standard_statements()?;
+    let inputs = fx.default_inputs(r, a, e, f1, &fx.sealed_blob);
+    let (_, pt1) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &real)
+        .map_err(|e| fail(format!("rev 1 open: {e}")))?;
+    check(pt1 == fx.plaintext, "rev 1 plaintext mismatch")?;
+
+    // Re-opening rev 1 with matching digest succeeds.
+    let (r, a, e, f1_again) = fx.standard_statements()?;
+    let inputs = fx.default_inputs(r, a, e, f1_again, &fx.sealed_blob);
+    let (_, pt1_again) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &real)
+        .map_err(|e| fail(format!("rev 1 reopen: {e}")))?;
+    check(pt1_again == fx.plaintext, "rev 1 reopen mismatch")?;
+
+    // Re-opening rev 1 with a substituted blob digest fails closed.
+    let (rev2_blob, rev2_id, rev2_sha) = fx.seal_revision(b"confidential client contract v2")?;
+    let (r, a, e, _) = fx.standard_statements()?;
+    let f_equiv = fx.sign_freshness(
+        &fx.signer,
+        1,
+        1,
+        1,
+        rev2_id.clone(),
+        rev2_sha,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        1,
+    )?;
+    let inputs = fx.default_inputs(r, a, e, f_equiv, &rev2_blob);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("freshness-chain-break")),
+        "equivocated rev 1 must fail closed",
+    )?;
+
+    // Revision 5 served with all-zero prev_blob_sha256 fails closed.
+    let (r, a, e, _) = fx.standard_statements()?;
+    let f_rev5_zero = fx.sign_freshness(
+        &fx.signer,
+        5,
+        1,
+        1,
+        rev2_id.clone(),
+        rev2_sha,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        1,
+    )?;
+    let inputs = fx.default_inputs(r, a, e, f_rev5_zero, &rev2_blob);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("freshness-chain-break")),
+        "rev 5 with zero prev must fail closed",
+    )?;
+
+    // Revision 2 with arbitrary wrong prev_blob_sha256 fails closed.
+    let (r, a, e, _) = fx.standard_statements()?;
+    let f_rev2_bad = fx.sign_freshness(
+        &fx.signer,
+        2,
+        1,
+        1,
+        rev2_id.clone(),
+        rev2_sha,
+        [0xFEu8; 32],
+        fx.user_id.clone(),
+        1,
+        1,
+    )?;
+    let inputs = fx.default_inputs(r, a, e, f_rev2_bad, &rev2_blob);
+    check(
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
+            == Some(CliError::verification_failed("freshness-chain-break")),
+        "rev 2 with wrong prev must fail closed",
+    )?;
+
+    check(counter.calls() == 0, "decryptor called on chain break")?;
+
+    // Legitimate rev 2 chained to rev 1 succeeds!
+    let (r, a, e, _) = fx.standard_statements()?;
+    let f_rev2_ok = fx.sign_freshness(
+        &fx.signer,
+        2,
+        1,
+        1,
+        rev2_id,
+        rev2_sha,
+        fx.blob_sha256,
+        fx.user_id.clone(),
+        1,
+        1,
+    )?;
+    let inputs = fx.default_inputs(r, a, e, f_rev2_ok, &rev2_blob);
+    let (approval, pt2) =
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &real)
+            .map_err(|e| fail(format!("rev 2 open: {e}")))?;
+    check(approval.revision == 2, "expected revision 2")?;
+    check(
+        pt2 == b"confidential client contract v2",
+        "rev 2 plaintext mismatch",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn manifest_decryptor_round_trips_real_bytes_and_binds_aad() -> TestResult {
+    let fx = GateFixture::new("manifest-real")?;
+    let folder_id = FolderId::new("fld-legal").map_err(|e| fail(format!("{e}")))?;
+    let manifest = WorkspaceManifest {
+        folders: vec![FolderEntry {
+            id: folder_id.clone(),
+            parent_id: None,
+            name: "Legal".to_owned(),
+        }],
+        files: vec![FileEntry {
+            resource_id: fx.resource_id.clone(),
+            opaque_blob_id: fx.blob_id.clone(),
+            folder_id: Some(folder_id),
+            path: VirtualPath::parse("Legal/master-agreement.pdf")
+                .map_err(|e| fail(format!("{e}")))?,
+            attributes: BTreeMap::new(),
+        }],
+    };
+    let ctx = ManifestContext::new(fx.workspace_id.clone(), 1, 1);
+    let sealed = seal_manifest(&fx.wkek, &ctx, &manifest).map_err(|e| fail(format!("{e}")))?;
+
+    let (r, a, e, f) = fx.standard_statements()?;
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    let approval = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)
+        .map_err(|e| fail(format!("gate: {e}")))?;
+
+    let decryptor = RealManifestDecryptor::new(&fx.workspace_id, 1, 1, &fx.wkek);
+    let plain_bytes = decryptor
+        .open_manifest(&sealed, &approval)
+        .map_err(|e| fail(format!("open manifest: {e}")))?;
+    check(!plain_bytes.is_empty(), "manifest bytes must not be empty")?;
+    let decoded = decode_manifest_bounded(&plain_bytes).map_err(|e| fail(format!("{e}")))?;
+    check(decoded == manifest, "decoded manifest must equal original")?;
+
+    // Mismatched workspace, wk_version, or manifest_revision fails closed.
+    let wrong_ws = RealManifestDecryptor::new(&workspace_id("ws-wrong")?, 1, 1, &fx.wkek);
+    check(
+        wrong_ws.open_manifest(&sealed, &approval).is_err(),
+        "wrong ws must fail",
+    )?;
+    let wrong_wk = RealManifestDecryptor::new(&fx.workspace_id, 2, 1, &fx.wkek);
+    check(
+        wrong_wk.open_manifest(&sealed, &approval).is_err(),
+        "wrong wk_version must fail",
+    )?;
+    let wrong_rev = RealManifestDecryptor::new(&fx.workspace_id, 1, 2, &fx.wkek);
+    check(
+        wrong_rev.open_manifest(&sealed, &approval).is_err(),
+        "wrong manifest_revision must fail",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn zero_knowledge_error_surface_and_pin_files_leak_no_secrets() -> TestResult {
+    let fx = GateFixture::new("zero-leak")?;
+    let (r, a, e, f) = fx.standard_statements()?;
+    let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
+    let _ = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)
+        .map_err(|e| fail(format!("{e}")))?;
+
+    for name in ["identity.json", "workspace.json"] {
+        let raw = std::fs::read_to_string(fx.dir.join(name))
+            .map_err(|e| fail(format!("read {name}: {e}")))?;
+        check(!raw.contains("confidential"), "pin file leaked plaintext")?;
+        check(!raw.contains("secret-contract"), "pin file leaked filename")?;
+    }
+
+    let mut bad_blob = fx.sealed_blob.clone();
+    if let Some(first) = bad_blob.first_mut() {
+        *first ^= 0xFF;
+    }
+    let (r, a, e, f) = fx.standard_statements()?;
+    let inputs = fx.default_inputs(r, a, e, f, &bad_blob);
+    let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)
+        .err()
+        .ok_or_else(|| fail("expected error"))?;
+    let rendered = format!("{err} {err:?}");
+    check(!rendered.contains("confidential"), "error leaked plaintext")?;
+    check(
+        !rendered.contains("secret-contract"),
+        "error leaked filename",
+    )?;
+    check(
+        !rendered.contains(&fx.dir.to_string_lossy().into_owned()),
+        "error leaked raw filesystem path",
+    )?;
+    check(
+        err.source().is_none(),
+        "verification error must have no sensitive source",
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Dual-backend end-to-end suite: KeyVaultStore + LocalStorageBackend
+// ---------------------------------------------------------------------------
+
+async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) -> TestResult {
+    let fx = GateFixture::new(tag)?;
+    let storage =
+        LocalStorageBackend::new(fx.dir.join("storage")).map_err(|e| fail(format!("{e}")))?;
+    let pk_bytes = fx.signer_root_key.to_bytes();
+    let counter = CountingDecryptor::new();
+    let real = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
+
+    // Bootstrap workspace WKEK epoch, authority statement, epoch commitment, and resource.
+    store
+        .create_wkek_epoch(fx.workspace_id.clone())
+        .await
+        .map_err(|e| fail(format!("create epoch: {e}")))?;
+    let auth1 = fx.sign_authority(&fx.signer, 1, 1)?;
+    let auth1_raw = auth1.encode().map_err(|e| fail(format!("{e}")))?;
+    store
+        .put_authority_statement(
+            &AuthorityStatementRecord {
+                workspace_id: fx.workspace_id.clone(),
+                raw_bytes: auth1_raw,
+            },
+            &pk_bytes,
+        )
+        .await
+        .map_err(|e| fail(format!("put authority: {e}")))?;
+    let epoch1 = fx.sign_epoch(&fx.signer, 1, 1)?;
+    let epoch1_raw = epoch1.encode().map_err(|e| fail(format!("{e}")))?;
+    store
+        .put_wkek_epoch_commitment(
+            &WkekEpochCommitmentRecord {
+                workspace_id: fx.workspace_id.clone(),
+                raw_bytes: epoch1_raw,
+            },
+            &pk_bytes,
+        )
+        .await
+        .map_err(|e| fail(format!("put epoch commitment: {e}")))?;
+    store
+        .put_resource(&OpaqueResource {
+            workspace_id: fx.workspace_id.clone(),
+            resource_id: fx.resource_id.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await
+        .map_err(|e| fail(format!("put resource: {e}")))?;
+
+    // Publish rev 1 to LocalStorageBackend (IfNotExists) and commit freshness CAS.
+    let addr1 = BlobAddress::new(fx.workspace_id.clone(), fx.blob_id.clone());
+    storage
+        .put_blob(&addr1, WriteCondition::IfNotExists, &fx.sealed_blob)
+        .await
+        .map_err(|e| fail(format!("put blob 1: {e}")))?;
+    let fresh1 = fx.sign_freshness(
+        &fx.signer,
+        1,
+        1,
+        1,
+        fx.blob_id.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+        fx.user_id.clone(),
+        1,
+        1,
+    )?;
+    let fresh1_raw = fresh1.encode().map_err(|e| fail(format!("{e}")))?;
+    store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: fx.workspace_id.clone(),
+            resource_id: fx.resource_id.clone(),
+            expected_revision: 0,
+            statement_raw_bytes: fresh1_raw,
+            expected_signer_pk: pk_bytes,
+        })
+        .await
+        .map_err(|e| fail(format!("commit rev 1: {e}")))?;
+
+    // Publish rev 2 chained to rev 1.
+    let (rev2_blob, rev2_id, rev2_sha) = fx.seal_revision(b"confidential client contract v2")?;
+    let addr2 = BlobAddress::new(fx.workspace_id.clone(), rev2_id.clone());
+    storage
+        .put_blob(&addr2, WriteCondition::IfNotExists, &rev2_blob)
+        .await
+        .map_err(|e| fail(format!("put blob 2: {e}")))?;
+    let fresh2 = fx.sign_freshness(
+        &fx.signer,
+        2,
+        1,
+        1,
+        rev2_id.clone(),
+        rev2_sha,
+        fx.blob_sha256,
+        fx.user_id.clone(),
+        1,
+        1,
+    )?;
+    let fresh2_raw = fresh2.encode().map_err(|e| fail(format!("{e}")))?;
+    store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: fx.workspace_id.clone(),
+            resource_id: fx.resource_id.clone(),
+            expected_revision: 1,
+            statement_raw_bytes: fresh2_raw,
+            expected_signer_pk: pk_bytes,
+        })
+        .await
+        .map_err(|e| fail(format!("commit rev 2: {e}")))?;
+
+    // Fetch live records back from the KeyVaultStore backend.
+    let auth_rec = store
+        .get_authority_statement(fx.workspace_id.clone())
+        .await
+        .map_err(|e| fail(format!("get authority: {e}")))?;
+    let epoch_recs = store
+        .get_wkek_epoch_commitments(fx.workspace_id.clone())
+        .await
+        .map_err(|e| fail(format!("get epochs: {e}")))?;
+    let fresh_recs = store
+        .get_blob_freshness_commitments(fx.workspace_id.clone(), fx.resource_id.clone())
+        .await
+        .map_err(|e| fail(format!("get freshness: {e}")))?;
+    check(fresh_recs.len() == 2, "expected 2 freshness commitments")?;
+
+    let decoded_auth = SignedStatement::<WorkspaceAuthorityStatement>::decode(&auth_rec.raw_bytes)
+        .map_err(|e| fail(format!("{e}")))?;
+    let decoded_epoch = SignedStatement::<WkekEpochCommitment>::decode(
+        &epoch_recs
+            .first()
+            .ok_or_else(|| fail("missing epoch commitment"))?
+            .raw_bytes,
+    )
+    .map_err(|e| fail(format!("{e}")))?;
+    let decoded_f1 =
+        SignedStatement::<BlobFreshnessCommitment>::decode(&fresh_recs[0].statement_raw_bytes)
+            .map_err(|e| fail(format!("{e}")))?;
+    let decoded_f2 =
+        SignedStatement::<BlobFreshnessCommitment>::decode(&fresh_recs[1].statement_raw_bytes)
+            .map_err(|e| fail(format!("{e}")))?;
+
+    let fetched_b1 = storage
+        .get_blob(&BlobAddress::new(
+            fx.workspace_id.clone(),
+            decoded_f1.statement.opaque_blob_id.clone(),
+        ))
+        .await
+        .map_err(|e| fail(format!("get blob 1: {e}")))?;
+    let fetched_b2 = storage
+        .get_blob(&BlobAddress::new(
+            fx.workspace_id.clone(),
+            decoded_f2.statement.opaque_blob_id.clone(),
+        ))
+        .await
+        .map_err(|e| fail(format!("get blob 2: {e}")))?;
+
+    let roster = fx.sign_roster(
+        &fx.signer,
+        1,
+        1,
+        vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Active)],
+    )?;
+
+    // Open rev 1 through the gate and pin.
+    let inputs1 = fx.default_inputs(
+        roster.clone(),
+        decoded_auth.clone(),
+        decoded_epoch.clone(),
+        decoded_f1.clone(),
+        &fetched_b1,
+    );
+    let (_, pt1) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs1, &real)
+        .map_err(|e| fail(format!("backend rev 1 open: {e}")))?;
+    check(pt1 == fx.plaintext, "backend rev 1 plaintext mismatch")?;
+
+    // Open rev 2 through the gate (chained prev_blob_sha256) and advance pin.
+    let inputs2 = fx.default_inputs(
+        roster.clone(),
+        decoded_auth.clone(),
+        decoded_epoch.clone(),
+        decoded_f2.clone(),
+        &fetched_b2,
+    );
+    let (approval2, pt2) =
+        open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs2, &real)
+            .map_err(|e| fail(format!("backend rev 2 open: {e}")))?;
+    check(approval2.revision == 2, "backend expected rev 2")?;
+    check(
+        pt2 == b"confidential client contract v2",
+        "backend rev 2 plaintext mismatch",
+    )?;
+
+    // Rollback attack: compromised server replays rev 1 after client pinned rev 2.
+    let rollback_inputs = fx.default_inputs(
+        roster.clone(),
+        decoded_auth.clone(),
+        decoded_epoch.clone(),
+        decoded_f1,
+        &fetched_b1,
+    );
+    check(
+        open_through_gate(
+            &fx.identity_store,
+            &fx.workspace_store,
+            &rollback_inputs,
+            &counter,
+        )
+        .err()
+            == Some(CliError::PinRollbackDetected),
+        "backend-served rollback must fail with PinRollbackDetected",
+    )?;
+
+    // Storage swap attack: storage serves rev 1 blob bytes for rev 2 commitment.
+    let swap_inputs = fx.default_inputs(
+        roster.clone(),
+        decoded_auth.clone(),
+        decoded_epoch.clone(),
+        decoded_f2.clone(),
+        &fetched_b1,
+    );
+    check(
+        open_through_gate(
+            &fx.identity_store,
+            &fx.workspace_store,
+            &swap_inputs,
+            &counter,
+        )
+        .err()
+            == Some(CliError::verification_failed("blob-sha256-mismatch")),
+        "storage blob swap must fail with blob-sha256-mismatch",
+    )?;
+
+    // Authority & genesis_wk_version rollback attacks.
+    let auth2 = fx.sign_authority(&fx.signer, 2, 2)?;
+    let epoch2 = fx.sign_epoch(&fx.signer, 2, 2)?;
+    let inputs_auth2 = fx.default_inputs(
+        roster.clone(),
+        auth2,
+        epoch2,
+        decoded_f2.clone(),
+        &fetched_b2,
+    );
+    let _ = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs_auth2)
+        .map_err(|e| fail(format!("advance auth to 2: {e}")))?;
+
+    let auth_rollback = fx.sign_authority(&fx.signer, 1, 2)?;
+    let epoch2_again = fx.sign_epoch(&fx.signer, 2, 2)?;
+    let inputs_auth_rb = fx.default_inputs(
+        roster.clone(),
+        auth_rollback,
+        epoch2_again.clone(),
+        decoded_f2.clone(),
+        &fetched_b2,
+    );
+    check(
+        open_through_gate(
+            &fx.identity_store,
+            &fx.workspace_store,
+            &inputs_auth_rb,
+            &counter,
+        )
+        .err()
+            == Some(CliError::PinRollbackDetected),
+        "authority_seq rollback must fail closed",
+    )?;
+
+    let genesis_rb = fx.sign_authority(&fx.signer, 2, 1)?;
+    let inputs_genesis_rb = fx.default_inputs(
+        roster.clone(),
+        genesis_rb,
+        epoch2_again,
+        decoded_f2.clone(),
+        &fetched_b2,
+    );
+    check(
+        open_through_gate(
+            &fx.identity_store,
+            &fx.workspace_store,
+            &inputs_genesis_rb,
+            &counter,
+        )
+        .err()
+            == Some(CliError::PinRollbackDetected),
+        "genesis_wk_version rollback must fail closed",
+    )?;
+
+    let auth2_again = fx.sign_authority(&fx.signer, 2, 2)?;
+    let stale_epoch = fx.sign_epoch(&fx.signer, 1, 2)?;
+    let inputs_epoch_rb =
+        fx.default_inputs(roster, auth2_again, stale_epoch, decoded_f2, &fetched_b2);
+    check(
+        open_through_gate(
+            &fx.identity_store,
+            &fx.workspace_store,
+            &inputs_epoch_rb,
+            &counter,
+        )
+        .err()
+            == Some(CliError::PinRollbackDetected),
+        "wk_version rollback must fail closed",
+    )?;
+
+    check(counter.calls() == 0, "decryptor called on backend rollback")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dual_backend_in_memory_and_postgres_gate_parity() -> TestResult {
+    let mem = InMemoryKeyVaultStore::new();
+    run_dual_backend_gate_scenario(&mem, "mem-backend").await?;
+
+    if let Ok(database_url) = std::env::var("DATABASE_URL") {
+        if !database_url.is_empty() {
+            let pg = PostgresKeyVaultStore::connect(&database_url)
+                .await
+                .map_err(|e| fail(format!("postgres connect: {e}")))?;
+            run_dual_backend_gate_scenario(&pg, "pg-backend").await?;
+        }
+    }
+    Ok(())
+}
