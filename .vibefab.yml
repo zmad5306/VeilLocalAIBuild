@@ -74,7 +74,7 @@ sandbox:
       expose_env:
         DATABASE_URL: postgres://veil:veil@postgres:5432/veil_test
     minio:
-      image: minio/minio:latest
+      image: cgr.dev/chainguard/minio:latest-dev
       cmd: ["server", "/data"]
       env:
         MINIO_ROOT_USER: veilminio
