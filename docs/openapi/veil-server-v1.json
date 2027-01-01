@@ -260,7 +260,7 @@
     "/v1/workspaces/{id}/resources/{res}/envelopes": {
       "post": {
         "summary": "Store a wrapped key envelope",
-        "description": "Stores a canonical hybrid X25519 + ML-KEM-768 wrapped key envelope addressed to (workspace, epoch, device). Envelopes addressed to a superseded or missing epoch fail closed with WKEK_EPOCH_STALE.",
+        "description": "Stores a resource-scoped DEK wrapped key envelope addressed to the exact (workspace, resource, epoch, device) tuple. Inside ONE atomic critical section the store enforces, in strict L4 -> L5 order: (a) the workspace's current WKEK epoch gate — an absent, STALE, or superseded epoch fails closed with 409 WKEK_EPOCH_STALE; (b) the opaque resource must be registered — an unregistered resource fails closed with 404 NOT_FOUND and no state mutation; (c) the one-way blob commitment ratchet — a committed resource (revision > 0 or a head blob digest) fails closed with 409 BLOB_COMMITMENT_REQUIRED; (d) the immutable insert — a duplicate (workspace, resource, epoch, device) tuple fails closed with 409 CONFLICT. Envelopes written here are never mixed with the workspace-scoped WKEK rotation envelope namespace written by the epoch bootstrap and rotation routes.",
         "operationId": "postWrappedKeyEnvelope",
         "parameters": [
           {
@@ -619,7 +619,7 @@
     "/v1/workspaces/{id}/resources/{res}/envelopes/{epoch}/{device_id}": {
       "get": {
         "summary": "Read one wrapped key envelope",
-        "description": "Returns one persisted WKEK wrapped key envelope by epoch and 32-byte device key. The epoch must be >= 1 and the device key must be 64 hex characters, otherwise 400 INVALID_INPUT.",
+        "description": "Returns exactly one resource-scoped DEK wrapped key envelope for the exact (workspace, resource, epoch, device) tuple. The epoch must be >= 1 and the device key must be 64 hex characters, otherwise 400 INVALID_INPUT. A missing resource or missing envelope fails closed with 404 NOT_FOUND. Workspace-scoped WKEK rotation envelopes live in a separate namespace and are never returned by this route.",
         "operationId": "getWorkspaceResourceEnvelope",
         "parameters": [
           {
@@ -815,6 +815,7 @@
           "device_id_hex",
           "envelope_bytes_hex"
         ],
+        "additionalProperties": false,
         "properties": {
           "epoch": {
             "type": "integer",
@@ -1047,7 +1048,7 @@
         }
       },
       "NotFound": {
-        "description": "Unknown workspace, resource, or epoch.",
+        "description": "Unknown workspace, resource, or epoch. Also returned for an unregistered resource_id on the resource-scoped envelope route (no state mutation).",
         "content": {
           "application/json": {
             "schema": {
@@ -1057,7 +1058,7 @@
         }
       },
       "Conflict": {
-        "description": "CAS precondition failure, stale WKEK epoch, duplicate commitment, or governance rollback.",
+        "description": "CAS precondition failure, stale WKEK epoch, duplicate commitment, duplicate resource-scoped envelope tuple, or governance rollback.",
         "content": {
           "application/json": {
             "schema": {

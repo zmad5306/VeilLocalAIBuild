@@ -111,15 +111,27 @@ pub trait DynKeyVaultStore: Send + Sync + 'static {
         Box<dyn std::future::Future<Output = crate::error::Result<WkekEpoch>> + Send + 'a>,
     >;
 
-    /// Store a wrapped key envelope (see [`KeyVaultStore`]).
+    /// Store a resource-scoped DEK envelope (see [`KeyVaultStore`]).
     fn put_wrapped_key_envelope<'a>(
         &'a self,
         envelope: &'a WrappedKeyEnvelope,
         resource_id: &'a ResourceId,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::error::Result<()>> + Send + 'a>>;
 
-    /// Fetch a wrapped key envelope (see [`KeyVaultStore`]).
+    /// Fetch a resource-scoped DEK envelope (see [`KeyVaultStore`]).
     fn get_wrapped_key_envelope<'a>(
+        &'a self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+        epoch: u64,
+        device_id: &'a [u8; 32],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<WrappedKeyEnvelope>> + Send + 'a>,
+    >;
+
+    /// Fetch a workspace-scoped WKEK rotation envelope (see
+    /// [`KeyVaultStore`]).
+    fn get_wkek_envelope<'a>(
         &'a self,
         workspace_id: WorkspaceId,
         epoch: u64,
@@ -293,12 +305,30 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
     fn get_wrapped_key_envelope<'a>(
         &'a self,
         workspace_id: WorkspaceId,
+        resource_id: ResourceId,
         epoch: u64,
         device_id: &'a [u8; 32],
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = crate::error::Result<WrappedKeyEnvelope>> + Send + 'a>,
     > {
         Box::pin(KeyVaultStore::get_wrapped_key_envelope(
+            self,
+            workspace_id,
+            resource_id,
+            epoch,
+            device_id,
+        ))
+    }
+
+    fn get_wkek_envelope<'a>(
+        &'a self,
+        workspace_id: WorkspaceId,
+        epoch: u64,
+        device_id: &'a [u8; 32],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<WrappedKeyEnvelope>> + Send + 'a>,
+    > {
+        Box::pin(KeyVaultStore::get_wkek_envelope(
             self,
             workspace_id,
             epoch,
@@ -802,6 +832,7 @@ async fn put_roles(
 /// `POST /v1/workspaces/{id}/resources/{res}/envelopes` — store a wrapped
 /// key envelope for the current epoch.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EnvelopeRequest {
     /// WKEK epoch the wrapped key belongs to.
     epoch: u64,
@@ -1120,15 +1151,14 @@ async fn get_envelope(
     }
     let mut device_key = [0u8; 32];
     device_key.copy_from_slice(&device_id);
-    // The envelope is addressed by resource, so validate the resource row
-    // exists before returning key material.
-    state
-        .store()
-        .get_resource(workspace_id.clone(), resource_id)
-        .await?;
+    // The envelope is addressed by the exact (workspace, resource, epoch,
+    // device) tuple: the store reads ONLY the resource-scoped DEK envelope
+    // namespace and fails closed with 404 NOT_FOUND when the resource or
+    // envelope is missing. Workspace WKEK rotation envelopes live in a
+    // separate namespace and are never returned here.
     let envelope = state
         .store()
-        .get_wrapped_key_envelope(workspace_id, epoch, &device_key)
+        .get_wrapped_key_envelope(workspace_id, resource_id, epoch, &device_key)
         .await?;
     Ok(Json(EnvelopeResponse {
         workspace_id: envelope.workspace_id,

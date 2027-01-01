@@ -1234,9 +1234,7 @@ async fn http_wkek_commitment_and_rotate_routes() -> TestResult {
             let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
             check(json["epoch"] == 2, "expected epoch 2")?;
             check(json["status"] == "ACTIVE", "expected ACTIVE status")?;
-            let persisted_env = store
-                .get_wrapped_key_envelope(wid.clone(), 2, &dev1)
-                .await?;
+            let persisted_env = store.get_wkek_envelope(wid.clone(), 2, &dev1).await?;
             check(
                 persisted_env.envelope_bytes == vec![0xde, 0xad, 0xbe, 0xef],
                 "rotation must atomically persist the WKEK(v+1) envelope",
@@ -1969,6 +1967,14 @@ async fn http_envelope_routes_enforce_epoch_and_validation() -> TestResult {
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             store.create_wkek_epoch(wid.clone()).await?;
+            store
+                .put_resource(&OpaqueResource {
+                    workspace_id: wid.clone(),
+                    resource_id: rid.clone(),
+                    head_blob_sha256: None,
+                    revision: 0,
+                })
+                .await?;
             let device_hex = hex_encode(&[0x77u8; 32]);
             let epoch1_body = format!(
                 r#"{{"epoch":1,"device_id_hex":"{device_hex}","envelope_bytes_hex":"aabb"}}"#
@@ -1993,6 +1999,392 @@ async fn http_envelope_routes_enforce_epoch_and_validation() -> TestResult {
         })
     })
     .await
+}
+
+/// Cross-resource DEK envelope isolation and ratchet integrity, strictly over
+/// HTTP: an envelope for an unregistered resource fails closed with
+/// `404 NOT_FOUND` WITHOUT mutating the committed sibling resource or the
+/// workspace WKEK rotation envelope; a sibling resource write never mutates the
+/// committed resource; and a duplicate `(workspace, resource, epoch, device)`
+/// replay fails closed with `409 CONFLICT`.
+#[tokio::test]
+async fn http_envelope_resource_isolation_and_duplicate_replay() -> TestResult {
+    run_backend_matrix("http_envelope_resource_isolation", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rid_a = unique_resource_id()?;
+            let rid_b = unique_resource_id()?;
+            let rid_ghost = unique_resource_id()?;
+            let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
+            let res_a_uri = format!(
+                "/v1/workspaces/{}/resources/{}",
+                wid.as_str(),
+                rid_a.as_str()
+            );
+            let res_b_uri = format!(
+                "/v1/workspaces/{}/resources/{}",
+                wid.as_str(),
+                rid_b.as_str()
+            );
+            let ghost_uri = format!(
+                "/v1/workspaces/{}/resources/{}",
+                wid.as_str(),
+                rid_ghost.as_str()
+            );
+
+            // Bootstrap the workspace epoch purely over HTTP.
+            let req = authed_req("POST", &epoch_uri, Body::empty())?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for epoch bootstrap, got {status}"),
+            )?;
+
+            // Register sibling `res-A` and commit it (revision 0 -> 1) so the
+            // resource-scoped DEK envelope ratchet is one-way locked.
+            let req = authed_req("PUT", &res_a_uri, Body::empty())?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for res-A registration, got {status}"),
+            )?;
+            let payload1 = signed_blob_commitment_json(
+                &authority_signer(),
+                &wid,
+                &rid_a,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [0x01u8; 32],
+                },
+            )?;
+            let req = authed_req(
+                "POST",
+                &format!("{res_a_uri}/commitment"),
+                Body::from(payload1),
+            )?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for res-A commitment, got {status}"),
+            )?;
+
+            // A WKEK rotation envelope lands in the workspace-scoped namespace
+            // via the dedicated recovery rotation route.
+            let raw2 = signed_wkek_commitment_bytes(wid.as_str(), 2)?;
+            let wkek_device = [0x11u8; 32];
+            let rotate_body = rotate_json_body(&raw2, &[(2, wkek_device, &[0xde, 0xad])]);
+            let req = authed_req(
+                "POST",
+                &format!("/v1/workspaces/{}/rotate-wkek", wid.as_str()),
+                Body::from(rotate_body),
+            )?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for rotate-wkek, got {status}"),
+            )?;
+            let wkek_before = store
+                .get_wkek_envelope(wid.clone(), 2, &wkek_device)
+                .await?;
+            check(
+                wkek_before.envelope_bytes == vec![0xde, 0xad],
+                "workspace WKEK rotation envelope must be persisted",
+            )?;
+
+            // (1) Unregistered resource -> 404 NOT_FOUND, and NEITHER `res-A`
+            // nor the workspace WKEK envelope is mutated.
+            let ghost_body = format!(
+                r#"{{"epoch":2,"device_id_hex":"{}","envelope_bytes_hex":"00112233"}}"#,
+                hex_encode(&[0x77u8; 32])
+            );
+            let req = authed_req(
+                "POST",
+                &format!("{ghost_uri}/envelopes"),
+                Body::from(ghost_body),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+            assert_no_leakage(&body)?;
+            let ghost_get = format!("{}/envelopes/2/{}", ghost_uri, hex_encode(&[0x77u8; 32]));
+            let req = authed_req("GET", &ghost_get, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+            let res_a_after = store.get_resource(wid.clone(), rid_a.clone()).await?;
+            check(
+                res_a_after.revision == 1 && res_a_after.head_blob_sha256 == Some([0x01u8; 32]),
+                "unregistered-resource write must never mutate res-A",
+            )?;
+            let wkek_after = store
+                .get_wkek_envelope(wid.clone(), 2, &wkek_device)
+                .await?;
+            check(
+                wkek_after.envelope_bytes == vec![0xde, 0xad],
+                "unregistered-resource write must never mutate WKEK envelopes",
+            )?;
+
+            // (2) Sibling `res-B` write succeeds in its OWN namespace and never
+            // mutates the committed `res-A` row.
+            let req = authed_req("PUT", &res_b_uri, Body::empty())?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for res-B registration, got {status}"),
+            )?;
+            let res_b_device = [0x88u8; 32];
+            let res_b_body = format!(
+                r#"{{"epoch":2,"device_id_hex":"{}","envelope_bytes_hex":"beef01"}}"#,
+                hex_encode(&res_b_device)
+            );
+            let req = authed_req(
+                "POST",
+                &format!("{res_b_uri}/envelopes"),
+                Body::from(res_b_body.clone()),
+            )?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::NO_CONTENT,
+                format!("expected 204 for res-B envelope, got {status}"),
+            )?;
+            let res_a_after = store.get_resource(wid.clone(), rid_a.clone()).await?;
+            check(
+                res_a_after.revision == 1 && res_a_after.head_blob_sha256 == Some([0x01u8; 32]),
+                "sibling res-B envelope write must never mutate res-A",
+            )?;
+            let wkek_after = store
+                .get_wkek_envelope(wid.clone(), 2, &wkek_device)
+                .await?;
+            check(
+                wkek_after.envelope_bytes == vec![0xde, 0xad],
+                "sibling res-B envelope write must never mutate WKEK envelopes",
+            )?;
+
+            // (3) Duplicate (workspace, resource, epoch, device) replay ->
+            // 409 CONFLICT (immutable insert, never DO UPDATE).
+            let req = authed_req(
+                "POST",
+                &format!("{res_b_uri}/envelopes"),
+                Body::from(res_b_body),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "CONFLICT")?;
+            assert_no_leakage(&body)?;
+            let res_b_get = format!("{}/envelopes/2/{}", res_b_uri, hex_encode(&res_b_device));
+            let req = authed_req("GET", &res_b_get, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for res-B envelope read-back, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json["envelope_bytes_hex"] == "beef01",
+                "rejected replay must leave the original envelope byte-identical",
+            )?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// The resource-scoped envelope GET route never discloses the workspace-scoped
+/// WKEK rotation envelope namespace: a WKEK rotation envelope written for
+/// `(workspace, epoch, device)` is unreachable through
+/// `GET /v1/workspaces/{id}/resources/{res}/envelopes/{epoch}/{device_id}`
+/// (404 NOT_FOUND for an unregistered resource, and 404 for a registered
+/// resource whose tuple was never written).
+#[tokio::test]
+async fn http_envelope_route_never_discloses_wkek_rotation_envelope() -> TestResult {
+    run_backend_matrix("http_envelope_wkek_non_disclosure", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rid = unique_resource_id()?;
+            let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
+            let res_uri = format!("/v1/workspaces/{}/resources/{}", wid.as_str(), rid.as_str());
+
+            let req = authed_req("POST", &epoch_uri, Body::empty())?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for epoch bootstrap, got {status}"),
+            )?;
+
+            // Rotate to epoch 2 so a workspace-scoped WKEK(v2) envelope exists.
+            let raw2 = signed_wkek_commitment_bytes(wid.as_str(), 2)?;
+            let wkek_device = [0x11u8; 32];
+            let rotate_body = rotate_json_body(&raw2, &[(2, wkek_device, &[0xde, 0xad])]);
+            let req = authed_req(
+                "POST",
+                &format!("/v1/workspaces/{}/rotate-wkek", wid.as_str()),
+                Body::from(rotate_body),
+            )?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for rotate-wkek, got {status}"),
+            )?;
+            let persisted_wkek = store
+                .get_wkek_envelope(wid.clone(), 2, &wkek_device)
+                .await?;
+            check(
+                persisted_wkek.envelope_bytes == vec![0xde, 0xad],
+                "workspace WKEK rotation envelope must be persisted",
+            )?;
+
+            // Unregistered resource: the WKEK envelope is NOT disclosed.
+            let wkek_get = format!("{}/envelopes/2/{}", res_uri, hex_encode(&wkek_device));
+            let req = authed_req("GET", &wkek_get, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+            assert_no_leakage(&body)?;
+
+            // Registered resource with no envelope for that tuple: still 404.
+            let req = authed_req("PUT", &res_uri, Body::empty())?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for resource registration, got {status}"),
+            )?;
+            let req = authed_req("GET", &wkek_get, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+            assert_no_leakage(&body)?;
+
+            // A resource-scoped DEK envelope for the SAME epoch/device tuple is
+            // returned in its own namespace and never aliases the WKEK bytes.
+            let dek_device = [0x77u8; 32];
+            let dek_body = format!(
+                r#"{{"epoch":2,"device_id_hex":"{}","envelope_bytes_hex":"c0ffee"}}"#,
+                hex_encode(&dek_device)
+            );
+            let req = authed_req(
+                "POST",
+                &format!("{}/envelopes", res_uri),
+                Body::from(dek_body),
+            )?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::NO_CONTENT,
+                format!("expected 204 for DEK envelope, got {status}"),
+            )?;
+            let dek_get = format!("{}/envelopes/2/{}", res_uri, hex_encode(&dek_device));
+            let req = authed_req("GET", &dek_get, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for DEK envelope read-back, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json["envelope_bytes_hex"] == "c0ffee",
+                "resource-scoped envelope must be returned verbatim",
+            )?;
+            // The workspace WKEK envelope is untouched by the resource write.
+            let wkek_after = store.get_wkek_envelope(wid, 2, &wkek_device).await?;
+            check(
+                wkek_after.envelope_bytes == vec![0xde, 0xad],
+                "resource-scoped write must never mutate the WKEK envelope",
+            )?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// L4-before-L5 ordering over HTTP: an absent or superseded WKEK epoch fails
+/// closed with `409 WKEK_EPOCH_STALE` even for an unregistered resource — the
+/// epoch gate is evaluated before the resource existence lookup, so a
+/// non-existent resource never leaks a `404` for an unbootstrapped workspace.
+#[tokio::test]
+async fn http_envelope_epoch_gate_precedes_resource_lookup() -> TestResult {
+    run_backend_matrix("http_envelope_epoch_gate_order", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rid = unique_resource_id()?;
+            // `wid_ws` already yields the full envelopes collection URI.
+            let ghost_uri = wid_ws(&wid, &rid);
+
+            // (a) Absent epoch -> 409 WKEK_EPOCH_STALE (never 404).
+            let body = format!(
+                r#"{{"epoch":1,"device_id_hex":"{}","envelope_bytes_hex":"aabb"}}"#,
+                hex_encode(&[0x77u8; 32])
+            );
+            let (status, resp) = {
+                let req = authed_req("POST", &ghost_uri, Body::from(body.clone()))?;
+                send(app(Arc::clone(&store))?, req).await?
+            };
+            assert_status_and_error(status, &resp, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+            assert_no_leakage(&resp)?;
+
+            // Bootstrap epoch 1: the unregistered lookup now surfaces as
+            // 404 NOT_FOUND (L4 gate passes, L5 existence lookup fails closed).
+            let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
+            let (status, _body) = {
+                let req = authed_req("POST", &epoch_uri, Body::empty())?;
+                send(app(Arc::clone(&store))?, req).await?
+            };
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for epoch bootstrap, got {status}"),
+            )?;
+            let (status, resp) = {
+                let req = authed_req("POST", &ghost_uri, Body::from(body.clone()))?;
+                send(app(Arc::clone(&store))?, req).await?
+            };
+            assert_status_and_error(status, &resp, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+            assert_no_leakage(&resp)?;
+            // (b) Superseded epoch (rotate to 2, then replay epoch 1) ->
+            // 409 WKEK_EPOCH_STALE even though the resource is registered.
+            let rid_a = unique_resource_id()?;
+            let res_uri = format!(
+                "/v1/workspaces/{}/resources/{}",
+                wid.as_str(),
+                rid_a.as_str()
+            );
+            let (status, _body) = {
+                let req = authed_req("PUT", &res_uri, Body::empty())?;
+                send(app(Arc::clone(&store))?, req).await?
+            };
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for resource registration, got {status}"),
+            )?;
+            let (status, _body) = {
+                let req = authed_req(
+                    "POST",
+                    &format!("{}/envelopes", res_uri),
+                    Body::from(body.clone()),
+                )?;
+                send(app(Arc::clone(&store))?, req).await?
+            };
+            check(
+                status == StatusCode::NO_CONTENT,
+                format!("expected 204 for epoch-1 envelope, got {status}"),
+            )?;
+            store
+                .rotate_wkek_epoch(&rotation_payload(&wid, 1, 1)?)
+                .await?;
+            let (status, resp) = {
+                let req = authed_req("POST", &format!("{}/envelopes", res_uri), Body::from(body))?;
+                send(app(Arc::clone(&store))?, req).await?
+            };
+            assert_status_and_error(status, &resp, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+            assert_no_leakage(&resp)?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+fn wid_ws(wid: &WorkspaceId, rid: &ResourceId) -> String {
+    format!(
+        "/v1/workspaces/{}/resources/{}/envelopes",
+        wid.as_str(),
+        rid.as_str()
+    )
 }
 
 #[tokio::test]
@@ -2192,6 +2584,14 @@ async fn backend_matrix_wrapped_key_envelope_round_trip() -> TestResult {
             let device = [0x99u8; 32];
             let rid = unique_resource_id()?;
             store
+                .put_resource(&OpaqueResource {
+                    workspace_id: wid.clone(),
+                    resource_id: rid.clone(),
+                    head_blob_sha256: None,
+                    revision: 0,
+                })
+                .await?;
+            store
                 .put_wrapped_key_envelope(
                     &WrappedKeyEnvelope {
                         workspace_id: wid.clone(),
@@ -2202,7 +2602,7 @@ async fn backend_matrix_wrapped_key_envelope_round_trip() -> TestResult {
                     &rid,
                 )
                 .await?;
-            let fetched = store.get_wrapped_key_envelope(wid, 1, &device).await?;
+            let fetched = store.get_wrapped_key_envelope(wid, rid, 1, &device).await?;
             check(
                 fetched.envelope_bytes == vec![0xaa, 0xbb],
                 "envelope bytes mismatch",

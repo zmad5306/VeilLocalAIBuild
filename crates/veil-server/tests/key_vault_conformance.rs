@@ -383,6 +383,160 @@ fn run_conf(body: impl FnOnce() -> Pin<Box<dyn Future<Output = TestResult> + Sen
 // Backend-neutral conformance assertions
 // ---------------------------------------------------------------------------
 
+/// Resource DEK envelope isolation: unregistered resource 404, sibling
+/// isolation, duplicate replay CONFLICT, L4-before-L5 ordering, and WKEK/DEK
+/// namespace separation.
+async fn conf_resource_dek_envelope_isolation<S: KeyVaultStore + Send + Sync + 'static>(
+    store: S,
+) -> TestResult {
+    let workspace = workspace_id()?;
+    let res_a = resource_id()?;
+    let res_b = resource_id()?;
+    let unregistered = resource_id()?;
+    store.create_wkek_epoch(workspace.clone()).await?;
+    store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: res_a.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await?;
+
+    // (4) L4 BEFORE L5: an envelope addressed to a non-current epoch fails
+    // WKEK_EPOCH_STALE even for an unregistered resource — the epoch gate is
+    // evaluated first, before the L5 resource-existence lookup.
+    let stale_unregistered = store
+        .put_wrapped_key_envelope(
+            &WrappedKeyEnvelope {
+                workspace_id: workspace.clone(),
+                epoch: 2,
+                device_id: [7u8; 32],
+                envelope_bytes: vec![0xa1],
+            },
+            &unregistered,
+        )
+        .await;
+    check(
+        stale_unregistered.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
+        "a non-current-epoch envelope must fail with WKEK_EPOCH_STALE before the resource lookup (L4 before L5)",
+    )?;
+
+    // (1) Unregistered resource -> NOT_FOUND, without mutating res-A or any
+    // WKEK envelope.
+    let unregistered_write = store
+        .put_wrapped_key_envelope(
+            &WrappedKeyEnvelope {
+                workspace_id: workspace.clone(),
+                epoch: 1,
+                device_id: [7u8; 32],
+                envelope_bytes: vec![0xa1],
+            },
+            &unregistered,
+        )
+        .await;
+    check(
+        unregistered_write.err().map(ServerError::code) == Some(ErrorCode::NotFound),
+        "an unregistered resource_id must fail with NOT_FOUND",
+    )?;
+    let unregistered_read = store
+        .get_wrapped_key_envelope(workspace.clone(), unregistered.clone(), 1, &[7u8; 32])
+        .await;
+    check(
+        unregistered_read.err().map(ServerError::code) == Some(ErrorCode::NotFound),
+        "reading an envelope for an unregistered resource must fail with NOT_FOUND",
+    )?;
+
+    // (3) Duplicate (workspace, resource, epoch, device) replay -> CONFLICT.
+    let envelope_a = WrappedKeyEnvelope {
+        workspace_id: workspace.clone(),
+        epoch: 1,
+        device_id: [1u8; 32],
+        envelope_bytes: vec![0xaa, 0xbb],
+    };
+    store.put_wrapped_key_envelope(&envelope_a, &res_a).await?;
+    let replay = store.put_wrapped_key_envelope(&envelope_a, &res_a).await;
+    check(
+        replay.err().map(ServerError::code) == Some(ErrorCode::Conflict),
+        "a duplicate (workspace, resource, epoch, device) replay must fail with CONFLICT",
+    )?;
+
+    // (2) Sibling res-B write never mutates res-A or WKEK envelopes.
+    let envelope_b = WrappedKeyEnvelope {
+        workspace_id: workspace.clone(),
+        epoch: 1,
+        device_id: [1u8; 32],
+        envelope_bytes: vec![0xcc, 0xdd],
+    };
+    store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: res_b.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await?;
+    store.put_wrapped_key_envelope(&envelope_b, &res_b).await?;
+    let fetched_a = store
+        .get_wrapped_key_envelope(workspace.clone(), res_a.clone(), 1, &[1u8; 32])
+        .await?;
+    check(
+        fetched_a.envelope_bytes == envelope_a.envelope_bytes,
+        "a sibling resource write must never mutate res-A's envelope",
+    )?;
+    let fetched_b = store
+        .get_wrapped_key_envelope(workspace.clone(), res_b.clone(), 1, &[1u8; 32])
+        .await?;
+    check(
+        fetched_b.envelope_bytes == envelope_b.envelope_bytes,
+        "res-B envelope round-trip mismatch",
+    )?;
+    // res-A's envelope is still immutable after the sibling write: replay
+    // still fails with CONFLICT.
+    let replay_after_sibling = store.put_wrapped_key_envelope(&envelope_a, &res_a).await;
+    check(
+        replay_after_sibling.err().map(ServerError::code) == Some(ErrorCode::Conflict),
+        "res-A's envelope must remain immutable after a sibling write",
+    )?;
+
+    // The resource route never returns workspace WKEK rotation envelopes:
+    // a WKEK rotation envelope for the same (workspace, epoch, device) tuple
+    // is invisible to the resource-scoped read path.
+    let rotation = rotation_payload(&test_signing_key(), &workspace, 1, 1)?;
+    let rotated = store.rotate_wkek_epoch(&rotation).await?;
+    check(
+        rotated.epoch == 2,
+        "a valid rotation payload must advance the workspace epoch to 2",
+    )?;
+    let wkek = store
+        .get_wkek_envelope(workspace.clone(), 2, &[1u8; 32])
+        .await?;
+    // rotation_payload builds each envelope with envelope_bytes = vec![i + 1; 8]
+    // and device_id = [i + 1; 32]; with device_count = 1 the single envelope is
+    // (epoch 2, device [1; 32], bytes vec![1; 8]).
+    check(
+        wkek.envelope_bytes == vec![1u8; 8],
+        "the workspace-scoped WKEK rotation envelope must be readable via get_wkek_envelope",
+    )?;
+    let resource_route_wkek = store
+        .get_wrapped_key_envelope(workspace.clone(), res_a.clone(), 2, &[1u8; 32])
+        .await;
+    check(
+        resource_route_wkek.err().map(ServerError::code) == Some(ErrorCode::NotFound),
+        "the resource-scoped envelope route must never return a workspace WKEK rotation envelope",
+    )?;
+
+    // The res-A envelope for epoch 1 is still byte-identical after rotation.
+    let fetched_a_after_rotation = store
+        .get_wrapped_key_envelope(workspace.clone(), res_a.clone(), 1, &[1u8; 32])
+        .await?;
+    check(
+        fetched_a_after_rotation.envelope_bytes == envelope_a.envelope_bytes,
+        "epoch rotation must never mutate resource DEK envelopes",
+    )?;
+    Ok(())
+}
+
 /// Opaque resource round-trip with zero filenames/paths in the record.
 async fn conf_opaque_resource_round_trip<S: KeyVaultStore + Send + Sync + 'static>(
     store: S,
@@ -841,25 +995,32 @@ async fn conf_wrapped_key_envelope_round_trip<S: KeyVaultStore + Send + Sync + '
     store: S,
 ) -> TestResult {
     let workspace = workspace_id()?;
+    let resource = resource_id()?;
     store.create_wkek_epoch(workspace.clone()).await?;
+    store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await?;
     let envelope = WrappedKeyEnvelope {
         workspace_id: workspace.clone(),
         epoch: 1,
         device_id: [5u8; 32],
         envelope_bytes: vec![0xde, 0xad, 0xbe, 0xef],
     };
-    store
-        .put_wrapped_key_envelope(&envelope, &resource_id()?)
-        .await?;
+    store.put_wrapped_key_envelope(&envelope, &resource).await?;
     let fetched = store
-        .get_wrapped_key_envelope(workspace.clone(), 1, &[5u8; 32])
+        .get_wrapped_key_envelope(workspace.clone(), resource.clone(), 1, &[5u8; 32])
         .await?;
     check(
         fetched.envelope_bytes == envelope.envelope_bytes,
         "envelope round-trip mismatch",
     )?;
     let missing = store
-        .get_wrapped_key_envelope(workspace.clone(), 9, &[6u8; 32])
+        .get_wrapped_key_envelope(workspace.clone(), resource.clone(), 9, &[6u8; 32])
         .await;
     check(
         missing.err().map(ServerError::code) == Some(ErrorCode::NotFound),
@@ -868,7 +1029,12 @@ async fn conf_wrapped_key_envelope_round_trip<S: KeyVaultStore + Send + Sync + '
     // i64 column-domain parity: an epoch > i64::MAX can never exist in a
     // BIGINT column, so BOTH backends must reject it with INVALID_INPUT.
     let overflow_epoch = store
-        .get_wrapped_key_envelope(workspace.clone(), i64::MAX as u64 + 1, &[5u8; 32])
+        .get_wrapped_key_envelope(
+            workspace.clone(),
+            resource.clone(),
+            i64::MAX as u64 + 1,
+            &[5u8; 32],
+        )
         .await;
     check(
         overflow_epoch.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
@@ -1849,6 +2015,10 @@ enum MixedOutcome {
     NotFound,
     /// `BLOB_COMMITMENT_REQUIRED` — the one-way ratchet rejected re-registration.
     BlobCommitmentRequired,
+    /// `CONFLICT` — an immutable-envelope replay (duplicate
+    /// `(workspace, resource, epoch, device)` tuple) was rejected by the
+    /// `ON CONFLICT DO NOTHING` insert path.
+    Conflict,
     /// `INVALID_INPUT` — a rotation payload bound to a superseded epoch (its
     /// `wk_version` no longer equals the CURRENT epoch + 1) was fail-closed
     /// rejected. Under the race, concurrent branch-1/branch-2 mutations advance
@@ -1871,6 +2041,7 @@ fn classify_mixed<T>(result: std::result::Result<T, ServerError>) -> TestResult<
                 ErrorCode::WkekEpochStale => Ok(MixedOutcome::EpochStale),
                 ErrorCode::CommitmentConflict => Ok(MixedOutcome::CommitmentConflict),
                 ErrorCode::NotFound => Ok(MixedOutcome::NotFound),
+                ErrorCode::Conflict => Ok(MixedOutcome::Conflict),
                 ErrorCode::BlobCommitmentRequired => Ok(MixedOutcome::BlobCommitmentRequired),
                 ErrorCode::InvalidInput => Ok(MixedOutcome::InvalidInput),
                 other => Err(contract_fail(&format!(
@@ -1894,6 +2065,24 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
     let resource_a = resource_id()?;
     let resource_b = resource_id()?;
     store.create_wkek_epoch(workspace.clone()).await?;
+    // The resource-scoped DEK envelope namespace is resource-existence gated:
+    // register resource_b EXACTLY ONCE before the race so the branch-3 envelope
+    // writes have a well-defined L5 registration precondition (identical rule on
+    // both backends). resource_b is deterministically registered pre-race, so the
+    // post-race lookup can never fail on absence; every branch-4 registration is
+    // a one-way-ratchet replay that must be rejected with BLOB_COMMITMENT_REQUIRED.
+    let seeded_b = store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: resource_b.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await?;
+    check(
+        seeded_b.revision == 0 && seeded_b.head_blob_sha256.is_none(),
+        "seeded resource_b must start at revision 0 with no head blob",
+    )?;
     // Seed the raced L5 row DETERMINISTICALLY before any worker spawns. The
     // epoch is ACTIVE at this point, so the seed always lands; the post-race
     // `get_resource(resource_a)` lookup can then never fail on absence, and
@@ -1923,7 +2112,7 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
     // assertions below are tied to actual per-branch store contracts rather
     // than a sum that is true by construction.
     const VARIANTS: usize = 5;
-    const OUTCOMES: usize = 6;
+    const OUTCOMES: usize = 7;
     let store = std::sync::Arc::new(store);
     let mut handles = Vec::with_capacity(WORKERS);
     for worker in 0..WORKERS {
@@ -1944,6 +2133,7 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
                     MixedOutcome::NotFound => 3,
                     MixedOutcome::BlobCommitmentRequired => 4,
                     MixedOutcome::InvalidInput => 5,
+                    MixedOutcome::Conflict => 6,
                 };
                 tallies[branch][idx] += 1;
             };
@@ -2042,6 +2232,15 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
     }
 
     let mut totals = [0usize; OUTCOMES];
+    // Per-BRANCH outcome tallies: the branch dimension is preserved so the
+    // branch-4 ratchet contract can be asserted exactly even though the
+    // workspace epoch status (ACTIVE vs STALE) at each branch-4 op is
+    // nondeterministic under the race — a branch-4 op resolves to
+    // BLOB_COMMITMENT_REQUIRED while the epoch is ACTIVE and to
+    // WKEK_EPOCH_STALE while branch 1 holds the epoch STALE (the shared
+    // `gate_workspace_epoch` L4 gate runs BEFORE the L5 ratchet check on both
+    // backends), so only the SUM of those two typed outcomes is deterministic.
+    let mut branch_totals = [[0usize; OUTCOMES]; VARIANTS];
     let mut envelope_accepts = 0usize;
     let mut cas_accepts = 0usize;
     let mut ratchet_accepts = 0usize;
@@ -2050,8 +2249,9 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
         envelope_accepts += env_ok;
         cas_accepts += cas_ok;
         ratchet_accepts += ratch_ok;
-        for counts in tallies.iter() {
+        for (branch, counts) in tallies.iter().enumerate() {
             for (outcome, count) in counts.iter().enumerate() {
+                branch_totals[branch][outcome] += count;
                 totals[outcome] += count;
             }
         }
@@ -2075,11 +2275,15 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
     )?;
     // Branch 4 (put_resource on resource_b): the one-way ratchet admits the
     // initial registration at most once and rejects every later re-registration
-    // with BLOB_COMMITMENT_REQUIRED. The exact reject count is NOT deterministic
-    // under the race: branch 1 can mark the epoch STALE before the first branch-4
-    // op lands, and branch 2's rotations interleave arbitrarily, so the first
-    // registration itself may be epoch-gated. The sound invariant is that rejects
-    // never exceed the ops fired and the branch runs at least once.
+    // with BLOB_COMMITMENT_REQUIRED — but ONLY while the workspace epoch is
+    // ACTIVE. The shared `gate_workspace_epoch` L4 gate runs BEFORE the L5
+    // ratchet check on both backends, so a branch-4 op that races against
+    // branch 1's `mark_wkek_epoch_stale` can resolve to WKEK_EPOCH_STALE
+    // instead of BLOB_COMMITMENT_REQUIRED, and the split between the two
+    // typed outcomes is nondeterministic. The deterministic per-branch
+    // contract is therefore: every branch-4 op resolves to EXACTLY ONE of the
+    // two typed rejections (never Accepted, never NOT_FOUND, never a
+    // deadlock), and the SUM of the two codes equals the ops fired.
     let expected_ratchet_ops = (0..WORKERS)
         .map(|worker| {
             (0..OPS_PER_WORKER)
@@ -2092,15 +2296,20 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
         "ratchet branch must run at least once",
     )?;
     check(
-        totals[4] <= expected_ratchet_ops,
-        "the ratchet branch can never reject more times than it fired",
+        branch_totals[4][0] == 0 && branch_totals[4][3] == 0,
+        "every re-registration of the seeded resource_b must be rejected with a typed ratchet/epoch-stale outcome, never Accepted or NOT_FOUND",
+    )?;
+    check(
+        branch_totals[4][4] + branch_totals[4][1] == expected_ratchet_ops,
+        "every branch-4 op must resolve to exactly one of BLOB_COMMITMENT_REQUIRED (epoch ACTIVE) or WKEK_EPOCH_STALE (epoch marked STALE by branch 1)",
     )?;
     // Branch 3 (put_wrapped_key_envelope) is epoch-gated IDENTICALLY on both
-    // backends (shared `gate_workspace_epoch`): an envelope is accepted only
-    // while the workspace epoch is ACTIVE and the envelope's target epoch
-    // equals the CURRENT epoch. Both the race test's envelope writes and the
-    // concurrent `mark_wkek_epoch_stale` / `rotate_wkek_epoch` branches mutate
-    // that epoch concurrently, so the per-worker Accepted count is
+    // backends (shared `gate_workspace_epoch`) and resource-existence gated:
+    // an envelope is accepted only while the workspace epoch is ACTIVE, the
+    // envelope's target epoch equals the CURRENT epoch, and the resource row
+    // is registered and uncommitted. Both the race test's envelope writes and
+    // the concurrent `mark_wkek_epoch_stale` / `rotate_wkek_epoch` branches
+    // mutate that epoch concurrently, so the per-worker Accepted count is
     // nondeterministic — but the invariant envelope accepts <= envelope ops
     // holds by construction and is asserted exactly below. A backend that
     // wrongly CAS-gates or drops envelope writes still fails the other exact
@@ -2116,17 +2325,23 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
         envelope_accepts <= expected_envelope_ops,
         "envelope accepts can never exceed the envelope ops the race fired",
     )?;
-    // Every envelope rejection must be a typed WKEK_EPOCH_STALE — never
-    // NOT_FOUND (upsert semantics), never COMMITMENT_CONFLICT, and never a
-    // deadlock (already fail-closed in `classify_mixed`). The envelope branch
-    // is epoch-gated, so under the race its Accepted count is nondeterministic
-    // (branch 1 marks the epoch stale and branch 2 rotates it concurrently);
-    // the exact per-branch contracts that ARE deterministic (the CAS branch's
+    // Every envelope rejection must be a TYPED rejection — never a deadlock
+    // (already fail-closed in `classify_mixed`) and never COMMITMENT_CONFLICT.
+    // The envelope branch is epoch-gated AND resource-existence gated, so under
+    // the race its Accepted count is nondeterministic (branch 1 marks the epoch
+    // stale and branch 2 rotates it concurrently), and a duplicate
+    // (workspace, resource, epoch, device) replay is rejected with CONFLICT
+    // because the envelope namespace is immutable (ON CONFLICT DO NOTHING).
+    // The exact per-branch contracts that ARE deterministic (the CAS branch's
     // NOT_FOUND impossibility and the ratchet branch's exact reject count) are
     // asserted above.
     check(
-        totals[3] == 0,
-        "the envelope branch must never observe NOT_FOUND (upsert semantics)",
+        totals[2] == 0,
+        "the envelope branch must never observe COMMITMENT_CONFLICT (envelope replay fails with CONFLICT, not CAS conflict)",
+    )?;
+    check(
+        totals[6] <= expected_envelope_ops,
+        "envelope CONFLICT rejections can never exceed the envelope ops the race fired",
     )?;
     // Branch 2 (rotate_wkek_epoch) now presents MANDATORY payload-bound
     // rotations with wk_version == 2. Under the race, branch 1's stale marking
@@ -2182,32 +2397,21 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
         cas_accepts <= 1 && final_resource.revision == cas_accepts as u64,
         "resource_a revision must match the accepted branch-0 CAS count (<= 1)",
     )?;
-    // resource_b's ratchet contract is directly observable in the persisted
-    // state: under the bounded single-rotation race, branch 1 can mark the
-    // epoch STALE before any branch-4 registration runs (and keep it STALE
-    // after the single rotation), leaving resource_b absent. If at least one
-    // registration succeeded, exactly one did and it sits at revision 0.
-    match store
+    // resource_b was seeded deterministically pre-race and is never deleted, so
+    // the post-race lookup can never fail on absence. Every branch-4 op is a
+    // one-way-ratchet replay of the seeded row, so zero registrations can be
+    // accepted and the persisted row stays at its initial registration.
+    let final_b = store
         .get_resource(workspace.clone(), resource_b.clone())
-        .await
-    {
-        Ok(final_b) => {
-            check(
-                ratchet_accepts == 1,
-                "persisted resource_b must correspond to exactly one accepted initial registration",
-            )?;
-            check(
-                final_b.revision == 0 && final_b.head_blob_sha256.is_none(),
-                "resource_b must persist exactly its initial registration",
-            )?;
-        }
-        Err(err) => {
-            check(
-                err.code() == ErrorCode::NotFound && ratchet_accepts == 0,
-                "resource_b may only be absent when every registration attempt was epoch-gated",
-            )?;
-        }
-    }
+        .await?;
+    check(
+        ratchet_accepts == 0,
+        "every branch-4 registration is a ratchet replay of the seeded resource_b",
+    )?;
+    check(
+        final_b.revision == 0 && final_b.head_blob_sha256.is_none(),
+        "resource_b must persist exactly its initial registration",
+    )?;
     Ok(())
 }
 
@@ -2890,6 +3094,17 @@ fn conf_wrapped_key_envelope_round_trip_entry() -> TestResult {
     run_dual(
         |store: InMemoryKeyVaultStore| Box::pin(conf_wrapped_key_envelope_round_trip(store)),
         |store: PostgresKeyVaultStore| Box::pin(conf_wrapped_key_envelope_round_trip(store)),
+    )
+}
+
+/// Resource DEK envelope isolation: unregistered resource 404, sibling
+/// isolation, duplicate replay CONFLICT, L4-before-L5 ordering, and WKEK/DEK
+/// namespace separation.
+#[test]
+fn conf_resource_dek_envelope_isolation_entry() -> TestResult {
+    run_dual(
+        |store: InMemoryKeyVaultStore| Box::pin(conf_resource_dek_envelope_isolation(store)),
+        |store: PostgresKeyVaultStore| Box::pin(conf_resource_dek_envelope_isolation(store)),
     )
 }
 
