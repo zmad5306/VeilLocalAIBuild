@@ -18,13 +18,9 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_long};
 use std::ptr;
-
-/// Raw `c_long` alias used by the syscall wrappers (kept private so the
-/// safe wrappers below can shadow libc names like `unshare` cleanly).
-type RawLong = c_long;
 
 use crate::error::Result;
 
@@ -35,9 +31,16 @@ use crate::error::Result;
 /// Per-architecture Linux syscall numbers for the calls the confinement
 /// backend needs. Only `x86_64` and `aarch64` are supported; any other
 /// target fails closed at compile time.
+///
+/// Constants for calls that already have typed glibc wrappers in this
+/// module (`execve`, `prctl`, `setrlimit`, `unshare`, `umount2`) are
+/// reserved for the upcoming steps of Issue #84 and are intentionally
+/// unused until then.
+#[allow(dead_code)]
 #[cfg(target_arch = "x86_64")]
 mod sys_numbers_x86_64 {
-    use super::RawLong;
+    use std::os::raw::c_long;
+
     /// `clone` (classic).
     pub const CLONE: c_long = 56;
     /// `clone3`.
@@ -65,9 +68,16 @@ mod sys_numbers_x86_64 {
 /// Per-architecture Linux syscall numbers for the calls the confinement
 /// backend needs. Only `x86_64` and `aarch64` are supported; any other
 /// target fails closed at compile time.
+///
+/// Constants for calls that already have typed glibc wrappers in this
+/// module (`execve`, `prctl`, `setrlimit`, `unshare`, `umount2`) are
+/// reserved for the upcoming steps of Issue #84 and are intentionally
+/// unused until then.
+#[allow(dead_code)]
 #[cfg(target_arch = "aarch64")]
 mod sys_numbers_aarch64 {
-    use super::RawLong;
+    use std::os::raw::c_long;
+
     /// `clone` (classic).
     pub const CLONE: c_long = 220;
     /// `clone3`.
@@ -95,26 +105,35 @@ mod sys_numbers_aarch64 {
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("veil-sandbox Linux backend supports x86_64 and aarch64 only");
 
+#[cfg(target_arch = "aarch64")]
+use sys_numbers_aarch64 as sys_numbers;
+/// Resolve the per-architecture Linux syscall number table.
+#[cfg(target_arch = "x86_64")]
+use sys_numbers_x86_64 as sys_numbers;
+
 // ---------------------------------------------------------------------------
 // Raw extern "C" declarations (glibc, Linux)
 // ---------------------------------------------------------------------------
 
 extern "C" {
     /// `execve(2)` — replace the calling process image.
-    fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char)
-        -> c_int;
+    fn execve_raw(
+        path: *const c_char,
+        argv: *const *const c_char,
+        envp: *const *const c_char,
+    ) -> c_int;
 
     /// `prctl(2)` — process control (PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP).
     fn prctl(option: c_int, ...) -> c_int;
 
     /// `setrlimit(2)` — resource limits (RLIMIT_AS, RLIMIT_NPROC).
-    fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
+    fn setrlimit_raw(resource: c_int, rlim: *const Rlimit) -> c_int;
 
     /// `unshare(2)` — move the calling process into new namespaces.
-    fn unshare(flags: c_int) -> c_int;
+    fn unshare_raw(flags: c_int) -> c_int;
 
     /// `umount2(2)` — unmount with per-mount flags.
-    fn umount2(target: *const c_char, flags: c_int) -> c_int;
+    fn umount2_raw(target: *const c_char, flags: c_int) -> c_int;
 
     /// `syscall(2)` — generic syscall entry point.
     fn syscall(num: c_long, ...) -> c_long;
@@ -220,7 +239,7 @@ pub fn syscall0(num: c_long) -> Result<c_long> {
 pub fn unshare(flags: c_int) -> Result<()> {
     // SAFETY: `unshare` takes a single `c_int` flag word by value; the
     // kernel validates the flags. No pointers are involved.
-    let rc = unsafe { unshare(flags) };
+    let rc = unsafe { unshare_raw(flags) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -236,7 +255,7 @@ pub fn umount2(target: &CStr, flags: c_int) -> Result<()> {
     // SAFETY: `target` is a valid NUL-terminated C string borrowed for the
     // duration of the call; `umount2` only reads the path and never
     // retains the pointer.
-    let rc = unsafe { umount2(target.as_ptr(), flags) };
+    let rc = unsafe { umount2_raw(target.as_ptr(), flags) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -252,7 +271,7 @@ pub fn setrlimit(resource: c_int, rlim: &Rlimit) -> Result<()> {
     // SAFETY: `rlim` points to a valid `struct rlimit` for the duration of
     // the call; `setrlimit` copies the values and never retains the
     // pointer. `resource` is a valid resource number for this kernel.
-    let rc = unsafe { setrlimit(resource, rlim as *const Rlimit) };
+    let rc = unsafe { setrlimit_raw(resource, rlim as *const Rlimit) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -290,13 +309,13 @@ pub fn mount(
     flags: c_long,
     data: Option<&CStr>,
 ) -> Result<()> {
+    let src_ptr: *const c_char = source.map_or(ptr::null(), CStr::as_ptr);
+    let fstype_ptr: *const c_char = fstype.map_or(ptr::null(), CStr::as_ptr);
+    let data_ptr: *const c_char = data.map_or(ptr::null(), CStr::as_ptr);
     // SAFETY: each `Option<&CStr>` is converted to a null pointer when
     // absent and to a valid borrowed NUL-terminated pointer when present;
     // `mount` reads (but does not retain) these strings for the duration of
     // the call. `flags`/`data` follow the kernel's documented ABI.
-    let src_ptr: *const c_char = source.map_or(ptr::null(), CString::as_ptr);
-    let fstype_ptr: *const c_char = fstype.map_or(ptr::null(), CString::as_ptr);
-    let data_ptr: *const c_char = data.map_or(ptr::null(), CString::as_ptr);
     let rc = unsafe {
         syscall(
             sys_numbers::MOUNT,
@@ -376,7 +395,7 @@ pub fn execve(path: &CStr, argv: &[*const c_char], envp: &[*const c_char]) -> Re
     // SAFETY: `path`, `argv`, and `envp` are valid NUL-terminated C strings
     // and pointer arrays that outlive this call (the caller pins them);
     // `execve` reads them synchronously and never retains the pointers.
-    let rc = unsafe { execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+    let rc = unsafe { execve_raw(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
