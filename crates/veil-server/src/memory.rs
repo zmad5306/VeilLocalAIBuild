@@ -1,0 +1,375 @@
+//! In-memory [`KeyVaultStore`] backend.
+//!
+//! Uses `std::sync::RwLock` guards that are ALWAYS dropped before any
+//! `.await` point (no lock is ever held across an await). Poisoned locks are
+//! rejected fail-closed with [`ErrorCode::Internal`] — state is NEVER silently
+//! rebuilt from a fresh default.
+
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+
+use veil_core::{ResourceId, WorkspaceId};
+
+use crate::error::{ErrorCode, Result};
+use crate::store::{
+    check_authority_transition, check_blob_commitment, epoch_is_stale,
+    verify_authority_statement_input, KeyVaultStore,
+};
+use crate::types::{
+    AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
+    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochStatus, WrappedKeyEnvelope,
+};
+use crate::verify::{decode_wkek_epoch_version, verify_wkek_epoch_commitment};
+
+type ResourceKey = (WorkspaceId, ResourceId);
+
+#[derive(Default)]
+struct MemoryState {
+    /// L5-ish: opaque resource rows keyed by (workspace, resource).
+    resources: BTreeMap<ResourceKey, OpaqueResource>,
+    /// L4: current WKEK epoch per workspace.
+    wkek_epochs: BTreeMap<WorkspaceId, WkekEpoch>,
+    /// L5: wrapped key envelopes keyed by (workspace, epoch, device).
+    envelopes: BTreeMap<(WorkspaceId, u64, [u8; 32]), WrappedKeyEnvelope>,
+    /// L4: latest verified authority statement per workspace.
+    authority_statements: BTreeMap<WorkspaceId, AuthorityStatementRecord>,
+    /// L4: verified WKEK epoch commitments per workspace (ascending wk_version).
+    wkek_epoch_commitments: BTreeMap<WorkspaceId, Vec<WkekEpochCommitmentRecord>>,
+}
+
+/// In-memory [`KeyVaultStore`] backend used for tests and local parity runs.
+pub struct InMemoryKeyVaultStore {
+    state: RwLock<MemoryState>,
+}
+
+impl Default for InMemoryKeyVaultStore {
+    fn default() -> Self {
+        Self {
+            state: RwLock::new(MemoryState::default()),
+        }
+    }
+}
+
+impl InMemoryKeyVaultStore {
+    /// Construct an empty in-memory store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquire the exclusive state guard for a compound read-modify-write
+    /// critical section. The `RwLock` write guard alone makes each method body
+    /// atomic (no lock is ever held across an `.await`); poisoned locks are
+    /// recovered fail-closed so a poisoned lock never panics.
+    fn lock_state(&self) -> Result<std::sync::RwLockWriteGuard<'_, MemoryState>> {
+        self.state
+            .write()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))
+    }
+}
+
+impl KeyVaultStore for InMemoryKeyVaultStore {
+    async fn put_resource(&self, resource: &OpaqueResource) -> Result<OpaqueResource> {
+        // Validate the resource is INITIAL (revision == 0, no head blob) BEFORE
+        // acquiring any lock — identical rule to the PostgreSQL backend. A
+        // caller-supplied head_blob_sha256 or non-zero revision would bypass
+        // the commit_blob_freshness CAS chain and is rejected fail-closed.
+        crate::store::validate_initial_resource(resource)?;
+        let mut state = self.lock_state()?;
+        // Fail closed unless the workspace has a current, non-stale WKEK epoch
+        // (identical rule to the PostgreSQL backend via `gate_workspace_epoch`).
+        crate::store::gate_workspace_epoch(
+            state.wkek_epochs.get(&resource.workspace_id).copied(),
+            None,
+        )?;
+        let key = (resource.workspace_id.clone(), resource.resource_id.clone());
+        // One-way ratchet: insert the opaque resource row exactly once.
+        // Existing rows (especially committed rows with revision > 0 or a
+        // head blob) can NEVER be re-registered through the generic
+        // put_resource path — only commit_blob_freshness may advance them.
+        // Matches Postgres `ON CONFLICT DO NOTHING` + `rows_affected` check.
+        if state.resources.contains_key(&key) {
+            return Err(crate::store::blob_commitment_required());
+        }
+        let stored = OpaqueResource {
+            workspace_id: resource.workspace_id.clone(),
+            resource_id: resource.resource_id.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        };
+        state.resources.insert(key, stored.clone());
+        Ok(stored)
+    }
+
+    async fn get_resource(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> Result<OpaqueResource> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .resources
+            .get(&(workspace_id, resource_id))
+            .cloned()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn commit_blob_freshness(
+        &self,
+        input: &BlobFreshnessCommitmentInput,
+    ) -> Result<BlobFreshnessCommitment> {
+        let mut state = self.lock_state()?;
+        // Fail closed when the workspace has no current epoch, mirroring the
+        // PostgreSQL backend (no epoch row -> WKEK_EPOCH_STALE). The shared
+        // check_blob_commitment applies the same staleness gate.
+        let epoch_stale = state
+            .wkek_epochs
+            .get(&input.workspace_id)
+            .is_none_or(|epoch| epoch_is_stale(epoch.status));
+        let key = (input.workspace_id.clone(), input.resource_id.clone());
+        let stored = state.resources.get(&key);
+        let commitment = check_blob_commitment(input, stored, epoch_stale)?;
+        // Fail closed: the CAS only updates an EXISTING resource row (the
+        // shared check already returned NOT_FOUND when absent), so this
+        // `if let` can never silently drop a write.
+        if let Some(resource) = state.resources.get_mut(&key) {
+            resource.revision = commitment.revision;
+            resource.head_blob_sha256 = Some(commitment.blob_sha256);
+        }
+        Ok(commitment)
+    }
+
+    async fn create_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
+        let mut state = self.lock_state()?;
+        if state.wkek_epochs.contains_key(&workspace_id) {
+            return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+        }
+        let epoch = WkekEpoch {
+            epoch: 1,
+            status: WkekEpochStatus::Active,
+        };
+        state.wkek_epochs.insert(workspace_id, epoch);
+        Ok(epoch)
+    }
+
+    async fn get_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .wkek_epochs
+            .get(&workspace_id)
+            .copied()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn rotate_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
+        let mut state = self.lock_state()?;
+        let current = state
+            .wkek_epochs
+            .get(&workspace_id)
+            .copied()
+            .ok_or_else(crate::store::not_found)?;
+        // A STALE current epoch is accepted: rotation is the recovery path that
+        // wraps WKEK(v+1) ACTIVE, so a stale workspace is never bricked.
+        let next = WkekEpoch {
+            epoch: current
+                .epoch
+                .checked_add(1)
+                .ok_or_else(crate::store::invalid_input)?,
+            status: WkekEpochStatus::Active,
+        };
+        state.wkek_epochs.insert(workspace_id, next);
+        Ok(next)
+    }
+
+    async fn mark_wkek_epoch_stale(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
+        let mut state = self.lock_state()?;
+        let current = state
+            .wkek_epochs
+            .get(&workspace_id)
+            .copied()
+            .ok_or_else(crate::store::not_found)?;
+        if epoch_is_stale(current.status) {
+            // Idempotent: re-marking an already-stale epoch is a no-op that
+            // returns the current STALE epoch (identical on both backends).
+            return Ok(current);
+        }
+        let stale = WkekEpoch {
+            epoch: current.epoch,
+            status: WkekEpochStatus::Stale,
+        };
+        state.wkek_epochs.insert(workspace_id, stale);
+        Ok(stale)
+    }
+
+    async fn put_wrapped_key_envelope(&self, envelope: &WrappedKeyEnvelope) -> Result<()> {
+        let mut state = self.lock_state()?;
+        // Fail closed when the workspace has NO current epoch (never key-rotated)
+        // and reject envelopes addressed to a superseded epoch with a distinct
+        // typed error — identical rule to the PostgreSQL backend.
+        crate::store::gate_workspace_epoch(
+            state.wkek_epochs.get(&envelope.workspace_id).copied(),
+            Some(envelope.epoch),
+        )?;
+        let key = (
+            envelope.workspace_id.clone(),
+            envelope.epoch,
+            envelope.device_id,
+        );
+        state.envelopes.insert(key, envelope.clone());
+        Ok(())
+    }
+
+    async fn get_wrapped_key_envelope(
+        &self,
+        workspace_id: WorkspaceId,
+        epoch: u64,
+        device_id: &[u8; 32],
+    ) -> Result<WrappedKeyEnvelope> {
+        // Fail closed on the DB column domain identically to the PostgreSQL
+        // backend (`i64_try(epoch)`): an epoch > i64::MAX can never exist in a
+        // BIGINT column, so both backends return INVALID_INPUT.
+        crate::store::i64_bound(epoch)?;
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .envelopes
+            .get(&(workspace_id, epoch, *device_id))
+            .cloned()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn put_authority_statement(
+        &self,
+        record: &AuthorityStatementRecord,
+        expected_signer_pk: &[u8; 32],
+    ) -> Result<AuthorityStatementRecord> {
+        // Strict Ed25519 verification + workspace binding + seq/genesis
+        // validation runs BEFORE the exclusive RwLock guard is acquired, so
+        // untrusted/forged bytes can never hold the write lock (pre-verification
+        // lock-contention DoS). Identical ordering to the PostgreSQL backend,
+        // which verifies before `pool.begin()` / advisory locks. This is the
+        // ONLY strict-verification point: no second decode of the raw bytes
+        // happens under the lock.
+        let statement = verify_authority_statement_input(
+            &record.raw_bytes,
+            expected_signer_pk,
+            record.workspace_id.clone(),
+        )?;
+        let mut state = self.lock_state()?;
+        // Enforce monotonicity + genesis immutability against the LIVE stored
+        // statement under the exclusive guard — never against a stale
+        // read-lock snapshot (TOCTOU governance-rollback race). No lock is
+        // ever held across an `.await`.
+        check_authority_transition(
+            &statement,
+            state.authority_statements.get(&record.workspace_id),
+        )?;
+        state.authority_statements.insert(
+            record.workspace_id.clone(),
+            AuthorityStatementRecord {
+                workspace_id: record.workspace_id.clone(),
+                raw_bytes: record.raw_bytes.clone(),
+            },
+        );
+        let stored = state
+            .authority_statements
+            .get(&record.workspace_id)
+            .cloned()
+            .ok_or_else(crate::store::not_found)?;
+        Ok(stored)
+    }
+
+    async fn get_authority_statement(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<AuthorityStatementRecord> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .authority_statements
+            .get(&workspace_id)
+            .cloned()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn has_verified_authority(&self, workspace_id: WorkspaceId) -> Result<bool> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        Ok(state.authority_statements.contains_key(&workspace_id))
+    }
+
+    async fn put_wkek_epoch_commitment(
+        &self,
+        commitment: &WkekEpochCommitmentRecord,
+        expected_signer_pk: &[u8; 32],
+    ) -> Result<WkekEpochCommitmentRecord> {
+        let statement = verify_wkek_epoch_commitment(&commitment.raw_bytes, expected_signer_pk)?;
+        if statement.workspace_id != commitment.workspace_id {
+            return Err(crate::store::invalid_input());
+        }
+        if statement.authority_seq < 1 {
+            return Err(crate::error::ServerError::new(ErrorCode::InvalidInput));
+        }
+        crate::store::i64_bound(statement.wk_version)?;
+        crate::store::i64_bound(statement.authority_seq)?;
+        let mut state = self.lock_state()?;
+        // Bind to the workspace's CURRENT epoch: a commitment must always
+        // reference the live WKEK version, never a stale or future one.
+        // Staleness is checked BEFORE the wk_version comparison — identical
+        // ordering to the PostgreSQL backend.
+        let current = state
+            .wkek_epochs
+            .get(&commitment.workspace_id)
+            .copied()
+            .ok_or_else(crate::store::wkek_epoch_stale)?;
+        if epoch_is_stale(current.status) {
+            return Err(crate::store::wkek_epoch_stale());
+        }
+        if statement.wk_version != current.epoch {
+            return Err(crate::store::invalid_input());
+        }
+        let entries = state
+            .wkek_epoch_commitments
+            .entry(commitment.workspace_id.clone())
+            .or_default();
+        if entries.iter().any(|existing| {
+            decode_wkek_epoch_version(&existing.raw_bytes).ok() == Some(statement.wk_version)
+        }) {
+            return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+        }
+        entries.push(WkekEpochCommitmentRecord {
+            workspace_id: commitment.workspace_id.clone(),
+            raw_bytes: commitment.raw_bytes.clone(),
+        });
+        Ok(commitment.clone())
+    }
+
+    async fn get_wkek_epoch_commitments(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<WkekEpochCommitmentRecord>> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        let mut rows = state
+            .wkek_epoch_commitments
+            .get(&workspace_id)
+            .cloned()
+            .unwrap_or_default();
+        rows.sort_by_key(|record| decode_wkek_epoch_version(&record.raw_bytes).unwrap_or_default());
+        Ok(rows)
+    }
+}
