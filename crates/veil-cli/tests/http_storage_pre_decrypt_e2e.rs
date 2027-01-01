@@ -420,6 +420,12 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
     let resource = resource_id(&format!("res-e2e-{suffix}"))?;
     let authority_signer = signing_key(0x42);
     let authority_pk = authority_signer.verifying_key().to_bytes();
+    // Single-owner scenario: the owner and writer identities coincide with the
+    // fixture user ("alice") that the authority statement declares as Owner and
+    // the roster statement is signed under, so both carry the same root key.
+    let owner_root_vk = authority_signer.verifying_key();
+    let owner_user_id = user_id("alice")?;
+    let writer_user_id = owner_user_id.clone();
 
     // 1. Bootstrap the workspace authority statement over HTTP.
     let authority = sign_authority_statement(&authority_signer, &workspace)?;
@@ -627,8 +633,11 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
                 device_id("device-laptop")?,
             )],
         )?,
-        signer_root_key: &authority_signer.verifying_key(),
-        rotator_root_key: &authority_signer.verifying_key(),
+        signer_root_key: &owner_root_vk,
+        rotator_root_key: &owner_root_vk,
+        owner_root_key: &owner_root_vk,
+        owner_user_id: &owner_user_id,
+        writer_user_id: &writer_user_id,
         authority,
         wkek_epoch: epoch,
         freshness: freshness1.clone(),
@@ -665,6 +674,9 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         rotator: inputs.rotator.clone(),
         signer_root_key: inputs.signer_root_key,
         rotator_root_key: inputs.rotator_root_key,
+        owner_root_key: inputs.owner_root_key,
+        owner_user_id: inputs.owner_user_id,
+        writer_user_id: inputs.writer_user_id,
         authority: inputs.authority.clone(),
         wkek_epoch: inputs.wkek_epoch.clone(),
         freshness: inputs.freshness.clone(),
@@ -710,6 +722,9 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         rotator: inputs.rotator.clone(),
         signer_root_key: inputs.signer_root_key,
         rotator_root_key: inputs.rotator_root_key,
+        owner_root_key: inputs.owner_root_key,
+        owner_user_id: inputs.owner_user_id,
+        writer_user_id: inputs.writer_user_id,
         authority: inputs.authority.clone(),
         wkek_epoch: inputs.wkek_epoch.clone(),
         freshness: inputs.freshness.clone(),
@@ -822,6 +837,9 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         rotator: inputs.rotator.clone(),
         signer_root_key: inputs.signer_root_key,
         rotator_root_key: inputs.rotator_root_key,
+        owner_root_key: inputs.owner_root_key,
+        owner_user_id: inputs.owner_user_id,
+        writer_user_id: inputs.writer_user_id,
         authority: inputs.authority.clone(),
         wkek_epoch: epoch2,
         freshness: freshness2,
@@ -853,6 +871,9 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         rotator: inputs.rotator.clone(),
         signer_root_key: inputs.signer_root_key,
         rotator_root_key: inputs.rotator_root_key,
+        owner_root_key: inputs.owner_root_key,
+        owner_user_id: inputs.owner_user_id,
+        writer_user_id: inputs.writer_user_id,
         authority: inputs.authority.clone(),
         wkek_epoch: inputs.wkek_epoch.clone(),
         freshness: freshness1,
