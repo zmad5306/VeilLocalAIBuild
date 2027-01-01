@@ -13,6 +13,20 @@ workspace = true
 [dependencies]
 veil-core = { path = "../veil-core", version = "0.1.0" }
 veil-crypto = { path = "../veil-crypto", version = "0.1.0" }
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 serde = { workspace = true }
-sqlx = { version = "0.8.6", features = ["runtime-tokio", "postgres", "uuid"] }
+sqlx = { version = "0.8.6", features = ["runtime-tokio", "postgres", "uuid", "macros", "migrate", "chrono"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+# Direct dependency REQUIRED by the crate boundary: `veil-crypto::signing`
+# keeps its `ed25519_dalek` import private (line 18 of
+# crates/veil-crypto/src/signing.rs) and the write-scope guard for this task
+# forbids editing that file, so the canonical key types (`SigningKey`,
+# `VerifyingKey`) cannot be re-exported from `veil-crypto` yet. Until the
+# Plan re-opens crates/veil-crypto/src/signing.rs for a one-line `pub use`,
+# this crate names the types directly; ALL verification still routes through
+# `veil_crypto::signing::SignedStatement::verify` (strict Ed25519
+# `verify_strict`) — the direct dependency is used ONLY to name the key types
+# in tests, never to bypass canonical decoding or strict verification.
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync"] }

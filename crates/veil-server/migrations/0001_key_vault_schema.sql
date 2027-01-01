@@ -57,7 +57,11 @@ CREATE TABLE sessions (
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at        TIMESTAMPTZ NOT NULL,
     revoked_at        TIMESTAMPTZ,
-    CONSTRAINT sessions_token_hash_unique UNIQUE (token_hash)
+    CONSTRAINT sessions_token_hash_unique UNIQUE (token_hash),
+    CONSTRAINT sessions_device_fk
+        FOREIGN KEY (account_id, device_id)
+        REFERENCES device_public_keys (account_id, device_id)
+        ON DELETE SET NULL (device_id)
 );
 CREATE INDEX sessions_account_idx ON sessions (account_id);
 CREATE INDEX sessions_device_idx ON sessions (device_id);
@@ -95,7 +99,7 @@ CREATE TABLE workspace_wkek_epochs (
     retired_at        TIMESTAMPTZ,
     CONSTRAINT workspace_wkek_epochs_unique UNIQUE (workspace_id, epoch),
     CONSTRAINT workspace_wkek_epochs_status_check
-        CHECK (wkek_epoch_status IN ('ACTIVE', 'STALE', 'RETIRED'))
+        CHECK (wkek_epoch_status IN ('ACTIVE', 'STALE'))
 );
 CREATE INDEX workspace_wkek_epochs_workspace_idx ON workspace_wkek_epochs (workspace_id);
 
@@ -118,10 +122,11 @@ CREATE TABLE wrapped_key_envelopes (
     id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     workspace_id      TEXT        NOT NULL,
     epoch             BIGINT      NOT NULL,
-    device_id         TEXT        NOT NULL,
+    device_id         BYTEA       NOT NULL,
     envelope_bytes    BYTEA       NOT NULL,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
-    CONSTRAINT wrapped_key_envelopes_unique UNIQUE (workspace_id, epoch, device_id)
+    CONSTRAINT wrapped_key_envelopes_unique UNIQUE (workspace_id, epoch, device_id),
+    CONSTRAINT wrapped_key_envelopes_device_id_len CHECK (octet_length(device_id) = 32)
 );
 CREATE INDEX wrapped_key_envelopes_workspace_idx ON wrapped_key_envelopes (workspace_id);
 

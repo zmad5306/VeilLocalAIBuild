@@ -18,8 +18,11 @@ use std::fmt;
 pub enum ErrorCode {
     /// A uniqueness constraint was violated (SQLSTATE `23505`).
     Conflict,
-    /// A CAS/EXCLUSION constraint was violated (SQLSTATE `23P01`), e.g. a
-    /// `BlobFreshnessCommitment` revision conflict.
+    /// A `BlobFreshnessCommitment` CAS precondition failed: the expected
+    /// revision no longer matches the stored head on ANY backend. Normalized
+    /// across backends so a logical CAS race yields this identical code whether
+    /// it manifests as an in-memory revision mismatch or a PostgreSQL unique
+    /// violation on the revision guard.
     CommitmentConflict,
     /// The transaction aborted with a serialization failure (SQLSTATE `40001`)
     /// and the caller should retry.

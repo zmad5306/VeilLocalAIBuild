@@ -6,13 +6,14 @@
 //! rebuilding the guard from a fresh default state.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, RwLock, RwLockWriteGuard};
+use std::sync::RwLock;
 
 use veil_core::{ResourceId, WorkspaceId};
 
-use crate::error::{ErrorCode, Result};
+use crate::error::{ErrorCode, Result, ServerError};
 use crate::store::{
-    check_authority_statement, check_blob_commitment, epoch_is_stale, KeyVaultStore,
+    check_authority_statement, check_blob_commitment, epoch_is_stale, gate_workspace_epoch,
+    KeyVaultStore,
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
@@ -34,13 +35,16 @@ struct MemoryState {
 }
 
 /// In-memory [`KeyVaultStore`] backend used for tests and local parity runs.
-#[derive(Default)]
 pub struct InMemoryKeyVaultStore {
     state: RwLock<MemoryState>,
-    /// Serializes compound read-modify-write operations so concurrent CAS
-    /// writers observe a single-writer critical section (parity with the
-    /// PostgreSQL row-lock ordering).
-    write_gate: Mutex<()>,
+}
+
+impl Default for InMemoryKeyVaultStore {
+    fn default() -> Self {
+        Self {
+            state: RwLock::new(MemoryState::default()),
+        }
+    }
 }
 
 impl InMemoryKeyVaultStore {
@@ -50,13 +54,11 @@ impl InMemoryKeyVaultStore {
         Self::default()
     }
 
-    /// Acquire the compound-mutation gate and recover poisoned state
-    /// fail-closed (a poisoned lock never panics).
-    fn lock_state(&self) -> Result<RwLockWriteGuard<'_, MemoryState>> {
-        let _gate = self
-            .write_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    /// Acquire the exclusive state guard for a compound read-modify-write
+    /// critical section. The `RwLock` write guard alone makes each method body
+    /// atomic (no lock is ever held across an `.await`); poisoned locks are
+    /// recovered fail-closed so a poisoned lock never panics.
+    fn lock_state(&self) -> Result<std::sync::RwLockWriteGuard<'_, MemoryState>> {
         self.state
             .write()
             .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))
@@ -66,13 +68,12 @@ impl InMemoryKeyVaultStore {
 impl KeyVaultStore for InMemoryKeyVaultStore {
     async fn put_resource(&self, resource: &OpaqueResource) -> Result<OpaqueResource> {
         let mut state = self.lock_state()?;
-        let epoch_stale = state
-            .wkek_epochs
-            .get(&resource.workspace_id)
-            .is_some_and(|epoch| epoch_is_stale(epoch.status));
-        if epoch_stale {
-            return Err(crate::store::wkek_epoch_stale());
-        }
+        // Fail closed unless the workspace has a current, non-stale WKEK epoch
+        // (identical rule to the PostgreSQL backend via `gate_workspace_epoch`).
+        crate::store::gate_workspace_epoch(
+            state.wkek_epochs.get(&resource.workspace_id).copied(),
+            None,
+        )?;
         let key = (resource.workspace_id.clone(), resource.resource_id.clone());
         state.resources.insert(key, resource.clone());
         Ok(resource.clone())
@@ -99,9 +100,25 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         input: &BlobFreshnessCommitmentInput,
     ) -> Result<BlobFreshnessCommitment> {
         let mut state = self.lock_state()?;
+        // Fail closed when the workspace has no current epoch, mirroring the
+        // PostgreSQL backend (no epoch row -> WKEK_EPOCH_STALE).
+        crate::store::gate_workspace_epoch(
+            state.wkek_epochs.get(&input.workspace_id).copied(),
+            None,
+        )?;
         let key = (input.workspace_id.clone(), input.resource_id.clone());
         let stored = state.resources.get(&key);
-        let commitment = check_blob_commitment(input, stored, false)?;
+        // `check_blob_commitment` also enforces the staleness rule via the
+        // shared predicate; the gate above guarantees `epoch_stale` is false
+        // only when a current epoch exists.
+        let epoch_stale = state
+            .wkek_epochs
+            .get(&input.workspace_id)
+            .is_some_and(|epoch| epoch_is_stale(epoch.status));
+        let commitment = check_blob_commitment(input, stored, epoch_stale)?;
+        // Fail closed: the CAS only updates an EXISTING resource row (the
+        // shared check already returned NOT_FOUND when absent), so this
+        // `if let` can never silently drop a write.
         if let Some(resource) = state.resources.get_mut(&key) {
             resource.revision = commitment.revision;
             resource.head_blob_sha256 = Some(commitment.blob_sha256);
@@ -175,13 +192,13 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
 
     async fn put_wrapped_key_envelope(&self, envelope: &WrappedKeyEnvelope) -> Result<()> {
         let mut state = self.lock_state()?;
-        let epoch_stale = state
-            .wkek_epochs
-            .get(&envelope.workspace_id)
-            .is_some_and(|epoch| epoch_is_stale(epoch.status));
-        if epoch_stale {
-            return Err(crate::store::wkek_epoch_stale());
-        }
+        // Fail closed when the workspace has NO current epoch (never key-rotated)
+        // and reject envelopes addressed to a superseded epoch with a distinct
+        // typed error — identical rule to the PostgreSQL backend.
+        crate::store::gate_workspace_epoch(
+            state.wkek_epochs.get(&envelope.workspace_id).copied(),
+            Some(envelope.epoch),
+        )?;
         let key = (
             envelope.workspace_id.clone(),
             envelope.epoch,

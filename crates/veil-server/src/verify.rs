@@ -9,7 +9,6 @@
 //! Ed25519 verification are delegated to `veil_crypto::signing` (which uses
 //! `ed25519_dalek::VerifyingKey::verify_strict` internally).
 
-use ed25519_dalek::VerifyingKey;
 use veil_crypto::signing::{SignedStatement, WorkspaceAuthorityStatement};
 
 use crate::error::{ErrorCode, ServerError};
@@ -36,12 +35,10 @@ pub fn verify_workspace_authority_statement(
     raw: &[u8],
     expected_signer_pk: &[u8; 32],
 ) -> Result<WorkspaceAuthorityStatement, ServerError> {
-    let verifying_key =
-        VerifyingKey::from_bytes(expected_signer_pk).map_err(|_| verification_failed())?;
     let signed: SignedStatement<WorkspaceAuthorityStatement> =
         SignedStatement::decode(raw).map_err(|_| verification_failed())?;
     signed
-        .verify(&verifying_key)
+        .verify(expected_signer_pk)
         .map_err(|_| verification_failed())?;
     Ok(signed.statement)
 }
@@ -50,8 +47,8 @@ pub fn verify_workspace_authority_statement(
 mod tests {
     use super::verify_workspace_authority_statement;
     use crate::error::{ErrorCode, ServerError};
-    use ed25519_dalek::SigningKey;
     use veil_core::WorkspaceId;
+    use veil_crypto::signing::SigningKey;
     use veil_crypto::signing::{
         CanonicalStatement, SignedStatement, WorkspaceAuthorityStatement, WorkspaceMember,
         WorkspaceRole,

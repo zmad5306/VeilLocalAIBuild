@@ -32,13 +32,39 @@ use crate::types::{
 /// Map a SQLx error to the typed, SQLSTATE-safe [`ServerError`].
 ///
 /// Only the PostgreSQL SQLSTATE class is inspected; raw SQL text, query
-/// parameters, and connection strings are never propagated.
+/// parameters, and connection strings are never propagated. Unique violations
+/// (`23505`) are normalized to [`ErrorCode::CommitmentConflict`] so a logical
+/// CAS race yields the identical typed code on both backends; callers that need
+/// the generic [`ErrorCode::Conflict`] (duplicate epoch creation) map it
+/// explicitly at the store boundary.
 fn map_sqlx(err: sqlx::Error) -> ServerError {
     let code = err
         .as_database_error()
-        .and_then(|db_err| db_err.code().map(|c| ErrorCode::from_sqlstate(&c)))
+        .and_then(|db_err| {
+            db_err.code().map(|c| {
+                if c == "23505" {
+                    ErrorCode::CommitmentConflict
+                } else {
+                    ErrorCode::from_sqlstate(&c)
+                }
+            })
+        })
         .unwrap_or(ErrorCode::Internal);
     ServerError::new(code)
+}
+
+/// Map a SQLx migration error to a typed, SQLSTATE-safe [`ServerError`].
+fn map_migrate(err: sqlx::migrate::MigrateError) -> ServerError {
+    match err {
+        sqlx::migrate::MigrateError::Execute(inner)
+        | sqlx::migrate::MigrateError::ExecuteMigration(inner, _) => map_sqlx(inner),
+        _ => ServerError::new(ErrorCode::Internal),
+    }
+}
+
+/// Convert a `u64` to a non-negative DB `i64`.
+fn i64_try(value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| crate::store::invalid_input())
 }
 
 /// PostgreSQL [`KeyVaultStore`] backend.
@@ -60,6 +86,10 @@ impl PostgresKeyVaultStore {
             .connect(database_url)
             .await
             .map_err(map_sqlx)?;
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .map_err(map_migrate)?;
         Ok(Self { pool })
     }
 
@@ -77,9 +107,11 @@ impl PostgresKeyVaultStore {
 }
 
 /// Lock the workspace's current WKEK epoch row (L4) with `FOR UPDATE`,
-/// returning whether the epoch is stale. Missing epochs are treated as stale
-/// for mutation gating (fail closed).
-async fn lock_epoch_stale(tx: &mut Transaction<'_, Postgres>, workspace_id: &str) -> Result<bool> {
+/// returning `Some((epoch, status))` when one exists.
+async fn lock_current_epoch(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+) -> Result<Option<(u64, WkekEpochStatus)>> {
     let row: Option<(i64, String)> = sqlx::query_as(
         "SELECT epoch, wkek_epoch_status FROM workspace_wkek_epochs \
          WHERE workspace_id = $1 ORDER BY epoch DESC LIMIT 1 FOR UPDATE",
@@ -89,9 +121,18 @@ async fn lock_epoch_stale(tx: &mut Transaction<'_, Postgres>, workspace_id: &str
     .await
     .map_err(map_sqlx)?;
     match row {
-        Some((_, status)) => Ok(epoch_is_stale(status_from_db(&status)?)),
-        None => Ok(true),
+        Some((epoch, status)) => Ok(Some((u64_try(epoch)?, status_from_db(&status)?))),
+        None => Ok(None),
     }
+}
+
+/// Lock the workspace's current WKEK epoch row (L4) with `FOR UPDATE`,
+/// returning whether an existing epoch is stale/retired. Workspaces with no
+/// epoch row yet are not stale (matching [`crate::InMemoryKeyVaultStore`]).
+async fn lock_epoch_stale(tx: &mut Transaction<'_, Postgres>, workspace_id: &str) -> Result<bool> {
+    Ok(lock_current_epoch(tx, workspace_id)
+        .await?
+        .is_some_and(|(_, status)| epoch_is_stale(status)))
 }
 
 /// Map the DB status string to the typed enum.
@@ -99,7 +140,6 @@ fn status_from_db(status: &str) -> Result<WkekEpochStatus> {
     match status {
         "ACTIVE" => Ok(WkekEpochStatus::Active),
         "STALE" => Ok(WkekEpochStatus::Stale),
-        "RETIRED" => Ok(WkekEpochStatus::Retired),
         _ => Err(ServerError::new(ErrorCode::Internal)),
     }
 }
@@ -136,8 +176,8 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         )
         .bind(resource.workspace_id.as_str())
         .bind(resource.resource_id.as_str())
-        .bind(resource.head_blob_sha256.as_ref())
-        .bind(resource.revision as i64)
+        .bind(resource.head_blob_sha256.as_ref().map(|h| &h[..]))
+        .bind(i64_try(resource.revision)?)
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx)?;
@@ -198,18 +238,19 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         };
         let stored = stored?;
         let commitment = check_blob_commitment(input, Some(&stored), epoch_stale)?;
-        let updated: i64 = sqlx::query_scalar(
+        let updated = sqlx::query(
             "UPDATE opaque_resources SET head_blob_sha256 = $3, revision = $4, updated_at = now() \
              WHERE workspace_id = $1 AND resource_id = $2 AND revision = $5",
         )
         .bind(input.workspace_id.as_str())
         .bind(input.resource_id.as_str())
-        .bind(commitment.blob_sha256)
-        .bind(commitment.revision as i64)
-        .bind(input.expected_revision as i64)
-        .fetch_one(&mut *tx)
+        .bind(&commitment.blob_sha256[..])
+        .bind(i64_try(commitment.revision)?)
+        .bind(i64_try(input.expected_revision)?)
+        .execute(&mut *tx)
         .await
-        .map_err(map_sqlx)?;
+        .map_err(map_sqlx)?
+        .rows_affected();
         if updated != 1 {
             return Err(crate::store::commitment_conflict());
         }
@@ -252,33 +293,30 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
     async fn rotate_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let row: Option<(i64,)> = sqlx::query_as(
-            "WITH current AS ( \
-                 SELECT epoch FROM workspace_wkek_epochs \
-                 WHERE workspace_id = $1 ORDER BY epoch DESC LIMIT 1 FOR UPDATE \
-             ) \
-             UPDATE workspace_wkek_epochs SET wkek_epoch_status = 'RETIRED', retired_at = now() \
-             WHERE workspace_id = $1 \
-               AND wkek_epoch_status = 'ACTIVE' AND epoch = (SELECT epoch FROM current) \
-             RETURNING epoch",
-        )
-        .bind(workspace_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        let current = match row {
-            Some((epoch,)) => u64_try(epoch)?,
-            None => return Err(crate::store::not_found()),
-        };
+        let (current, status) = lock_current_epoch(&mut tx, workspace_id.as_str())
+            .await?
+            .ok_or_else(crate::store::not_found)?;
+        if epoch_is_stale(status) {
+            return Err(crate::store::wkek_epoch_stale());
+        }
         let next_epoch = current
             .checked_add(1)
             .ok_or_else(crate::store::invalid_input)?;
+        sqlx::query(
+            "UPDATE workspace_wkek_epochs SET wkek_epoch_status = 'STALE', retired_at = now() \
+             WHERE workspace_id = $1 AND epoch = $2",
+        )
+        .bind(workspace_id.as_str())
+        .bind(i64_try(current)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         sqlx::query(
             "INSERT INTO workspace_wkek_epochs (workspace_id, epoch, wkek_epoch_status) \
              VALUES ($1, $2, 'ACTIVE')",
         )
         .bind(workspace_id.as_str())
-        .bind(next_epoch as i64)
+        .bind(i64_try(next_epoch)?)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
@@ -291,21 +329,21 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
     async fn mark_wkek_epoch_stale(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let row: Option<(i64,)> = sqlx::query_as(
+        let (epoch, status) = lock_current_epoch(&mut tx, workspace_id.as_str())
+            .await?
+            .ok_or_else(crate::store::not_found)?;
+        if epoch_is_stale(status) {
+            return Err(crate::store::wkek_epoch_stale());
+        }
+        sqlx::query(
             "UPDATE workspace_wkek_epochs SET wkek_epoch_status = 'STALE' \
-             WHERE workspace_id = $1 AND wkek_epoch_status = 'ACTIVE' \
-               AND epoch = (SELECT epoch FROM workspace_wkek_epochs \
-                            WHERE workspace_id = $1 ORDER BY epoch DESC LIMIT 1 FOR UPDATE) \
-             RETURNING epoch",
+             WHERE workspace_id = $1 AND epoch = $2",
         )
         .bind(workspace_id.as_str())
-        .fetch_optional(&mut *tx)
+        .bind(i64_try(epoch)?)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        let epoch = match row {
-            Some((epoch,)) => u64_try(epoch)?,
-            None => return Err(crate::store::wkek_epoch_stale()),
-        };
         tx.commit().await.map_err(map_sqlx)?;
         Ok(WkekEpoch {
             epoch,
@@ -315,7 +353,11 @@ impl KeyVaultStore for PostgresKeyVaultStore {
 
     async fn put_wrapped_key_envelope(&self, envelope: &WrappedKeyEnvelope) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let epoch_stale = lock_epoch_stale(&mut tx, envelope.workspace_id.as_str()).await?;
+        let epoch_stale = lock_current_epoch(&mut tx, envelope.workspace_id.as_str())
+            .await?
+            .is_some_and(|(current_epoch, status)| {
+                epoch_is_stale(status) || current_epoch != envelope.epoch
+            });
         if epoch_stale {
             return Err(crate::store::wkek_epoch_stale());
         }
@@ -326,7 +368,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
              SET envelope_bytes = EXCLUDED.envelope_bytes",
         )
         .bind(envelope.workspace_id.as_str())
-        .bind(envelope.epoch as i64)
+        .bind(i64_try(envelope.epoch)?)
         .bind(&envelope.device_id[..])
         .bind(&envelope.envelope_bytes[..])
         .execute(&mut *tx)
@@ -347,7 +389,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
              WHERE workspace_id = $1 AND epoch = $2 AND device_id = $3",
         )
         .bind(workspace_id.as_str())
-        .bind(epoch as i64)
+        .bind(i64_try(epoch)?)
         .bind(&device_id[..])
         .fetch_optional(&self.pool)
         .await
@@ -384,7 +426,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
              SET statement_bytes = EXCLUDED.statement_bytes",
         )
         .bind(record.workspace_id.as_str())
-        .bind(seq as i64)
+        .bind(i64_try(seq)?)
         .bind(&raw[..])
         .execute(&mut *tx)
         .await

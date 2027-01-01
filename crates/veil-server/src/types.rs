@@ -23,8 +23,6 @@ pub enum WkekEpochStatus {
     /// A device revocation or verified-survivor change flipped the epoch to
     /// stale; mutations must wait for a rotation wrapping `WKEK(v+1)`.
     Stale,
-    /// Epoch was superseded by a newer rotation.
-    Retired,
 }
 
 /// A WKEK epoch row: the epoch number plus its lifecycle status.
@@ -120,7 +118,6 @@ mod tests {
     #[test]
     fn wkek_epoch_status_variants_are_distinct() {
         assert_ne!(WkekEpochStatus::Active, WkekEpochStatus::Stale);
-        assert_ne!(WkekEpochStatus::Stale, WkekEpochStatus::Retired);
         let epoch = WkekEpoch {
             epoch: 7,
             status: WkekEpochStatus::Active,

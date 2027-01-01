@@ -178,7 +178,7 @@ pub trait KeyVaultStore: Send + Sync {
     ) -> impl std::future::Future<Output = Result<WkekEpoch>> + Send;
 
     /// Rotate the workspace WKEK to `WKEK(v+1)`; the previous epoch becomes
-    /// `RETIRED` and the new epoch starts `ACTIVE`. Only permitted while the
+    /// `STALE` and the new epoch starts `ACTIVE`. Only permitted while the
     /// current epoch is `ACTIVE`.
     ///
     /// # Errors
@@ -267,5 +267,39 @@ pub trait KeyVaultStore: Send + Sync {
 /// Map the current epoch status for staleness gating.
 #[must_use]
 pub fn epoch_is_stale(status: WkekEpochStatus) -> bool {
-    matches!(status, WkekEpochStatus::Stale | WkekEpochStatus::Retired)
+    matches!(status, WkekEpochStatus::Stale)
+}
+
+/// Gate a workspace mutation on the workspace's current WKEK epoch, enforcing
+/// the IDENTICAL fail-closed rule on every backend:
+///
+/// - a workspace with **no** current epoch has never been key-rotated, so any
+///   mutation is rejected with [`ErrorCode::WkekEpochStale`] (fail closed —
+///   key material is never stored against an unversioned epoch);
+/// - a stale epoch is rejected with [`ErrorCode::WkekEpochStale`];
+/// - an envelope addressed to an epoch other than the current one is rejected
+///   with [`ErrorCode::InvalidInput`] (a distinct typed error, not an
+///   overloading of the staleness code).
+///
+/// # Errors
+///
+/// Typed [`ServerError`] with one of the codes documented above.
+pub fn gate_workspace_epoch(
+    current_epoch: Option<WkekEpoch>,
+    envelope_epoch: Option<u64>,
+) -> Result<()> {
+    match current_epoch {
+        None => Err(wkek_epoch_stale()),
+        Some(epoch) => {
+            if epoch_is_stale(epoch.status) {
+                return Err(wkek_epoch_stale());
+            }
+            if let Some(envelope_epoch) = envelope_epoch {
+                if envelope_epoch != epoch.epoch {
+                    return Err(invalid_input());
+                }
+            }
+            Ok(())
+        }
+    }
 }
