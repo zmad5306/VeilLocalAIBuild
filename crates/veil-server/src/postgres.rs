@@ -22,14 +22,14 @@ use veil_core::{ResourceId, WorkspaceId};
 
 use crate::error::{ErrorCode, Result, ServerError};
 use crate::store::{
-    check_authority_statement, check_blob_commitment, epoch_is_stale, gate_workspace_epoch,
-    KeyVaultStore,
+    check_authority_transition, check_blob_commitment, epoch_is_stale, gate_workspace_epoch,
+    verify_authority_statement_input, KeyVaultStore,
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
     OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochStatus, WrappedKeyEnvelope,
 };
-use crate::verify::{decode_authority_seq, verify_wkek_epoch_commitment};
+use crate::verify::verify_wkek_epoch_commitment;
 
 /// Dedicated non-zero advisory-lock domain seed for workspace authority
 /// governance serialization (`pg_advisory_xact_lock(hashtextextended(workspace_id, seed))`).
@@ -465,17 +465,17 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         expected_signer_pk: &[u8; 32],
     ) -> Result<AuthorityStatementRecord> {
         // Strict Ed25519 verification + workspace binding + seq/genesis
-        // validation runs BEFORE opening the transaction or taking any advisory
-        // / row lock, so untrusted/forged bytes can never hold DB locks
-        // (pre-verification lock-contention DoS). The already-decoded seq is
-        // bound directly below — no second decode of the raw bytes.
-        let raw = check_authority_statement(
+        // validation runs EXACTLY ONCE, BEFORE opening the transaction or
+        // taking any advisory / row lock, so untrusted/forged bytes can never
+        // hold DB locks (pre-verification lock-contention DoS). The decoded
+        // seq is bound directly below — zero crypto and zero re-decode of the
+        // raw bytes under DB locks.
+        let statement = verify_authority_statement_input(
             &record.raw_bytes,
             expected_signer_pk,
             record.workspace_id.clone(),
-            None,
         )?;
-        let seq = decode_authority_seq(&raw)?;
+        let seq = statement.authority_seq;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         // L4 first: serialize concurrent governance mutations for this workspace
         // even before any workspace_wkek_state or authority row exists (prevents
@@ -496,12 +496,11 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .await
         .map_err(map_sqlx)?;
         if let Some((bytes,)) = current.as_ref() {
-            // Re-check the monotonic sequence and genesis immutability against
-            // the ALREADY-verified stored row inside the critical section.
-            crate::store::check_authority_statement(
-                &record.raw_bytes,
-                expected_signer_pk,
-                record.workspace_id.clone(),
+            // Enforce monotonicity + genesis immutability against the LIVE
+            // stored row inside the critical section (single canonical decode,
+            // zero Ed25519 crypto under DB locks).
+            check_authority_transition(
+                &statement,
                 Some(&AuthorityStatementRecord {
                     workspace_id: record.workspace_id.clone(),
                     raw_bytes: bytes.clone(),
@@ -517,7 +516,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         )
         .bind(record.workspace_id.as_str())
         .bind(i64_try(seq)?)
-        .bind(&raw[..])
+        .bind(&record.raw_bytes[..])
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?
@@ -528,7 +527,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         tx.commit().await.map_err(map_sqlx)?;
         Ok(AuthorityStatementRecord {
             workspace_id: record.workspace_id.clone(),
-            raw_bytes: raw,
+            raw_bytes: record.raw_bytes.clone(),
         })
     }
 

@@ -12,7 +12,8 @@ use veil_core::{ResourceId, WorkspaceId};
 
 use crate::error::{ErrorCode, Result};
 use crate::store::{
-    check_authority_statement, check_blob_commitment, epoch_is_stale, KeyVaultStore,
+    check_authority_transition, check_blob_commitment, epoch_is_stale,
+    verify_authority_statement_input, KeyVaultStore,
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
@@ -230,6 +231,10 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         epoch: u64,
         device_id: &[u8; 32],
     ) -> Result<WrappedKeyEnvelope> {
+        // Fail closed on the DB column domain identically to the PostgreSQL
+        // backend (`i64_try(epoch)`): an epoch > i64::MAX can never exist in a
+        // BIGINT column, so both backends return INVALID_INPUT.
+        crate::store::i64_bound(epoch)?;
         let state = self
             .state
             .read()
@@ -250,29 +255,28 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         // validation runs BEFORE the exclusive RwLock guard is acquired, so
         // untrusted/forged bytes can never hold the write lock (pre-verification
         // lock-contention DoS). Identical ordering to the PostgreSQL backend,
-        // which verifies before `pool.begin()` / advisory locks.
-        let current = {
-            let state = self
-                .state
-                .read()
-                .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
-            state
-                .authority_statements
-                .get(&record.workspace_id)
-                .cloned()
-        };
-        let raw = check_authority_statement(
+        // which verifies before `pool.begin()` / advisory locks. This is the
+        // ONLY strict-verification point: no second decode of the raw bytes
+        // happens under the lock.
+        let statement = verify_authority_statement_input(
             &record.raw_bytes,
             expected_signer_pk,
             record.workspace_id.clone(),
-            current.as_ref(),
         )?;
         let mut state = self.lock_state()?;
+        // Enforce monotonicity + genesis immutability against the LIVE stored
+        // statement under the exclusive guard — never against a stale
+        // read-lock snapshot (TOCTOU governance-rollback race). No lock is
+        // ever held across an `.await`.
+        check_authority_transition(
+            &statement,
+            state.authority_statements.get(&record.workspace_id),
+        )?;
         state.authority_statements.insert(
             record.workspace_id.clone(),
             AuthorityStatementRecord {
                 workspace_id: record.workspace_id.clone(),
-                raw_bytes: raw,
+                raw_bytes: record.raw_bytes.clone(),
             },
         );
         let stored = state

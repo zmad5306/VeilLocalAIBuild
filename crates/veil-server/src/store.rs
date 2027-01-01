@@ -136,14 +136,12 @@ pub fn validate_initial_resource(resource: &OpaqueResource) -> Result<()> {
     Ok(())
 }
 
-/// Validate a `WorkspaceAuthorityStatement` against the expected signer key and
-/// return the exact canonical bytes to persist.
-///
-/// Governance is strictly monotonic: a statement whose `authority_seq` does not
-/// exceed the currently stored statement's `authority_seq` is rejected with
-/// [`ErrorCode::Conflict`] (no rollback, no duplicate replay), and the
-/// statement's `genesis_wk_version` must remain immutable once a statement has
-/// been stored for the workspace.
+/// Statically verify a `WorkspaceAuthorityStatement` input BEFORE any lock is
+/// acquired (stateless, no stored state involved): strict Ed25519 signature
+/// verification, workspace binding, and the DB column-domain / positive-sequence
+/// invariants. This is the ONLY place strict crypto runs for
+/// `put_authority_statement` on both backends — it must be called exactly once,
+/// strictly before any `RwLock` write guard, DB transaction, or advisory lock.
 ///
 /// # Errors
 ///
@@ -153,15 +151,13 @@ pub fn validate_initial_resource(resource: &OpaqueResource) -> Result<()> {
 /// - [`ErrorCode::InvalidInput`] when the statement targets a different
 ///   workspace than the one being mutated, when `authority_seq` overflows the
 ///   DB `i64` domain, or when `genesis_wk_version < 1`.
-/// - [`ErrorCode::Conflict`] when `authority_seq` is `< 1`, does not strictly
-///   exceed the stored statement's sequence, or when `genesis_wk_version`
-///   differs from the stored statement's genesis version.
-pub fn check_authority_statement(
+/// - [`ErrorCode::Conflict`] when `authority_seq < 1`.
+pub fn verify_authority_statement_input(
     raw: &[u8],
     expected_signer_pk: &[u8; 32],
     workspace_id: WorkspaceId,
-    current: Option<&AuthorityStatementRecord>,
-) -> Result<Vec<u8>> {
+) -> Result<WorkspaceAuthorityStatement> {
+    // Strict Ed25519 verification via the shared canonical decoder.
     let statement = verify_workspace_authority_statement(raw, expected_signer_pk)?;
     if statement.workspace_id != workspace_id {
         return Err(invalid_input());
@@ -170,59 +166,53 @@ pub fn check_authority_statement(
     // u64 > i64::MAX authority_seq can never be stored in a BIGINT column,
     // and both backends must reject it identically.
     i64_bound(statement.authority_seq)?;
+    if statement.authority_seq < 1 {
+        return Err(ServerError::new(ErrorCode::Conflict));
+    }
     if statement.genesis_wk_version < 1 {
         return Err(invalid_input());
     }
-    if statement.authority_seq < 1 {
-        return Err(crate::error::ServerError::new(ErrorCode::Conflict));
-    }
+    Ok(statement)
+}
+
+/// Enforce the governance transition invariants of an ALREADY-verified
+/// [`WorkspaceAuthorityStatement`] against the LIVE stored statement, under the
+/// backend's write lock / DB transaction: `authority_seq` must strictly increase
+/// (no rollback, no duplicate replay) and `genesis_wk_version` is immutable once
+/// a statement exists for the workspace.
+///
+/// The stored `current` record is decoded EXACTLY ONCE (through the canonical
+/// [`crate::verify::decode_authority_seq`] decoder) — zero crypto and zero
+/// re-verification of `current` bytes happens here.
+///
+/// # Errors
+///
+/// - [`ErrorCode::Conflict`] when the statement does not strictly exceed the
+///   stored `authority_seq`, or when `genesis_wk_version` differs from the
+///   stored statement's genesis version.
+/// - [`ErrorCode::VerificationFailed`] when the stored record's canonical
+///   bytes are malformed (must never happen for already-verified state).
+pub fn check_authority_transition(
+    statement: &WorkspaceAuthorityStatement,
+    current: Option<&AuthorityStatementRecord>,
+) -> Result<()> {
     if let Some(current) = current {
-        let current_seq = decode_authority_seq(&current.raw_bytes)?;
-        if statement.authority_seq <= current_seq {
-            return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+        // Single canonical decode of the stored record (no signature check —
+        // the stored bytes were strictly verified before persistence).
+        let current_signed: SignedStatement<WorkspaceAuthorityStatement> =
+            SignedStatement::decode(&current.raw_bytes)
+                .map_err(|_| ServerError::new(ErrorCode::VerificationFailed))?;
+        let current_statement = &current_signed.statement;
+        if statement.authority_seq <= current_statement.authority_seq {
+            return Err(ServerError::new(ErrorCode::Conflict));
         }
         // Genesis immutability: once a workspace has a verified authority
         // statement, its `genesis_wk_version` can never change.
-        let current_genesis = decode_genesis_wk_version(&current.raw_bytes)?;
-        if statement.genesis_wk_version != current_genesis {
-            return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+        if statement.genesis_wk_version != current_statement.genesis_wk_version {
+            return Err(ServerError::new(ErrorCode::Conflict));
         }
     }
-    Ok(raw.to_vec())
-}
-
-/// Decode a canonical signed `WorkspaceAuthorityStatement` WITHOUT verifying its
-/// signature (framing/structure only) to read its `authority_seq`.
-///
-/// This is used solely to inspect the monotonic governance sequence of an
-/// ALREADY-verified stored statement; callers must never persist bytes accepted
-/// by this helper without strict signature verification.
-///
-/// # Errors
-///
-/// Returns [`ErrorCode::VerificationFailed`] for malformed, truncated,
-/// trailing-byte, or non-canonical statements.
-fn decode_authority_seq(raw: &[u8]) -> Result<u64> {
-    let signed: SignedStatement<WorkspaceAuthorityStatement> = SignedStatement::decode(raw)
-        .map_err(|_| ServerError::new(ErrorCode::VerificationFailed))?;
-    Ok(signed.statement.authority_seq)
-}
-
-/// Decode a canonical signed `WorkspaceAuthorityStatement` WITHOUT verifying its
-/// signature (framing/structure only) to read its `genesis_wk_version`.
-///
-/// This is used solely to enforce genesis immutability against an
-/// ALREADY-verified stored statement; callers must never persist bytes accepted
-/// by this helper without strict signature verification.
-///
-/// # Errors
-///
-/// Returns [`ErrorCode::VerificationFailed`] for malformed, truncated,
-/// trailing-byte, or non-canonical statements.
-fn decode_genesis_wk_version(raw: &[u8]) -> Result<u64> {
-    let signed: SignedStatement<WorkspaceAuthorityStatement> = SignedStatement::decode(raw)
-        .map_err(|_| ServerError::new(ErrorCode::VerificationFailed))?;
-    Ok(signed.statement.genesis_wk_version)
+    Ok(())
 }
 
 /// Driver-agnostic KeyVault store contract with full behavioral parity across

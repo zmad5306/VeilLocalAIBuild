@@ -574,6 +574,15 @@ async fn conf_wrapped_key_envelope_round_trip<S: KeyVaultStore + Send + Sync + '
         missing.err().map(ServerError::code) == Some(ErrorCode::NotFound),
         "missing envelope must fail with NOT_FOUND",
     )?;
+    // i64 column-domain parity: an epoch > i64::MAX can never exist in a
+    // BIGINT column, so BOTH backends must reject it with INVALID_INPUT.
+    let overflow_epoch = store
+        .get_wrapped_key_envelope(workspace.clone(), i64::MAX as u64 + 1, &[5u8; 32])
+        .await;
+    check(
+        overflow_epoch.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+        "epoch > i64::MAX must fail with INVALID_INPUT on both backends",
+    )?;
     Ok(())
 }
 
@@ -1341,6 +1350,187 @@ async fn conf_concurrent_rotate_no_race<S: KeyVaultStore + Send + Sync + 'static
     Ok(())
 }
 
+/// Concurrent `put_authority_statement` writers must never roll back governance:
+/// every accepted write is strictly monotonic, duplicate sequences resolve to
+/// exactly one winner (losers fail with `CONFLICT`), and the final stored
+/// `authority_seq` equals the highest accepted sequence. A competing initial
+/// statement with a different `genesis_wk_version` fails closed with
+/// `CONFLICT` — never a silent overwrite.
+async fn conf_concurrent_put_authority_statement<S: KeyVaultStore + Send + Sync + 'static>(
+    store: S,
+) -> TestResult {
+    let workspace = workspace_id()?;
+    let signing_key = test_signing_key();
+    let pk = signing_key.verifying_key().to_bytes();
+    let workers = 8u64;
+
+    // Phase 1: race N concurrent writers submitting distinct authority_seq
+    // values (1..=N) for one workspace.
+    let store = std::sync::Arc::new(store);
+    let mut handles = Vec::with_capacity(workers as usize);
+    for seq in 1..=workers {
+        let store = std::sync::Arc::clone(&store);
+        let workspace = workspace.clone();
+        let raw = signed_authority_bytes(&signing_key, &workspace, seq)?;
+        handles.push(tokio::spawn(async move {
+            let result = store
+                .put_authority_statement(
+                    &AuthorityStatementRecord {
+                        workspace_id: workspace.clone(),
+                        raw_bytes: raw,
+                    },
+                    &pk,
+                )
+                .await;
+            (seq, result)
+        }));
+    }
+    let mut accepted: Vec<u64> = Vec::with_capacity(workers as usize);
+    let mut conflicts = 0usize;
+    for handle in handles {
+        let (seq, result) = handle.await?;
+        match result {
+            Ok(stored) => {
+                check(
+                    stored.workspace_id == workspace,
+                    "accepted statement must target the raced workspace",
+                )?;
+                accepted.push(seq);
+            }
+            Err(err) => {
+                check(
+                    err.code() == ErrorCode::Conflict,
+                    "losing concurrent writers must fail with CONFLICT",
+                )?;
+                conflicts += 1;
+            }
+        }
+    }
+    accepted.sort_unstable();
+    check(
+        accepted.len() + conflicts == workers as usize,
+        "every concurrent writer must resolve to exactly one outcome",
+    )?;
+    check(
+        accepted.windows(2).all(|pair| pair[0] < pair[1]),
+        "accepted authority_seq values must be strictly monotonic",
+    )?;
+    let final_record = store.get_authority_statement(workspace.clone()).await?;
+    let final_seq = veil_server::verify::decode_authority_seq(&final_record.raw_bytes)?;
+    check(
+        Some(final_seq) == accepted.last().copied(),
+        "final stored authority_seq must equal the highest accepted sequence",
+    )?;
+
+    // Phase 2: two concurrent INITIAL submissions carrying different
+    // genesis_wk_version values on a fresh workspace: exactly one wins, the
+    // other fails closed with CONFLICT — never a silent overwrite.
+    let fresh = workspace_id()?;
+    let raw_g1 = signed_authority_bytes_with_genesis(&signing_key, &fresh, 1, 1)?;
+    let raw_g2 = signed_authority_bytes_with_genesis(&signing_key, &fresh, 1, 2)?;
+    let mut handles = Vec::with_capacity(2);
+    for raw in [raw_g1, raw_g2] {
+        let store = std::sync::Arc::clone(&store);
+        let fresh = fresh.clone();
+        handles.push(tokio::spawn(async move {
+            store
+                .put_authority_statement(
+                    &AuthorityStatementRecord {
+                        workspace_id: fresh,
+                        raw_bytes: raw,
+                    },
+                    &pk,
+                )
+                .await
+        }));
+    }
+    let mut winners = 0usize;
+    let mut losers = 0usize;
+    for handle in handles {
+        match handle.await? {
+            Ok(_) => winners += 1,
+            Err(err) => {
+                check(
+                    err.code() == ErrorCode::Conflict,
+                    "losing genesis-contending writer must fail with CONFLICT",
+                )?;
+                losers += 1;
+            }
+        }
+    }
+    check(
+        winners == 1 && losers == 1,
+        "exactly one genesis writer must win",
+    )?;
+
+    // Phase 3: N concurrent writers submitting the SAME authority_seq on a
+    // fresh workspace resolve to exactly one winner; every loser fails closed
+    // with CONFLICT (duplicate-seq replay must never silently overwrite).
+    let dup_ws = workspace_id()?;
+    let dup_seq = 42u64;
+    let dup_raw = signed_authority_bytes(&signing_key, &dup_ws, dup_seq)?;
+    let dup_store = std::sync::Arc::new(store);
+    let mut handles = Vec::with_capacity(workers as usize);
+    for _ in 0..workers {
+        let dup_store = std::sync::Arc::clone(&dup_store);
+        let dup_ws = dup_ws.clone();
+        let raw = dup_raw.clone();
+        handles.push(tokio::spawn(async move {
+            dup_store
+                .put_authority_statement(
+                    &AuthorityStatementRecord {
+                        workspace_id: dup_ws,
+                        raw_bytes: raw,
+                    },
+                    &pk,
+                )
+                .await
+        }));
+    }
+    let mut dup_winners = 0usize;
+    let mut dup_losers = 0usize;
+    for handle in handles {
+        match handle.await? {
+            Ok(_) => dup_winners += 1,
+            Err(err) => {
+                check(
+                    err.code() == ErrorCode::Conflict,
+                    "duplicate-seq losers must fail with CONFLICT",
+                )?;
+                dup_losers += 1;
+            }
+        }
+    }
+    check(
+        dup_winners == 1 && dup_losers == workers as usize - 1,
+        "exactly one duplicate-seq writer must win",
+    )?;
+    let dup_final = dup_store.get_authority_statement(dup_ws.clone()).await?;
+    let dup_final_seq = veil_server::verify::decode_authority_seq(&dup_final.raw_bytes)?;
+    check(
+        dup_final_seq == dup_seq,
+        "final stored authority_seq must equal the single raced sequence",
+    )?;
+
+    // Genesis immutability: a later seq with a DIFFERENT genesis_wk_version
+    // must still fail closed even sequentially.
+    let tamper = signed_authority_bytes_with_genesis(&signing_key, &fresh, 2, 5)?;
+    let tampered = dup_store
+        .put_authority_statement(
+            &AuthorityStatementRecord {
+                workspace_id: fresh,
+                raw_bytes: tamper,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        tampered.err().map(ServerError::code) == Some(ErrorCode::Conflict),
+        "genesis_wk_version must remain immutable once a statement exists",
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Backend factories & test entry points
 // ---------------------------------------------------------------------------
@@ -1480,6 +1670,16 @@ fn conf_concurrent_rotate_no_race_entry() -> TestResult {
     run_dual(
         |store: InMemoryKeyVaultStore| Box::pin(conf_concurrent_rotate_no_race(store)),
         |store: PostgresKeyVaultStore| Box::pin(conf_concurrent_rotate_no_race(store)),
+    )
+}
+
+/// Concurrent `put_authority_statement` governance race: monotonic seq,
+/// exactly-one winner for duplicate/genesis contention, immutable genesis.
+#[test]
+fn conf_concurrent_put_authority_statement_entry() -> TestResult {
+    run_dual(
+        |store: InMemoryKeyVaultStore| Box::pin(conf_concurrent_put_authority_statement(store)),
+        |store: PostgresKeyVaultStore| Box::pin(conf_concurrent_put_authority_statement(store)),
     )
 }
 
