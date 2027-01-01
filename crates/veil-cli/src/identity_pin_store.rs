@@ -472,11 +472,22 @@ mod tests {
                 let path = path.clone();
                 std::thread::spawn(move || {
                     // Zero timeout: contention must fail closed, never reset.
+                    // Tolerate only the expected zero-timeout lock contention
+                    // (CliError::Io(AlreadyExists)); any other error fails.
                     let result =
                         IdentityPinStore::with_limits(&path, 64, std::time::Duration::ZERO);
                     if let Ok(store) = result {
                         assert_eq!(store.pinned_count().unwrap(), 1);
                         assert!(store.pin(&user("alice")).unwrap().is_some());
+                    } else {
+                        assert!(
+                            matches!(
+                                &result,
+                                Err(CliError::Io(err))
+                                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                            ),
+                            "unexpected error from zero-timeout open: {result:?}"
+                        );
                     }
                 })
             })

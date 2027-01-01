@@ -1108,6 +1108,15 @@ mod tests {
                     if let Ok(store) = result {
                         assert_eq!(store.pinned_workspace_count().unwrap(), 1);
                         assert!(store.workspace_pin(&ws("w1")).unwrap().is_some());
+                    } else {
+                        assert!(
+                            matches!(
+                                &result,
+                                Err(CliError::Io(err))
+                                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                            ),
+                            "unexpected error from zero-timeout open: {result:?}"
+                        );
                     }
                 })
             })

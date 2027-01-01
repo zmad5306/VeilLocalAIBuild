@@ -462,6 +462,9 @@ impl GateFixture {
             resource_id: &self.resource_id,
             roster,
             rotator: self.sign_rotator_roster(1, 1)?,
+            owner_root_key: &self.owner_root_key,
+            owner_user_id: &self.user_id,
+            writer_user_id: &self.user_id,
             signer_root_key: &self.owner_root_key,
             rotator_root_key: &self.rotator_root_vk,
             authority,
@@ -1551,6 +1554,594 @@ fn zero_knowledge_error_surface_and_pin_files_leak_no_secrets() -> TestResult {
     check(
         err.source().is_none(),
         "verification error must have no sensitive source",
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Shared team document tests (Issue #63): the document writer is a DISTINCT
+// identity from the workspace Owner, so the gate must verify the writer roster
+// against the writer's OWN root key while the authority statement is verified
+// strictly against the Owner's distinct root key.
+// ---------------------------------------------------------------------------
+
+/// Build a shared-team [`GateInputs`]: the roster is signed by the writer's
+/// own root key (`writer_root_signer`) and declares `writer_user_id`; the
+/// authority statement is signed by the Owner's distinct root key and carries
+/// the writer with `writer_role`. The caller overrides the identity/root-key
+/// fields on the returned inputs.
+// Clippy's `too_many_arguments` is not warranted here: this helper mirrors the
+// 11-field `GateInputs` struct one-for-one, and bundling the fields into a
+// tuple would obscure the fixture wiring.
+#[allow(clippy::too_many_arguments)]
+fn shared_team_inputs<'a>(
+    fx: &'a GateFixture,
+    writer_user: &'a UserId,
+    writer_device: DeviceId,
+    writer_root_signer: &'a SigningKey,
+    writer_root_vk: &'a VerifyingKey,
+    authority: SignedStatement<WorkspaceAuthorityStatement>,
+    wkek_epoch: SignedStatement<WkekEpochCommitment>,
+    freshness: SignedStatement<BlobFreshnessCommitment>,
+    sealed_blob: &'a [u8],
+    owner_user_id: &'a UserId,
+    owner_root_key: &'a VerifyingKey,
+) -> TestResult<GateInputs<'a>> {
+    let roster = fx.sign_roster_as(
+        writer_root_signer,
+        writer_user.clone(),
+        1,
+        1,
+        vec![
+            fx.device_record_with_dpk(writer_device, *writer_root_vk, DeviceStatus::Active),
+            fx.device_record_with_dpk(
+                device_id("device-rotator")?,
+                fx.rotator_signer.verifying_key(),
+                DeviceStatus::Active,
+            ),
+        ],
+    )?;
+    let rotator = fx.sign_rotator_roster(1, 1)?;
+    Ok(GateInputs {
+        workspace_id: &fx.workspace_id,
+        resource_id: &fx.resource_id,
+        roster,
+        rotator,
+        owner_root_key,
+        owner_user_id,
+        writer_user_id: writer_user,
+        signer_root_key: writer_root_vk,
+        rotator_root_key: &fx.rotator_root_vk,
+        authority,
+        wkek_epoch,
+        freshness,
+        sealed_blob,
+        pre_revocation_document: false,
+        historical_roster: None,
+    })
+}
+
+/// Authority statement whose members are exactly: the Owner identity as
+/// `WorkspaceRole::Owner`, the writer identity as `writer_role`, and the
+/// rotator user as `WorkspaceRole::Admin`.
+fn sign_shared_authority(
+    fx: &GateFixture,
+    owner_user: &UserId,
+    writer_user: &UserId,
+    writer_role: WorkspaceRole,
+    signer: &SigningKey,
+    authority_seq: u64,
+    genesis_wk_version: u64,
+) -> TestResult<SignedStatement<WorkspaceAuthorityStatement>> {
+    SignedStatement::sign(
+        signer,
+        WorkspaceAuthorityStatement {
+            workspace_id: fx.workspace_id.clone(),
+            authority_seq,
+            genesis_wk_version,
+            members: vec![
+                WorkspaceMember {
+                    user_id: owner_user.clone(),
+                    role: WorkspaceRole::Owner,
+                },
+                WorkspaceMember {
+                    user_id: writer_user.clone(),
+                    role: writer_role,
+                },
+                WorkspaceMember {
+                    user_id: fx.rotator_user_id.clone(),
+                    role: WorkspaceRole::Admin,
+                },
+            ],
+        },
+    )
+    .map_err(|e| fail(format!("sign shared authority: {e}")))
+}
+
+/// Freshness commitment signed by the writer's OWN device key and declaring
+/// `signer_user` as the signer identity.
+fn sign_shared_freshness(
+    fx: &GateFixture,
+    writer_signer: &SigningKey,
+    signer_user: UserId,
+    signer_device: DeviceId,
+    blob_sha256: [u8; 32],
+    prev_blob_sha256: [u8; 32],
+) -> TestResult<SignedStatement<BlobFreshnessCommitment>> {
+    SignedStatement::sign(
+        writer_signer,
+        BlobFreshnessCommitment {
+            workspace_id: fx.workspace_id.clone(),
+            resource_id: fx.resource_id.clone(),
+            revision: 1,
+            key_version: 1,
+            opaque_blob_id: fx.blob_id.clone(),
+            blob_sha256,
+            prev_blob_sha256,
+            authority_seq: 1,
+            signer_user_id: signer_user,
+            signer_root_generation: 1,
+            signer_roster_seq: 1,
+            signer_device_id: signer_device,
+        },
+    )
+    .map_err(|e| fail(format!("sign shared freshness: {e}")))
+}
+
+#[test]
+fn shared_team_admin_and_editor_writer_open_end_to_end_with_distinct_owner_key() -> TestResult {
+    let fx = GateFixture::new("shared-team-writers")?;
+    let counter = CountingDecryptor::new();
+    let real = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
+
+    // The workspace Owner is a SEPARATE identity from the writer: a distinct
+    // user id and a distinct root signing key.
+    let owner_user = user_id("owner-user")?;
+    let owner_root_signer = signing_key(0x60);
+    let owner_root_vk = owner_root_signer.verifying_key();
+    check(
+        owner_root_vk != fx.owner_root_key,
+        "test setup: owner root key must differ from fixture default",
+    )?;
+
+    for (writer_name, writer_role) in [
+        ("writer-admin", WorkspaceRole::Admin),
+        ("writer-editor", WorkspaceRole::Editor),
+    ] {
+        let writer_user = user_id(writer_name)?;
+        let writer_root_signer = signing_key(if writer_role == WorkspaceRole::Admin {
+            0x61
+        } else {
+            0x62
+        });
+        let writer_root_vk = writer_root_signer.verifying_key();
+        let writer_device = device_id(&format!("device-{writer_name}"))?;
+
+        let authority = sign_shared_authority(
+            &fx,
+            &owner_user,
+            &writer_user,
+            writer_role,
+            &owner_root_signer,
+            1,
+            1,
+        )?;
+        let epoch = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+        let freshness = sign_shared_freshness(
+            &fx,
+            &writer_root_signer,
+            writer_user.clone(),
+            writer_device.clone(),
+            fx.blob_sha256,
+            [0u8; 32],
+        )?;
+        let inputs = shared_team_inputs(
+            &fx,
+            &writer_user,
+            writer_device.clone(),
+            &writer_root_signer,
+            &writer_root_vk,
+            authority,
+            epoch,
+            freshness,
+            &fx.sealed_blob,
+            &owner_user,
+            &owner_root_vk,
+        )?;
+        let (_, pt) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &real)
+            .map_err(|e| fail(format!("shared-team {writer_name} open: {e}")))?;
+        check(
+            pt.as_slice() == fx.plaintext.as_slice(),
+            "shared-team plaintext mismatch",
+        )?;
+
+        // The OWNER root key — not the writer's — is bound as the workspace's
+        // pinned `owner_rpk_u`.
+        let ws_pin = fx
+            .workspace_store
+            .workspace_pin(&fx.workspace_id)
+            .map_err(|e| fail(format!("{e}")))?
+            .ok_or_else(|| fail("workspace pin missing"))?;
+        let pinned_owner_hex = ws_pin
+            .owner_rpk_u
+            .as_deref()
+            .ok_or_else(|| fail("owner_rpk_u missing"))?;
+        let pinned_owner =
+            hex::decode(pinned_owner_hex.as_bytes()).map_err(|_| fail("owner rpk hex"))?;
+        check(
+            pinned_owner == owner_root_vk.as_bytes(),
+            "workspace owner_rpk_u must bind the OWNER root key",
+        )?;
+
+        // Distinct user pins: the Owner identity carries the Owner root key and
+        // the writer identity carries the writer's own root key.
+        let owner_pin = fx
+            .identity_store
+            .pin(&owner_user)
+            .map_err(|e| fail(format!("{e}")))?
+            .ok_or_else(|| fail("owner pin missing"))?;
+        check(
+            owner_pin.rpk_u.as_slice() == owner_root_vk.as_bytes(),
+            "owner identity pin must carry the owner root key",
+        )?;
+        let writer_pin = fx
+            .identity_store
+            .pin(&writer_user)
+            .map_err(|e| fail(format!("{e}")))?
+            .ok_or_else(|| fail("writer pin missing"))?;
+        check(
+            writer_pin.rpk_u.as_slice() == writer_root_signer.verifying_key().as_bytes(),
+            "writer identity pin must carry the writer root key",
+        )?;
+    }
+
+    check(
+        counter.calls() == 0,
+        "counting decryptor invoked unexpectedly",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn shared_team_viewer_and_non_member_writer_fail_closed_before_decryption() -> TestResult {
+    let fx = GateFixture::new("shared-team-role")?;
+    let counter = CountingDecryptor::new();
+
+    let owner_user = user_id("owner-user")?;
+    let owner_root_signer = signing_key(0x60);
+    let owner_root_vk = owner_root_signer.verifying_key();
+
+    // Viewer-role writer: rejected with writer-role-forbidden.
+    let viewer_user = user_id("writer-viewer")?;
+    let viewer_signer = signing_key(0x63);
+    let viewer_root_vk = viewer_signer.verifying_key();
+    let viewer_device = device_id("device-writer-viewer")?;
+    let authority = sign_shared_authority(
+        &fx,
+        &owner_user,
+        &viewer_user,
+        WorkspaceRole::Viewer,
+        &owner_root_signer,
+        1,
+        1,
+    )?;
+    let epoch = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let freshness = sign_shared_freshness(
+        &fx,
+        &viewer_signer,
+        viewer_user.clone(),
+        viewer_device.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+    )?;
+    let inputs = shared_team_inputs(
+        &fx,
+        &viewer_user,
+        viewer_device.clone(),
+        &viewer_signer,
+        &viewer_root_vk,
+        authority,
+        epoch,
+        freshness,
+        &fx.sealed_blob,
+        &owner_user,
+        &owner_root_vk,
+    )?;
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected viewer rejection"))?;
+    check(
+        err == CliError::verification_failed("writer-role-forbidden"),
+        "expected writer-role-forbidden for a Viewer writer",
+    )?;
+    check(counter.calls() == 0, "decryptor called for viewer writer")?;
+
+    // Non-member writer: rejected with writer-absent.
+    let outsider_user = user_id("writer-outsider")?;
+    let outsider_signer = signing_key(0x64);
+    let outsider_root_vk = outsider_signer.verifying_key();
+    let outsider_device = device_id("device-writer-outsider")?;
+    // The outsider is NOT in the membership: the authority lists the
+    // Owner, the rotator, and an unrelated Editor member.
+    let authority = SignedStatement::sign(
+        &owner_root_signer,
+        WorkspaceAuthorityStatement {
+            workspace_id: fx.workspace_id.clone(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            members: vec![
+                WorkspaceMember {
+                    user_id: owner_user.clone(),
+                    role: WorkspaceRole::Owner,
+                },
+                WorkspaceMember {
+                    user_id: user_id("writer-editor-other")?,
+                    role: WorkspaceRole::Editor,
+                },
+                WorkspaceMember {
+                    user_id: fx.rotator_user_id.clone(),
+                    role: WorkspaceRole::Admin,
+                },
+            ],
+        },
+    )
+    .map_err(|e| fail(format!("sign authority: {e}")))?;
+    let epoch = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let freshness = sign_shared_freshness(
+        &fx,
+        &outsider_signer,
+        outsider_user.clone(),
+        outsider_device.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+    )?;
+    let inputs = shared_team_inputs(
+        &fx,
+        &outsider_user,
+        outsider_device.clone(),
+        &outsider_signer,
+        &outsider_root_vk,
+        authority,
+        epoch,
+        freshness,
+        &fx.sealed_blob,
+        &owner_user,
+        &owner_root_vk,
+    )?;
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected non-member rejection"))?;
+    check(
+        err == CliError::verification_failed("writer-absent"),
+        "expected writer-absent for a non-member writer",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called for non-member writer",
+    )?;
+
+    // No store may have been mutated by the rejected attempts.
+    check(
+        fx.identity_store
+            .pin(&outsider_user)
+            .map_err(|e| fail(format!("{e}")))?
+            .is_none(),
+        "identity store mutated on rejected writer",
+    )?;
+    check(
+        fx.workspace_store
+            .workspace_pin(&fx.workspace_id)
+            .map_err(|e| fail(format!("{e}")))?
+            .is_none(),
+        "workspace store mutated on rejected writer",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn shared_team_forged_or_swapped_owner_root_key_fails_closed() -> TestResult {
+    let fx = GateFixture::new("shared-team-forged-owner")?;
+    let counter = CountingDecryptor::new();
+
+    let owner_user = user_id("owner-user")?;
+    let owner_root_signer = signing_key(0x60);
+    let owner_root_vk = owner_root_signer.verifying_key();
+    let writer_user = user_id("writer-admin")?;
+    let writer_root_signer = signing_key(0x61);
+    let writer_root_vk = writer_root_signer.verifying_key();
+    let writer_device = device_id("device-writer-admin")?;
+
+    // 1. Forged initial owner_root_key: the caller supplies an attacker root
+    // key as the Owner root key while the authority statement is signed by the
+    // genuine Owner key — the authority signature never verifies.
+    let attacker_root_signer = signing_key(0x70);
+    let attacker_root_vk = attacker_root_signer.verifying_key();
+    let authority = sign_shared_authority(
+        &fx,
+        &owner_user,
+        &writer_user,
+        WorkspaceRole::Admin,
+        &owner_root_signer,
+        1,
+        1,
+    )?;
+    let epoch = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let freshness = sign_shared_freshness(
+        &fx,
+        &writer_root_signer,
+        writer_user.clone(),
+        writer_device.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+    )?;
+    let inputs = shared_team_inputs(
+        &fx,
+        &writer_user,
+        writer_device.clone(),
+        &writer_root_signer,
+        &writer_root_vk,
+        authority,
+        epoch,
+        freshness,
+        &fx.sealed_blob,
+        &owner_user,
+        &attacker_root_vk,
+    )?;
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected forged owner root key rejection"))?;
+    check(
+        err == CliError::verification_failed("invalid-signature"),
+        "forged initial owner_root_key must fail closed",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called on forged initial owner root key",
+    )?;
+
+    // 2. Post-pin swapped owner_root_key: first open with the genuine Owner
+    // root key succeeds and binds it; a later open claiming a DIFFERENT Owner
+    // root key for the same workspace fails closed with PinRollbackDetected.
+    let authority = sign_shared_authority(
+        &fx,
+        &owner_user,
+        &writer_user,
+        WorkspaceRole::Admin,
+        &owner_root_signer,
+        1,
+        1,
+    )?;
+    let epoch = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let freshness = sign_shared_freshness(
+        &fx,
+        &writer_root_signer,
+        writer_user.clone(),
+        writer_device.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+    )?;
+    let real = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
+    let inputs = shared_team_inputs(
+        &fx,
+        &writer_user,
+        writer_device.clone(),
+        &writer_root_signer,
+        &writer_root_vk,
+        authority,
+        epoch,
+        freshness,
+        &fx.sealed_blob,
+        &owner_user,
+        &owner_root_vk,
+    )?;
+    let (_, pt) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &real)
+        .map_err(|e| fail(format!("first shared-team open: {e}")))?;
+    check(
+        pt.as_slice() == fx.plaintext.as_slice(),
+        "first shared-team plaintext mismatch",
+    )?;
+
+    // The attacker now presents a swapped Owner root key (and a matching
+    // attacker-signed authority statement) for the same pinned workspace.
+    let attacker_authority = sign_shared_authority(
+        &fx,
+        &owner_user,
+        &writer_user,
+        WorkspaceRole::Admin,
+        &attacker_root_signer,
+        1,
+        1,
+    )?;
+    let epoch = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let freshness = sign_shared_freshness(
+        &fx,
+        &writer_root_signer,
+        writer_user.clone(),
+        writer_device.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+    )?;
+    let inputs = shared_team_inputs(
+        &fx,
+        &writer_user,
+        writer_device.clone(),
+        &writer_root_signer,
+        &writer_root_vk,
+        attacker_authority,
+        epoch,
+        freshness,
+        &fx.sealed_blob,
+        &owner_user,
+        &attacker_root_vk,
+    )?;
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected swapped owner root key rejection"))?;
+    check(
+        err == CliError::PinRollbackDetected,
+        "swapped owner_root_key must fail with PinRollbackDetected",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called on swapped owner root key",
+    )?;
+
+    // 3. Non-Owner owner_user_id: the supplied Owner identity does not hold
+    // WorkspaceRole::Owner in the verified authority statement.
+    let impostor_owner = user_id("impostor-owner")?;
+    let authority = sign_shared_authority(
+        &fx,
+        &owner_user,
+        &writer_user,
+        WorkspaceRole::Admin,
+        &owner_root_signer,
+        1,
+        1,
+    )?;
+    let epoch = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let freshness = sign_shared_freshness(
+        &fx,
+        &writer_root_signer,
+        writer_user.clone(),
+        writer_device.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+    )?;
+    let inputs = shared_team_inputs(
+        &fx,
+        &writer_user,
+        writer_device.clone(),
+        &writer_root_signer,
+        &writer_root_vk,
+        authority,
+        epoch,
+        freshness,
+        &fx.sealed_blob,
+        &impostor_owner,
+        &owner_root_vk,
+    )?;
+    let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
+        .err()
+        .ok_or_else(|| fail("expected non-owner owner_user_id rejection"))?;
+    check(
+        err == CliError::verification_failed("owner-absent"),
+        "non-Owner owner_user_id must fail closed",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor called on non-Owner owner_user_id",
+    )?;
+
+    // The genuine Owner identity pin must still carry the genuine Owner root
+    // key (never overwritten by the failed attempts).
+    let owner_pin = fx
+        .identity_store
+        .pin(&owner_user)
+        .map_err(|e| fail(format!("{e}")))?
+        .ok_or_else(|| fail("owner pin missing"))?;
+    check(
+        owner_pin.rpk_u.as_slice() == owner_root_vk.as_bytes(),
+        "owner identity pin must remain the genuine Owner root key",
     )?;
     Ok(())
 }
