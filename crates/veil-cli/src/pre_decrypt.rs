@@ -41,7 +41,7 @@ use veil_crypto::signing::{
 use veil_crypto::CryptoError;
 
 use crate::error::{CliError, Result};
-use crate::identity_pin_store::IdentityPinStore;
+use crate::identity_pin_store::{IdentityPinStore, IdentityUpdate};
 use crate::workspace_state_store::WorkspaceStateStore;
 
 /// Fully verified, gate-approved material for one document open.
@@ -631,19 +631,108 @@ pub fn verify_before_decrypt(
     // workspace/epoch monotonicity, freshness chaining, and blob SHA-256.
     let approval = verify_statement_chain(workspace_store, inputs)?;
 
-    // Step 7 (post-verification): pre-check the identity cap BEFORE any store
-    // mutation, then advance and persist workspace + resource pins in ONE
-    // atomic locked transaction (single lock acquisition, single validation
-    // pass, single persist), then advance the identity pins. The identity-cap
-    // pre-check runs first so a cap failure can never leave a mutated
-    // workspace store behind. The workspace's `owner_rpk_u` binding is the
-    // OWNER root key — never the writer's `signer_root_key`.
-    identity_store.can_fit_new_users(&[
-        inputs.owner_user_id,
-        inputs.writer_user_id,
-        &inputs.rotator.statement.user_id,
-    ])?;
-    workspace_store.verify_and_advance_workspace_and_resource(
+    // Step 7 (post-verification): TWO-PHASE COMMIT under ONE fixed lock
+    // ordering (identity pin file lock -> workspace state file lock). The
+    // previous sequence — a standalone `can_fit_new_users()` pre-check, then
+    // `verify_and_advance_workspace_and_resource()`, then two sequential
+    // `verify_and_advance()` calls — reloaded and re-locked the pin files on
+    // every call, leaving a TOCTOU window between the cap pre-check and the
+    // identity write and a partial-commit window (mutated workspace store on
+    // disk when a later identity write failed). Here BOTH stores are loaded
+    // once and validated ENTIRELY in memory before either file is persisted:
+    //
+    //   1. acquire the identity lock, then the workspace lock (fixed order);
+    //   2. load both pin files once;
+    //   3. validate the workspace advance and the identity batch fully in
+    //      memory — any failure (cap exhaustion, rpk mismatch, rollback)
+    //      returns BEFORE any file is touched, so neither store mutates;
+    //   4. persist the identity file AT MOST ONCE, then the workspace file
+    //      AT MOST ONCE; if the second persist fails with an I/O error the
+    //      identity file is restored to its prior bytes, so no partial commit
+    //      is ever observable.
+    //
+    // The workspace's `owner_rpk_u` binding is the OWNER root key — never the
+    // writer's `signer_root_key`.
+    let persist_workspace =
+        |file: &crate::workspace_state_store::WorkspaceStateFile| -> Result<()> {
+            workspace_store.persist(file)
+        };
+    commit_step_7(
+        identity_store,
+        workspace_store,
+        inputs,
+        rpk_u,
+        owner_rpk,
+        &approval,
+        &persist_workspace,
+    )?;
+    Ok(approval)
+}
+
+/// Step 7's two-phase commit, extracted so the workspace persist step is
+/// injectable crate-internally (tests drive a failing closure while the
+/// production gate passes a closure that persists the workspace state file).
+///
+/// Lock ordering is fixed: identity pin file lock -> workspace state file
+/// lock. Both files are loaded once and validated ENTIRELY in memory before
+/// either file is persisted; if the workspace persist fails, the identity
+/// file is restored to its prior bytes so no partial commit is observable.
+fn commit_step_7(
+    identity_store: &IdentityPinStore,
+    workspace_store: &WorkspaceStateStore,
+    inputs: &GateInputs<'_>,
+    rpk_u: &[u8],
+    owner_rpk: &[u8],
+    approval: &GateApproval,
+    persist_workspace: &dyn Fn(&crate::workspace_state_store::WorkspaceStateFile) -> Result<()>,
+) -> Result<()> {
+    let identity_lock = crate::pin_file::PinFileLock::acquire(
+        identity_store.path(),
+        identity_store.lock_timeout(),
+    )?;
+    let workspace_lock = crate::pin_file::PinFileLock::acquire(
+        workspace_store.path(),
+        workspace_store.lock_timeout(),
+    )?;
+
+    // ONE load of each pin file for the whole transaction.
+    let prior_identity_file = identity_store.load()?;
+    let mut identity_file = prior_identity_file.clone();
+    let mut workspace_file = workspace_store.load()?;
+
+    // Build the identity update batch. The writer and rotator entries are
+    // coalesced by max counters inside `validate_batch_in_memory`, so a
+    // dual-role caller (writer_user_id == rotator.statement.user_id) never
+    // observes a false PinRollbackDetected. The Owner is TOFU-pinned ONLY
+    // when it is a distinct identity from both writer and rotator; its
+    // IdentityPin counters are NEVER derived from the writer's roster
+    // statement.
+    let rotator_user = &inputs.rotator.statement.user_id;
+    let mut updates: Vec<IdentityUpdate<'_>> = Vec::with_capacity(3);
+    updates.push(IdentityUpdate::Advance {
+        user: inputs.writer_user_id,
+        rpk_u,
+        root_generation: inputs.roster.statement.root_generation,
+        roster_seq: inputs.roster.statement.roster_seq,
+    });
+    updates.push(IdentityUpdate::Advance {
+        user: rotator_user,
+        rpk_u: inputs.rotator_root_key.as_bytes(),
+        root_generation: inputs.rotator.statement.root_generation,
+        roster_seq: inputs.rotator.statement.roster_seq,
+    });
+    if inputs.owner_user_id != inputs.writer_user_id && inputs.owner_user_id != rotator_user {
+        updates.push(IdentityUpdate::PinIfAbsent {
+            user: inputs.owner_user_id,
+            rpk_u: owner_rpk,
+        });
+    }
+
+    // Full in-memory validation of BOTH stores — zero disk mutation on any
+    // failure (cap exhaustion, rpk mismatch, rollback, corrupt file).
+    identity_store.validate_batch_in_memory(&mut identity_file, &updates)?;
+    workspace_store.advance_in_memory(
+        &mut workspace_file,
         inputs.workspace_id,
         inputs.resource_id,
         approval.authority_seq,
@@ -656,32 +745,21 @@ pub fn verify_before_decrypt(
         inputs.freshness.statement.key_version,
         Some(&inputs.freshness.statement.prev_blob_sha256),
     )?;
-    identity_store.verify_and_advance(
-        inputs.writer_user_id,
-        rpk_u,
-        inputs.roster.statement.root_generation,
-        inputs.roster.statement.roster_seq,
-    )?;
-    identity_store.verify_and_advance(
-        &inputs.rotator.statement.user_id,
-        inputs.rotator_root_key.as_bytes(),
-        inputs.rotator.statement.root_generation,
-        inputs.rotator.statement.roster_seq,
-    )?;
-    // Pin the Owner identity TOFU-style ONLY when the Owner is a distinct
-    // identity from both the writer and the rotator; otherwise the
-    // writer/rotator pin already carries the same root key. Crucially, the
-    // Owner's IdentityPin counters are NEVER derived from the writer's roster
-    // statement: `pin_root_key_if_absent` binds the Owner's root key with
-    // zeroed counters when absent and constant-time verifies when present, so
-    // a distinct Owner can never be locked out by cross-writer sequence
-    // numbers and no partial cross-store mutation window exists.
-    if inputs.owner_user_id != inputs.writer_user_id
-        && inputs.owner_user_id != &inputs.rotator.statement.user_id
-    {
-        identity_store.pin_root_key_if_absent(inputs.owner_user_id, owner_rpk)?;
+
+    // Phase 2: persist the identity file AT MOST ONCE, then invoke the
+    // workspace persist step AT MOST ONCE. A failed workspace persist
+    // restores the identity file's prior bytes so no partial commit is
+    // observable.
+    identity_store.persist(&identity_file)?;
+    if let Err(err) = persist_workspace(&workspace_file) {
+        // Best-effort rollback of the first file; the original error is
+        // returned either way (fail-closed, zero-leak).
+        let _ = identity_store.restore_from_file(&prior_identity_file);
+        return Err(err);
     }
-    Ok(approval)
+    drop(workspace_lock);
+    drop(identity_lock);
+    Ok(())
 }
 
 /// Steps 2-6: statement signature verification, roster/revocation rules,
@@ -1208,7 +1286,6 @@ fn verify_signature<T: veil_crypto::signing::CanonicalStatement>(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1248,20 +1325,26 @@ mod tests {
         signing_key(seed).verifying_key()
     }
 
-    fn user(name: &str) -> UserId {
-        UserId::new(name).unwrap()
+    /// Map a [`veil_crypto::CryptoError`] into the typed [`CliError`] surface
+    /// so test bodies can propagate crypto failures with `?`.
+    fn crypto_err(err: veil_crypto::CryptoError) -> CliError {
+        super::map_crypto_err(err)
     }
 
-    fn workspace(name: &str) -> WorkspaceId {
-        WorkspaceId::new(name).unwrap()
+    fn user(name: &str) -> crate::error::Result<UserId> {
+        Ok(UserId::new(name)?)
     }
 
-    fn resource(name: &str) -> ResourceId {
-        ResourceId::new(name).unwrap()
+    fn workspace(name: &str) -> crate::error::Result<WorkspaceId> {
+        Ok(WorkspaceId::new(name)?)
     }
 
-    fn device(name: &str) -> DeviceId {
-        DeviceId::new(name).unwrap()
+    fn resource(name: &str) -> crate::error::Result<ResourceId> {
+        Ok(ResourceId::new(name)?)
+    }
+
+    fn device(name: &str) -> crate::error::Result<DeviceId> {
+        Ok(DeviceId::new(name)?)
     }
 
     struct Fixture {
@@ -1283,18 +1366,22 @@ mod tests {
         roster_seq: u64,
         authority_seq: u64,
         wk_version: u64,
+        /// Roster statement presented as the gate's `roster` input.
+        roster: SignedStatement<DeviceRosterStatement>,
+        /// Roster statement presented as the gate's `rotator` input.
+        rotator: SignedStatement<DeviceRosterStatement>,
     }
 
-    fn fixture(tag: &str) -> Fixture {
+    fn fixture(tag: &str) -> crate::error::Result<Fixture> {
         let identity_path = temp_path(tag);
         let workspace_path = temp_path(tag);
-        let identity_store = IdentityPinStore::open(&identity_path).unwrap();
-        let workspace_store = WorkspaceStateStore::open(&workspace_path).unwrap();
+        let identity_store = IdentityPinStore::open(&identity_path)?;
+        let workspace_store = WorkspaceStateStore::open(&workspace_path)?;
         let signer = signing_key(0x42);
         let signer_root_key = verifying_key(0x42);
-        let workspace_id = workspace("ws-alpha");
-        let resource_id = resource("res-alpha");
-        let signer_device = device("device-alpha");
+        let workspace_id = workspace("ws-alpha")?;
+        let resource_id = resource("res-alpha")?;
+        let signer_device = device("device-alpha")?;
         let dek = [0x7Eu8; DEK_LEN];
         let plaintext = b"top secret client matter".to_vec();
         let metadata = DocumentMetadata {
@@ -1312,20 +1399,28 @@ mod tests {
             &metadata,
             &plaintext,
         )
-        .unwrap();
+        .map_err(crypto_err)?;
         let blob_sha256 = {
             use sha2::Digest;
             sha2::Sha256::digest(&sealed_blob).into()
         };
-        Fixture {
+        let roster = signed_roster(
+            &signing_key(0x42),
+            &user("alice")?,
+            1,
+            1,
+            &signer_device,
+            &signer_root_key,
+        )?;
+        Ok(Fixture {
             identity_path,
             workspace_path,
             identity_store,
             workspace_store,
             signer,
             signer_root_key,
-            owner_user_id: user("alice"),
-            writer_user_id: user("alice"),
+            owner_user_id: user("alice")?,
+            writer_user_id: user("alice")?,
             workspace_id,
             resource_id,
             signer_device,
@@ -1336,10 +1431,42 @@ mod tests {
             roster_seq: 1,
             authority_seq: 1,
             wk_version: 1,
-        }
+            roster: roster.clone(),
+            rotator: roster,
+        })
     }
 
-    fn roster(fx: &Fixture, status: DeviceStatus) -> SignedStatement<DeviceRosterStatement> {
+    /// Sign a roster statement with an explicit signer key / user / counters.
+    fn signed_roster(
+        signer: &SigningKey,
+        user_id: &UserId,
+        root_generation: u64,
+        roster_seq: u64,
+        signer_device: &DeviceId,
+        signer_root_key: &VerifyingKey,
+    ) -> crate::error::Result<SignedStatement<DeviceRosterStatement>> {
+        SignedStatement::sign(
+            signer,
+            DeviceRosterStatement {
+                user_id: user_id.clone(),
+                root_generation,
+                roster_seq,
+                devices: vec![DeviceRecord {
+                    device_id: signer_device.clone(),
+                    x25519_pk: [0u8; 32],
+                    ml_kem_ek: [0u8; veil_crypto::kem_wrap::ML_KEM_768_EK_LEN],
+                    ed25519_dpk: signer_root_key.to_bytes(),
+                    status: DeviceStatus::Active,
+                }],
+            },
+        )
+        .map_err(crypto_err)
+    }
+
+    fn roster(
+        fx: &Fixture,
+        status: DeviceStatus,
+    ) -> crate::error::Result<SignedStatement<DeviceRosterStatement>> {
         roster_with_devices(
             fx,
             status,
@@ -1357,20 +1484,22 @@ mod tests {
         fx: &Fixture,
         _status: DeviceStatus,
         devices: Vec<DeviceRecord>,
-    ) -> SignedStatement<DeviceRosterStatement> {
+    ) -> crate::error::Result<SignedStatement<DeviceRosterStatement>> {
         SignedStatement::sign(
             &fx.signer,
             DeviceRosterStatement {
-                user_id: user("alice"),
+                user_id: user("alice")?,
                 root_generation: 1,
                 roster_seq: fx.roster_seq,
                 devices,
             },
         )
-        .unwrap()
+        .map_err(crypto_err)
     }
 
-    fn authority(fx: &Fixture) -> SignedStatement<WorkspaceAuthorityStatement> {
+    fn authority(
+        fx: &Fixture,
+    ) -> crate::error::Result<SignedStatement<WorkspaceAuthorityStatement>> {
         SignedStatement::sign(
             &fx.signer,
             WorkspaceAuthorityStatement {
@@ -1378,15 +1507,15 @@ mod tests {
                 authority_seq: fx.authority_seq,
                 genesis_wk_version: 1,
                 members: vec![WorkspaceMember {
-                    user_id: user("alice"),
+                    user_id: user("alice")?,
                     role: WorkspaceRole::Owner,
                 }],
             },
         )
-        .unwrap()
+        .map_err(crypto_err)
     }
 
-    fn epoch(fx: &Fixture) -> SignedStatement<WkekEpochCommitment> {
+    fn epoch(fx: &Fixture) -> crate::error::Result<SignedStatement<WkekEpochCommitment>> {
         SignedStatement::sign(
             &fx.signer,
             WkekEpochCommitment {
@@ -1397,74 +1526,63 @@ mod tests {
                 recipient_devices_hash: [0u8; 32],
             },
         )
-        .unwrap()
+        .map_err(crypto_err)
     }
 
-    fn freshness(fx: &Fixture) -> SignedStatement<veil_crypto::signing::BlobFreshnessCommitment> {
-        SignedStatement::sign(
-            &fx.signer,
-            veil_crypto::signing::BlobFreshnessCommitment {
-                workspace_id: fx.workspace_id.clone(),
-                resource_id: fx.resource_id.clone(),
-                revision: 1,
-                key_version: fx.wk_version,
-                opaque_blob_id: OpaqueBlobName::random().unwrap(),
-                blob_sha256: fx.blob_sha256,
-                prev_blob_sha256: [0u8; 32],
-                authority_seq: fx.authority_seq,
-                signer_user_id: user("alice"),
-                signer_root_generation: 1,
-                signer_roster_seq: fx.roster_seq,
-                signer_device_id: fx.signer_device.clone(),
-            },
-        )
-        .unwrap()
+    fn freshness(
+        fx: &Fixture,
+    ) -> crate::error::Result<SignedStatement<veil_crypto::signing::BlobFreshnessCommitment>> {
+        freshness_at_roster_seq(fx, fx.roster_seq)
     }
 
-    fn build_inputs(fx: &Fixture) -> GateInputs<'_> {
-        GateInputs {
+    fn build_inputs(fx: &Fixture) -> crate::error::Result<GateInputs<'_>> {
+        Ok(GateInputs {
             workspace_id: &fx.workspace_id,
             resource_id: &fx.resource_id,
-            roster: roster(fx, DeviceStatus::Active),
-            rotator: roster(fx, DeviceStatus::Active),
+            roster: fx.roster.clone(),
+            rotator: fx.rotator.clone(),
             owner_root_key: &fx.signer_root_key,
             owner_user_id: &fx.owner_user_id,
             writer_user_id: &fx.writer_user_id,
             signer_root_key: &fx.signer_root_key,
             rotator_root_key: &fx.signer_root_key,
-            authority: authority(fx),
-            wkek_epoch: epoch(fx),
-            freshness: freshness(fx),
+            authority: authority(fx)?,
+            wkek_epoch: epoch(fx)?,
+            freshness: freshness(fx)?,
             sealed_blob: &fx.sealed_blob,
             pre_revocation_document: false,
             historical_roster: None,
-        }
+        })
     }
 
     fn cleanup(fx: &Fixture) {
-        let _ = std::fs::remove_dir_all(fx.identity_path.parent().unwrap());
-        let _ = std::fs::remove_dir_all(fx.workspace_path.parent().unwrap());
+        if let Some(parent) = fx.identity_path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        if let Some(parent) = fx.workspace_path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 
     #[test]
-    fn happy_path_approves_and_opens_blob() {
-        let fx = fixture("happy");
-        let inputs = build_inputs(&fx);
-        let approval =
-            verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).unwrap();
+    fn happy_path_approves_and_opens_blob() -> crate::error::Result<()> {
+        let fx = fixture("happy")?;
+        let inputs = build_inputs(&fx)?;
+        let approval = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)?;
         assert_eq!(approval.workspace_id, fx.workspace_id);
         assert_eq!(approval.blob_sha256, fx.blob_sha256);
 
         let decryptor = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
-        let (_metadata, plaintext) = decryptor.open_blob(&fx.sealed_blob, &approval).unwrap();
+        let (_metadata, plaintext) = decryptor.open_blob(&fx.sealed_blob, &approval)?;
         assert_eq!(&*plaintext, fx.plaintext.as_slice());
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn tampered_blob_fails_before_decrypt() {
-        let fx = fixture("tamper");
-        let mut inputs = build_inputs(&fx);
+    fn tampered_blob_fails_before_decrypt() -> crate::error::Result<()> {
+        let fx = fixture("tamper")?;
+        let mut inputs = build_inputs(&fx)?;
         let mut tampered = fx.sealed_blob.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
@@ -1477,37 +1595,40 @@ mod tests {
         );
         assert_eq!(counting.calls(), 0);
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn forged_signature_fails_before_decrypt() {
-        let fx = fixture("forged");
-        let mut inputs = build_inputs(&fx);
+    fn forged_signature_fails_before_decrypt() -> crate::error::Result<()> {
+        let fx = fixture("forged")?;
+        let mut inputs = build_inputs(&fx)?;
         // Wrong verifying key: strict signature check must fail closed.
         let attacker_key = verifying_key(0x99);
         inputs.signer_root_key = &attacker_key;
         let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
         assert!(err.is_some());
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn pq_signature_on_ed25519_envelope_fails_closed() {
-        let fx = fixture("pq");
-        let mut inputs = build_inputs(&fx);
-        let mut roster = roster(&fx, DeviceStatus::Active);
+    fn pq_signature_on_ed25519_envelope_fails_closed() -> crate::error::Result<()> {
+        let fx = fixture("pq")?;
+        let mut inputs = build_inputs(&fx)?;
+        let mut roster = roster(&fx, DeviceStatus::Active)?;
         roster.signature.pq_signature = Some(vec![0u8; 8]);
         inputs.roster = roster;
         let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
         assert!(err.is_some());
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn revoked_signer_fails_closed_unless_pre_revocation() {
-        let fx = fixture("revoked");
-        let mut inputs = build_inputs(&fx);
-        inputs.roster = roster(&fx, DeviceStatus::Revoked);
+    fn revoked_signer_fails_closed_unless_pre_revocation() -> crate::error::Result<()> {
+        let fx = fixture("revoked")?;
+        let mut inputs = build_inputs(&fx)?;
+        inputs.roster = roster(&fx, DeviceStatus::Revoked)?;
         let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
         assert_eq!(err, Some(CliError::verification_failed("revoked-signer")));
 
@@ -1519,7 +1640,7 @@ mod tests {
         let historical = SignedStatement::sign(
             &fx.signer,
             DeviceRosterStatement {
-                user_id: user("alice"),
+                user_id: user("alice")?,
                 root_generation: 1,
                 roster_seq: 0,
                 devices: vec![DeviceRecord {
@@ -1531,15 +1652,15 @@ mod tests {
                 }],
             },
         )
-        .unwrap();
+        .map_err(crypto_err)?;
         inputs.historical_roster = Some(historical);
         // The freshness commitment must also claim the historical signer roster
         // state for the pre-revocation open to verify.
-        inputs.freshness = freshness_at_roster_seq(&fx, 0);
-        let approval =
-            verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).unwrap();
+        inputs.freshness = freshness_at_roster_seq(&fx, 0)?;
+        let approval = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)?;
         assert_eq!(approval.revision, 1);
         cleanup(&fx);
+        Ok(())
     }
 
     /// Freshness commitment signed by the fixture signer claiming the given
@@ -1547,7 +1668,7 @@ mod tests {
     fn freshness_at_roster_seq(
         fx: &Fixture,
         roster_seq: u64,
-    ) -> SignedStatement<veil_crypto::signing::BlobFreshnessCommitment> {
+    ) -> crate::error::Result<SignedStatement<veil_crypto::signing::BlobFreshnessCommitment>> {
         SignedStatement::sign(
             &fx.signer,
             veil_crypto::signing::BlobFreshnessCommitment {
@@ -1555,24 +1676,24 @@ mod tests {
                 resource_id: fx.resource_id.clone(),
                 revision: 1,
                 key_version: fx.wk_version,
-                opaque_blob_id: OpaqueBlobName::random().unwrap(),
+                opaque_blob_id: OpaqueBlobName::random().map_err(crypto_err)?,
                 blob_sha256: fx.blob_sha256,
                 prev_blob_sha256: [0u8; 32],
                 authority_seq: fx.authority_seq,
-                signer_user_id: user("alice"),
+                signer_user_id: user("alice")?,
                 signer_root_generation: 1,
                 signer_roster_seq: roster_seq,
                 signer_device_id: fx.signer_device.clone(),
             },
         )
-        .unwrap()
+        .map_err(crypto_err)
     }
 
     #[test]
-    fn missing_signer_device_fails_closed() {
-        let fx = fixture("missing-device");
-        let mut inputs = build_inputs(&fx);
-        let roster = roster_with_devices(&fx, DeviceStatus::Active, Vec::new());
+    fn missing_signer_device_fails_closed() -> crate::error::Result<()> {
+        let fx = fixture("missing-device")?;
+        let mut inputs = build_inputs(&fx)?;
+        let roster = roster_with_devices(&fx, DeviceStatus::Active, Vec::new())?;
         inputs.roster = roster;
         let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
         assert_eq!(
@@ -1580,15 +1701,16 @@ mod tests {
             Some(CliError::verification_failed("signer-device-absent"))
         );
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn blob_substitution_under_same_dek_fails_closed() {
-        let fx = fixture("substitution");
+    fn blob_substitution_under_same_dek_fails_closed() -> crate::error::Result<()> {
+        let fx = fixture("substitution")?;
         // A different resource's blob sealed under the same DEK: the freshness
         // commitment binds the expected resource, so substitution fails closed
         // before any decrypt.
-        let other_resource = resource("res-beta");
+        let other_resource = resource("res-beta")?;
         let metadata = DocumentMetadata {
             filename: "other.txt".to_owned(),
             mime_type: "text/plain".to_owned(),
@@ -1604,8 +1726,8 @@ mod tests {
             &metadata,
             b"replaced content",
         )
-        .unwrap();
-        let mut inputs = build_inputs(&fx);
+        .map_err(crypto_err)?;
+        let mut inputs = build_inputs(&fx)?;
         inputs.sealed_blob = &substituted;
         let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
         assert_eq!(
@@ -1613,53 +1735,56 @@ mod tests {
             Some(CliError::verification_failed("blob-sha256-mismatch"))
         );
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn authority_rollback_fails_closed() {
-        let mut fx = fixture("authority-rollback");
+    fn authority_rollback_fails_closed() -> crate::error::Result<()> {
+        let mut fx = fixture("authority-rollback")?;
         // First open pins authority_seq = 1.
-        let inputs = build_inputs(&fx);
-        verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).unwrap();
+        let inputs = build_inputs(&fx)?;
+        verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)?;
         // Server serves a rolled-back authority sequence. The gate must fail
         // closed before any decryptor invocation (the freshness chain check
         // fires first for the zeroed prev_blob_sha256 rollback; both are
         // fail-closed).
         fx.authority_seq = 0;
-        let inputs = build_inputs(&fx);
+        let inputs = build_inputs(&fx)?;
         let counting = CountingDecryptor::new();
         let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
         assert!(err.is_some());
         assert_eq!(counting.calls(), 0);
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn stale_wkek_epoch_version_fails_closed() {
-        let mut fx = fixture("stale-epoch");
-        let inputs = build_inputs(&fx);
-        verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).unwrap();
+    fn stale_wkek_epoch_version_fails_closed() -> crate::error::Result<()> {
+        let mut fx = fixture("stale-epoch")?;
+        let inputs = build_inputs(&fx)?;
+        verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)?;
         fx.wk_version = 0;
-        let inputs = build_inputs(&fx);
+        let inputs = build_inputs(&fx)?;
         let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
         assert!(err.is_some());
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn identity_root_swap_fails_closed() {
-        let fx = fixture("root-swap");
-        let inputs = build_inputs(&fx);
-        verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).unwrap();
+    fn identity_root_swap_fails_closed() -> crate::error::Result<()> {
+        let fx = fixture("root-swap")?;
+        let inputs = build_inputs(&fx)?;
+        verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)?;
         // A silent root-key swap: the roster statement is signed by a different
         // key, but the identity pin still holds the original root key. The gate
         // must fail closed without invoking any decryptor.
         let attacker = signing_key(0x33);
-        let mut inputs = build_inputs(&fx);
+        let mut inputs = build_inputs(&fx)?;
         let forged_roster = SignedStatement::sign(
             &attacker,
             DeviceRosterStatement {
-                user_id: user("alice"),
+                user_id: user("alice")?,
                 root_generation: 1,
                 roster_seq: fx.roster_seq,
                 devices: vec![DeviceRecord {
@@ -1671,19 +1796,21 @@ mod tests {
                 }],
             },
         )
-        .unwrap();
+        .map_err(crypto_err)?;
         inputs.roster = forged_roster;
         let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs).err();
         assert!(err.is_some());
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn real_manifest_decryptor_binds_context() {
-        let fx = fixture("manifest");
+    fn real_manifest_decryptor_binds_context() -> crate::error::Result<()> {
+        let fx = fixture("manifest")?;
         let wkek = [0xAAu8; 32];
         let ctx = ManifestContext::new(fx.workspace_id.clone(), 1, 1);
-        let folder_id = veil_crypto::workspace_manifest::FolderId::new("fld-root").unwrap();
+        let folder_id =
+            veil_crypto::workspace_manifest::FolderId::new("fld-root").map_err(crypto_err)?;
         let manifest = WorkspaceManifest {
             folders: vec![veil_crypto::workspace_manifest::FolderEntry {
                 id: folder_id.clone(),
@@ -1692,15 +1819,15 @@ mod tests {
             }],
             files: vec![veil_crypto::workspace_manifest::FileEntry {
                 resource_id: fx.resource_id.clone(),
-                opaque_blob_id: OpaqueBlobName::random().unwrap(),
+                opaque_blob_id: OpaqueBlobName::random().map_err(crypto_err)?,
                 folder_id: Some(folder_id),
                 path: veil_crypto::workspace_manifest::VirtualPath::parse("Contracts/nda.pdf")
-                    .unwrap(),
+                    .map_err(crypto_err)?,
                 attributes: std::collections::BTreeMap::new(),
             }],
         };
-        let sealed =
-            veil_crypto::workspace_manifest::seal_manifest(&wkek, &ctx, &manifest).unwrap();
+        let sealed = veil_crypto::workspace_manifest::seal_manifest(&wkek, &ctx, &manifest)
+            .map_err(crypto_err)?;
         let decryptor = RealManifestDecryptor::new(&fx.workspace_id, 1, 1, &wkek);
         let approval = GateApproval {
             workspace_id: fx.workspace_id.clone(),
@@ -1711,23 +1838,25 @@ mod tests {
             authority_seq: 1,
             blob_sha256: fx.blob_sha256,
             wkek_key_commitment: veil_crypto::signing::wkek_key_commitment(&[0xAAu8; 32]),
-            opaque_blob_id: OpaqueBlobName::random().unwrap(),
+            opaque_blob_id: OpaqueBlobName::random().map_err(crypto_err)?,
         };
         // Matching context returns real canonical plaintext bytes matching the original manifest.
-        let bytes = decryptor.open_manifest(&sealed, &approval).unwrap();
+        let bytes = decryptor.open_manifest(&sealed, &approval)?;
         assert!(!bytes.is_empty());
-        let decoded = veil_crypto::workspace_manifest::decode_manifest_bounded(&bytes).unwrap();
+        let decoded =
+            veil_crypto::workspace_manifest::decode_manifest_bounded(&bytes).map_err(crypto_err)?;
         assert_eq!(decoded, manifest);
         // Wrong manifest revision context fails closed.
         let wrong = RealManifestDecryptor::new(&fx.workspace_id, 1, 2, &wkek);
         assert!(wrong.open_manifest(&sealed, &approval).is_err());
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn fail_on_call_decryptor_never_invoked_on_gate_failure() {
-        let fx = fixture("fail-on-call");
-        let mut inputs = build_inputs(&fx);
+    fn fail_on_call_decryptor_never_invoked_on_gate_failure() -> crate::error::Result<()> {
+        let fx = fixture("fail-on-call")?;
+        let mut inputs = build_inputs(&fx)?;
         let mut tampered = fx.sealed_blob.clone();
         tampered[0] ^= 0xFF;
         inputs.sealed_blob = &tampered;
@@ -1746,16 +1875,17 @@ mod tests {
             authority_seq: 1,
             blob_sha256: fx.blob_sha256,
             wkek_key_commitment: veil_crypto::signing::wkek_key_commitment(&[0xAAu8; 32]),
-            opaque_blob_id: OpaqueBlobName::random().unwrap(),
+            opaque_blob_id: OpaqueBlobName::random().map_err(crypto_err)?,
         };
         assert!(fail.open_blob(&fx.sealed_blob, &approval).is_err());
         assert!(fail.open_manifest(&fx.sealed_blob, &approval).is_err());
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn blob_binding_enforced_by_real_decryptor() {
-        let fx = fixture("binding");
+    fn blob_binding_enforced_by_real_decryptor() -> crate::error::Result<()> {
+        let fx = fixture("binding")?;
         let decryptor = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
         let mut approval = GateApproval {
             workspace_id: fx.workspace_id.clone(),
@@ -1766,30 +1896,384 @@ mod tests {
             authority_seq: 1,
             blob_sha256: fx.blob_sha256,
             wkek_key_commitment: veil_crypto::signing::wkek_key_commitment(&[0xAAu8; 32]),
-            opaque_blob_id: OpaqueBlobName::random().unwrap(),
+            opaque_blob_id: OpaqueBlobName::random().map_err(crypto_err)?,
         };
         assert!(decryptor.open_blob(&fx.sealed_blob, &approval).is_ok());
         // A mismatched approval binding fails closed before any AEAD call.
-        approval.resource_id = resource("res-other");
+        approval.resource_id = resource("res-other")?;
         assert!(decryptor.open_blob(&fx.sealed_blob, &approval).is_err());
         cleanup(&fx);
+        Ok(())
     }
 
     #[test]
-    fn zero_leak_error_surface() {
-        let fx = fixture("zero-leak");
-        let mut inputs = build_inputs(&fx);
+    fn zero_leak_error_surface() -> crate::error::Result<()> {
+        let fx = fixture("zero-leak")?;
+        let mut inputs = build_inputs(&fx)?;
         let mut tampered = fx.sealed_blob.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
         inputs.sealed_blob = &tampered;
         let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)
             .err()
-            .unwrap();
+            .ok_or(CliError::verification_failed("expected-gate-failure"))?;
         let rendered = format!("{err} {err:?}");
         // No plaintext, key material, or filenames leak through the error surface.
         assert!(!rendered.contains("top secret"));
         assert!(!rendered.contains("matter.txt"));
         cleanup(&fx);
+        Ok(())
+    }
+
+    /// Read the raw on-disk bytes of a store's pin file (test-only; the path
+    /// never leaves the assertion surface).
+    fn read_store_bytes(store_path: &std::path::Path) -> crate::error::Result<Vec<u8>> {
+        std::fs::read(store_path).map_err(CliError::Io)
+    }
+
+    /// Assert the identity pin file holds exactly the expected counters for
+    /// `who`, and that no OTHER identity pin exists.
+    fn assert_identity_pins(
+        store: &IdentityPinStore,
+        who: &UserId,
+        root_generation: u64,
+        roster_seq: u64,
+    ) -> crate::error::Result<()> {
+        let file = store.load()?;
+        assert_eq!(file.pins.len(), 1, "exactly one identity pin expected");
+        let pin = file
+            .pins
+            .get(who.as_str())
+            .ok_or(CliError::PinFileCorrupt)?;
+        assert_eq!(pin.root_generation, root_generation);
+        assert_eq!(pin.highest_roster_seq, roster_seq);
+        Ok(())
+    }
+
+    /// Dual-role caller: `writer_user_id == rotator.statement.user_id` with
+    /// `roster.roster_seq > rotator.roster_seq` must succeed with ZERO false
+    /// `PinRollbackDetected` and persist the MAX counters (max-coalescing of
+    /// the writer/rotator identity entries under the single Step 7 lock).
+    #[test]
+    fn dual_role_writer_equals_rotator_coalesces_max_counters() -> crate::error::Result<()> {
+        let fx = fixture("dual-role")?;
+        let mut inputs = build_inputs(&fx)?;
+        // The rotator statement carries a LOWER roster_seq than the writer's
+        // roster: the batch must coalesce by max counters, never regress.
+        let rotator = signed_roster(
+            &fx.signer,
+            &fx.writer_user_id,
+            1,
+            0,
+            &fx.signer_device,
+            &fx.signer_root_key,
+        )?;
+        inputs.rotator = rotator;
+        let approval = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)?;
+        assert_eq!(approval.workspace_id, fx.workspace_id);
+        // The persisted identity pin holds the MAX roster_seq (the writer's).
+        assert_identity_pins(&fx.identity_store, &fx.writer_user_id, 1, fx.roster_seq)?;
+        // The workspace store advanced exactly once.
+        let ws_pin = fx
+            .workspace_store
+            .workspace_pin(&fx.workspace_id)?
+            .ok_or(CliError::PinFileCorrupt)?;
+        assert_eq!(ws_pin.authority_seq, fx.authority_seq);
+        cleanup(&fx);
+        Ok(())
+    }
+
+    /// Dual-role caller with a MISMATCHED rotator root key: the intra-batch
+    /// constant-time rpk check must fail closed with `PinRollbackDetected`
+    /// and leave BOTH pin files byte-identical on disk.
+    #[test]
+    fn dual_role_rpk_mismatch_fails_closed_without_mutation() -> crate::error::Result<()> {
+        let fx = fixture("dual-role-mismatch")?;
+        let mut inputs = build_inputs(&fx)?;
+        // The rotator statement claims the SAME user as the writer but is
+        // signed by a different key: constant-time intra-batch rpk equality
+        // must reject it.
+        let attacker = signing_key(0x77);
+        let rotator = signed_roster(
+            &attacker,
+            &fx.writer_user_id,
+            1,
+            0,
+            &fx.signer_device,
+            &fx.signer_root_key,
+        )?;
+        inputs.rotator = rotator;
+        // The gate verifies the rotator statement against the CALLER-SUPPLIED
+        // rotator root key; supply the attacker key so the statement verifies
+        // and the failure must come from the intra-batch constant-time rpk
+        // equality check (writer vs rotator identity entries), not from the
+        // signature step.
+        let attacker_verifying_key = verifying_key(0x77);
+        inputs.rotator_root_key = &attacker_verifying_key;
+        let identity_before = read_store_bytes(fx.identity_store.path())?;
+        let workspace_before = read_store_bytes(fx.workspace_store.path())?;
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)
+            .err()
+            .ok_or(CliError::PinRollbackDetected)?;
+        assert_eq!(err, CliError::PinRollbackDetected);
+        // Zero on-disk mutation of either store.
+        assert_eq!(read_store_bytes(fx.identity_store.path())?, identity_before);
+        assert_eq!(
+            read_store_bytes(fx.workspace_store.path())?,
+            workspace_before
+        );
+        cleanup(&fx);
+        Ok(())
+    }
+
+    /// Cap exhaustion at Step 7: the identity store's `max_pinned_users` bound
+    /// rejects the batch with `PinCapExceeded` and leaves NEITHER store
+    /// mutated on disk (no partial commit).
+    #[test]
+    fn step7_cap_exhaustion_leaves_both_stores_untouched() -> crate::error::Result<()> {
+        let fx = fixture("cap-exhaustion")?;
+        // Re-open the identity store with a hard cap of one pinned user: the
+        // gate's batch adds a brand-new identity (writer == rotator == owner
+        // collapses to one entry only when all three coincide; here the owner
+        // is distinct, so two new entries exceed the cap of one).
+        let capped_identity_path = fx.identity_path.clone();
+        let capped = IdentityPinStore::with_limits(
+            &capped_identity_path,
+            1,
+            fx.identity_store.lock_timeout(),
+        )?;
+        let mut inputs = build_inputs(&fx)?;
+        // Present a rotator statement for a SECOND distinct user so the batch
+        // contains two distinct new identity entries, which exceeds the cap of
+        // one pinned user and must fail closed with `PinCapExceeded`.
+        let rotator = signed_roster(
+            &fx.signer,
+            &user("bob")?,
+            1,
+            0,
+            &fx.signer_device,
+            &fx.signer_root_key,
+        )?;
+        inputs.rotator = rotator;
+        // The authority statement must grant the rotator user an Owner|Admin
+        // role; re-sign it with both alice (owner) and bob (admin) so the
+        // gate reaches the batch cap check instead of `rotator-absent`.
+        let authority = SignedStatement::sign(
+            &fx.signer,
+            WorkspaceAuthorityStatement {
+                workspace_id: fx.workspace_id.clone(),
+                authority_seq: fx.authority_seq,
+                genesis_wk_version: 1,
+                members: vec![
+                    WorkspaceMember {
+                        user_id: user("alice")?,
+                        role: WorkspaceRole::Owner,
+                    },
+                    WorkspaceMember {
+                        user_id: user("bob")?,
+                        role: WorkspaceRole::Admin,
+                    },
+                ],
+            },
+        )
+        .map_err(crypto_err)?;
+        inputs.authority = authority;
+        let identity_before = read_store_bytes(fx.identity_store.path())?;
+        let workspace_before = read_store_bytes(fx.workspace_store.path())?;
+        let err = verify_before_decrypt(&capped, &fx.workspace_store, &inputs)
+            .err()
+            .ok_or(CliError::PinCapExceeded {
+                kind: crate::error::PinCapKind::Count,
+                limit: 1,
+            })?;
+        assert_eq!(
+            err,
+            CliError::PinCapExceeded {
+                kind: crate::error::PinCapKind::Count,
+                limit: 1
+            }
+        );
+        // Zero on-disk mutation of either store.
+        assert_eq!(read_store_bytes(fx.identity_store.path())?, identity_before);
+        assert_eq!(
+            read_store_bytes(fx.workspace_store.path())?,
+            workspace_before
+        );
+        cleanup(&fx);
+        Ok(())
+    }
+
+    /// Rollback regression: after a first verified open pinned the identity
+    /// counters, a second open whose roster statement regresses
+    /// `root_generation`/`roster_seq` below the pinned value must reject the
+    /// ENTIRE batch with `PinRollbackDetected` and leave both stores
+    /// byte-identical on disk.
+    #[test]
+    fn step7_counter_rollback_leaves_both_stores_byte_identical() -> crate::error::Result<()> {
+        let fx = fixture("rollback")?;
+        // First open pins (root_generation = 1, roster_seq = 1).
+        let inputs = build_inputs(&fx)?;
+        verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)?;
+        let identity_before = read_store_bytes(fx.identity_store.path())?;
+        let workspace_before = read_store_bytes(fx.workspace_store.path())?;
+        // Second open: the writer roster regresses the roster_seq below the
+        // pinned value. The batch must fail closed with zero disk mutation.
+        let mut inputs = build_inputs(&fx)?;
+        let regressed = signed_roster(
+            &fx.signer,
+            &fx.writer_user_id,
+            1,
+            0,
+            &fx.signer_device,
+            &fx.signer_root_key,
+        )?;
+        inputs.roster = regressed;
+        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)
+            .err()
+            .ok_or(CliError::PinRollbackDetected)?;
+        assert_eq!(err, CliError::PinRollbackDetected);
+        assert_eq!(read_store_bytes(fx.identity_store.path())?, identity_before);
+        assert_eq!(
+            read_store_bytes(fx.workspace_store.path())?,
+            workspace_before
+        );
+        cleanup(&fx);
+        Ok(())
+    }
+
+    /// Injected post-identity-persist failure: the workspace persist step is
+    /// replaced by a closure that (a) proves the UPDATED identity bytes
+    /// (genuinely advancing `roster_seq`) were temporarily persisted at
+    /// `identity_store.path()` when the workspace step ran, then (b) returns
+    /// an I/O error. The gate must roll the identity file back so BOTH stores
+    /// end byte-identical to their pre-call state.
+    #[test]
+    fn step7_injected_persist_failure_rolls_back_identity_file() -> crate::error::Result<()> {
+        let fx = fixture("io-rollback")?;
+        // First open pins (root_generation = 1, roster_seq = 1).
+        let inputs = build_inputs(&fx)?;
+        verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)?;
+        let identity_before = read_store_bytes(fx.identity_store.path())?;
+        let workspace_before = read_store_bytes(fx.workspace_store.path())?;
+
+        // Second open: the writer roster GENUINELY advances roster_seq to 2, so
+        // the identity file's persisted bytes would differ from the prior state
+        // if the rollback did not happen.
+        let mut inputs = build_inputs(&fx)?;
+        // The writer roster must GENUINELY advance roster_seq to 2. In this
+        // fixture owner/writer/rotator all share one identity, so the rotator
+        // statement is cloned from the ADVANCED roster too — otherwise the
+        // rotator's own Advance entry (roster_seq = 1) would regress the
+        // coalesced max counter for the shared user and fail closed with
+        // `PinRollbackDetected` before the injected closure ever runs.
+        let advanced = signed_roster(
+            &fx.signer,
+            &fx.writer_user_id,
+            1,
+            2,
+            &fx.signer_device,
+            &fx.signer_root_key,
+        )?;
+        inputs.roster = advanced.clone();
+        inputs.rotator = advanced;
+
+        // Inject the failure: the workspace persist step observes the
+        // temporarily persisted, advanced identity bytes, then fails with a
+        // typed I/O error.
+        let observed = std::cell::RefCell::new(None::<Vec<u8>>);
+        let observed_ref = &observed;
+        let err = super::commit_step_7(
+            &fx.identity_store,
+            &fx.workspace_store,
+            &inputs,
+            fx.signer_root_key.as_bytes(),
+            fx.signer_root_key.as_bytes(),
+            &GateApproval {
+                workspace_id: fx.workspace_id.clone(),
+                resource_id: fx.resource_id.clone(),
+                revision: 1,
+                authority_seq: 1,
+                genesis_wk_version: 1,
+                wk_version: 1,
+                // Must match the fixture's actual epoch commitment, otherwise
+                // the workspace advance fails closed with PinRollbackDetected
+                // before the injected persist closure ever runs.
+                wkek_key_commitment: veil_crypto::signing::wkek_key_commitment(&[0xAAu8; 32]),
+                blob_sha256: fx.blob_sha256,
+                opaque_blob_id: veil_crypto::blob_stream::OpaqueBlobName::random()
+                    .map_err(crypto_err)?,
+            },
+            &|_file| {
+                // The identity file on disk must already hold the ADVANCED
+                // counters (roster_seq = 2) — genuinely different from the
+                // prior bytes — proving phase 1 committed before the injected
+                // failure.
+                let current = std::fs::read(fx.identity_store.path()).map_err(CliError::Io)?;
+                assert_ne!(
+                    current, identity_before,
+                    "identity file must have advanced before the injected failure"
+                );
+                *observed_ref.borrow_mut() = Some(current);
+                Err(CliError::verification_failed("injected-io-failure"))
+            },
+        )
+        .err()
+        .ok_or(CliError::verification_failed("expected-injected-failure"))?;
+        assert_eq!(err, CliError::verification_failed("injected-io-failure"));
+
+        // The closure genuinely observed the advanced identity bytes.
+        assert!(
+            observed.borrow().is_some(),
+            "the injected closure must run after the identity persist"
+        );
+        // BOTH stores are byte-identical to their pre-call state: the identity
+        // file was rolled back and the workspace file was never touched.
+        assert_eq!(read_store_bytes(fx.identity_store.path())?, identity_before);
+        assert_eq!(
+            read_store_bytes(fx.workspace_store.path())?,
+            workspace_before
+        );
+        cleanup(&fx);
+        Ok(())
+    }
+
+    /// Workspace validation failure inside Step 7 (workspace cap of zero):
+    /// the identity store is NEVER persisted when the workspace advance fails
+    /// in-memory validation — both stores stay byte-identical.
+    #[test]
+    fn step7_workspace_validation_failure_never_persists_identity() -> crate::error::Result<()> {
+        let fx = fixture("ws-cap-zero")?;
+        // A workspace store that can never pin any workspace: every advance
+        // fails with `PinCapExceeded` during in-memory validation, BEFORE the
+        // identity file is persisted.
+        let capped_workspace_path = fx.workspace_path.clone();
+        let capped_workspace = WorkspaceStateStore::with_limits(
+            &capped_workspace_path,
+            0,
+            crate::workspace_state_store::DEFAULT_MAX_PINNED_RESOURCES,
+            fx.workspace_store.lock_timeout(),
+        )?;
+        let inputs = build_inputs(&fx)?;
+        let identity_before = read_store_bytes(fx.identity_store.path())?;
+        let workspace_before = read_store_bytes(capped_workspace.path())?;
+        let err = verify_before_decrypt(&fx.identity_store, &capped_workspace, &inputs)
+            .err()
+            .ok_or(CliError::PinCapExceeded {
+                kind: crate::error::PinCapKind::Count,
+                limit: 0,
+            })?;
+        assert_eq!(
+            err,
+            CliError::PinCapExceeded {
+                kind: crate::error::PinCapKind::Count,
+                limit: 0
+            }
+        );
+        // The identity store was never persisted: byte-identical (and the pin
+        // file may not even exist yet for a first-encounter fixture).
+        assert_eq!(read_store_bytes(fx.identity_store.path())?, identity_before);
+        assert_eq!(read_store_bytes(capped_workspace.path())?, workspace_before);
+        cleanup(&fx);
+        Ok(())
     }
 }

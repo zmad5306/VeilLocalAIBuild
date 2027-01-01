@@ -53,11 +53,71 @@ pub struct IdentityPin {
 
 /// On-disk JSON shape of the identity pin store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct IdentityPinFile {
+pub(crate) struct IdentityPinFile {
     /// Schema version (bump on incompatible format changes).
     version: u32,
     /// Pinned identities keyed by validated user id.
-    pins: BTreeMap<String, IdentityPin>,
+    pub(crate) pins: BTreeMap<String, IdentityPin>,
+}
+
+/// One identity update request for [`IdentityPinStore::verify_and_advance_batch`].
+///
+/// Duplicate `user` entries within a single batch are coalesced by
+/// `max(root_generation)` / `max(roster_seq)` before validation, so a caller
+/// that simultaneously acts as writer and rotator for the same identity never
+/// observes a false [`CliError::PinRollbackDetected`].
+#[derive(Debug, Clone, Copy)]
+pub enum IdentityUpdate<'a> {
+    /// Verify and advance the monotonic counters for `user`.
+    Advance {
+        /// Validated user identity.
+        user: &'a UserId,
+        /// Observed root public key (`rpk_u`, raw bytes); must be non-empty.
+        rpk_u: &'a [u8],
+        /// Observed root key generation.
+        root_generation: u64,
+        /// Observed roster sequence number.
+        roster_seq: u64,
+    },
+    /// TOFU-pin `user`'s root key WITHOUT advancing any counters.
+    PinIfAbsent {
+        /// Validated user identity.
+        user: &'a UserId,
+        /// Observed root public key (`rpk_u`, raw bytes); must be non-empty.
+        rpk_u: &'a [u8],
+    },
+}
+
+impl IdentityUpdate<'_> {
+    /// The validated user identity this update targets.
+    #[must_use]
+    pub fn user(&self) -> &UserId {
+        match self {
+            Self::Advance { user, .. } | Self::PinIfAbsent { user, .. } => user,
+        }
+    }
+
+    /// The observed root public key (`rpk_u`) carried by this update.
+    #[must_use]
+    pub fn rpk_u(&self) -> &[u8] {
+        match self {
+            Self::Advance { rpk_u, .. } | Self::PinIfAbsent { rpk_u, .. } => rpk_u,
+        }
+    }
+}
+
+/// Intra-batch coalesced view of one user's updates (private helper).
+#[derive(Debug)]
+struct BatchEntry {
+    /// The (constant-time verified identical) root public key for this user.
+    rpk_u: Vec<u8>,
+    /// Coalesced `max(root_generation)` across all `Advance` entries.
+    root_generation: u64,
+    /// Coalesced `max(roster_seq)` across all `Advance` entries.
+    roster_seq: u64,
+    /// Whether at least one `Advance` entry targeted this user (only `Advance`
+    /// entries participate in monotonicity checks against pre-existing pins).
+    has_advance: bool,
 }
 
 /// Client-side TOFU trust pin store for user identity root keys.
@@ -315,8 +375,54 @@ impl IdentityPinStore {
         Ok(())
     }
 
+    /// Verify and advance a batch of identity updates in ONE locked,
+    /// load-once, persist-at-most-once transaction.
+    ///
+    /// Semantics (all fail-closed with ZERO on-disk mutation on any error):
+    /// - Empty `rpk_u` is rejected with
+    ///   [`CliError::VerificationFailed`] before any lock is taken.
+    /// - Duplicate `user` entries within one batch are coalesced by
+    ///   `max(root_generation)` / `max(roster_seq)` (and constant-time
+    ///   verified to share one root key) BEFORE validation, so a caller that
+    ///   is simultaneously writer and rotator for the same identity never
+    ///   observes a false [`CliError::PinRollbackDetected`].
+    /// - Any `rpk_u` mismatch against a pre-existing pin, or between
+    ///   duplicate entries of the same user, fails closed with
+    ///   [`CliError::PinRollbackDetected`] (constant-time via
+    ///   [`subtle::ConstantTimeEq`]).
+    /// - Any `root_generation` or `roster_seq` below its pre-existing pinned
+    ///   value rejects the ENTIRE batch with [`CliError::PinRollbackDetected`].
+    /// - The `max_pinned_users` cap is enforced against distinct NEW user
+    ///   entries under the same [`PinFileLock`]; exceeding it fails closed
+    ///   with [`CliError::PinCapExceeded`].
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::VerificationFailed`], [`CliError::PinCapExceeded`],
+    /// [`CliError::PinRollbackDetected`], or I/O errors from the hardened
+    /// pin-file layer — always with zero persisted mutation.
+    pub fn verify_and_advance_batch(&self, updates: &[IdentityUpdate<'_>]) -> Result<()> {
+        // Reject empty root keys BEFORE any lock is taken (documented contract).
+        for update in updates {
+            if update.rpk_u().is_empty() {
+                return Err(CliError::verification_failed("empty-rpk"));
+            }
+        }
+        // ONE lock acquisition for the whole transaction.
+        let _lock = PinFileLock::acquire(&self.path, self.lock_timeout)?;
+        // ONE load for the whole transaction.
+        let mut file = self.load()?;
+        // Shared validation core (constant-time rpk checks, per-entry
+        // monotonicity against pre-existing pins, intra-batch max coalescing,
+        // atomic cap enforcement): identical logic drives the pre-decrypt
+        // gate's two-phase Step 7.
+        self.validate_batch_in_memory(&mut file, updates)?;
+        // ---- persist AT MOST ONCE ----
+        self.persist(&file)
+    }
+
     /// Load and structurally validate the on-disk pin file.
-    fn load(&self) -> Result<IdentityPinFile> {
+    pub(crate) fn load(&self) -> Result<IdentityPinFile> {
         let file: IdentityPinFile = pin_file::read_pin_json(&self.path)?;
         if file.version != 1 {
             return Err(CliError::PinFileCorrupt);
@@ -325,16 +431,194 @@ impl IdentityPinStore {
     }
 
     /// Persist the pin file atomically through the hardened writer.
-    fn persist(&self, file: &IdentityPinFile) -> Result<()> {
+    pub(crate) fn persist(&self, file: &IdentityPinFile) -> Result<()> {
         pin_file::write_pin_json_atomic(&self.path, file)
+    }
+
+    /// The on-disk path of this store's pin file.
+    ///
+    /// Exposed crate-internally so the pre-decrypt gate can hold this store's
+    /// exclusive lockfile directly while it performs its two-phase commit.
+    #[must_use]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The configured exclusive lockfile contention budget.
+    #[must_use]
+    pub(crate) fn lock_timeout(&self) -> Duration {
+        self.lock_timeout
+    }
+
+    /// Validate a batch of identity updates ENTIRELY IN MEMORY against `file`,
+    /// mutating it only when every check passes.
+    ///
+    /// This is the shared validation core of
+    /// [`IdentityPinStore::verify_and_advance_batch`] and the pre-decrypt
+    /// gate's two-phase Step 7 commit (which drives this store and
+    /// [`crate::workspace_state_store::WorkspaceStateStore`] under ONE fixed
+    /// lock ordering, persisting each file at most once and restoring the
+    /// first file's prior bytes if the second persist fails). It performs NO
+    /// I/O and acquires NO lock, so callers hold whatever locks they need.
+    ///
+    /// # Errors
+    ///
+    /// - [`CliError::verification_failed`] (`"empty-rpk"`) when any update
+    ///   carries an empty `rpk_u`.
+    /// - [`CliError::PinRollbackDetected`] when an update's `rpk_u` differs
+    ///   (constant-time, [`subtle::ConstantTimeEq`]) from the coalesced batch
+    ///   key for the same user, mismatches a pre-existing pin, or an `Advance`
+    ///   entry regresses `root_generation`/`roster_seq` below the pinned value.
+    /// - [`CliError::PinCapExceeded`] when the distinct NEW user entries would
+    ///   push the store past `max_pinned_users`.
+    ///
+    /// No mutation occurs on any error.
+    pub(crate) fn validate_batch_in_memory(
+        &self,
+        file: &mut IdentityPinFile,
+        updates: &[IdentityUpdate<'_>],
+    ) -> Result<()> {
+        // Reject empty root keys before any in-memory mutation.
+        for update in updates {
+            if update.rpk_u().is_empty() {
+                return Err(CliError::verification_failed("empty-rpk"));
+            }
+        }
+
+        // ---- Phase 1: validate everything in memory, then mutate ----
+        // Coalesce duplicate user entries by max counters, constant-time
+        // verifying that every entry for a user carries the SAME root key.
+        let mut coalesced: BTreeMap<&str, BatchEntry> = BTreeMap::new();
+        for update in updates {
+            let key: &str = update.user().as_str();
+            let rpk = update.rpk_u();
+            match coalesced.entry(key) {
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    vacant.insert(BatchEntry {
+                        rpk_u: rpk.to_vec(),
+                        root_generation: 0,
+                        roster_seq: 0,
+                        has_advance: false,
+                    });
+                }
+                std::collections::btree_map::Entry::Occupied(occupied) => {
+                    // Constant-time check: every entry for one user must carry
+                    // the identical root public key (no byte-wise `==`).
+                    let entry = occupied.into_mut();
+                    if entry.rpk_u.len() != rpk.len()
+                        || !bool::from(entry.rpk_u.as_slice().ct_eq(rpk))
+                    {
+                        return Err(CliError::PinRollbackDetected);
+                    }
+                }
+            }
+        }
+        // Validate EVERY Advance entry's counters against the pre-existing pin
+        // BEFORE any max() coalescing: a rolled-back entry (even one paired
+        // with a higher entry for the same user) rejects the ENTIRE batch.
+        for update in updates {
+            if let IdentityUpdate::Advance {
+                user,
+                root_generation,
+                roster_seq,
+                ..
+            } = *update
+            {
+                if let Some(pin) = file.pins.get(user.as_str()) {
+                    if root_generation < pin.root_generation {
+                        return Err(CliError::PinRollbackDetected);
+                    }
+                    if roster_seq < pin.highest_roster_seq {
+                        return Err(CliError::PinRollbackDetected);
+                    }
+                }
+            }
+        }
+        // Apply Advance counters (max coalescing) and validate against the
+        // pre-existing pins.
+        for update in updates {
+            let key: &str = update.user().as_str();
+            let entry = coalesced
+                .get_mut(key)
+                .ok_or(CliError::PinRollbackDetected)?;
+            if let IdentityUpdate::Advance {
+                root_generation,
+                roster_seq,
+                ..
+            } = *update
+            {
+                entry.root_generation = entry.root_generation.max(root_generation);
+                entry.roster_seq = entry.roster_seq.max(roster_seq);
+                entry.has_advance = true;
+            }
+        }
+        for (key, entry) in &coalesced {
+            // Constant-time check against the pre-existing pin: a silent
+            // root-key swap must never be observable via timing.
+            if let Some(pin) = file.pins.get(*key) {
+                if pin.rpk_u.len() != entry.rpk_u.len()
+                    || !bool::from(pin.rpk_u.as_slice().ct_eq(entry.rpk_u.as_slice()))
+                {
+                    return Err(CliError::PinRollbackDetected);
+                }
+            }
+        }
+        // Cap enforcement: count only distinct NEW user entries.
+        let added = coalesced
+            .keys()
+            .filter(|key| !file.pins.contains_key(**key))
+            .count();
+        if file.pins.len() + added > self.max_pinned_users {
+            return Err(CliError::pin_cap_exceeded(
+                PinCapKind::Count,
+                self.max_pinned_users,
+            ));
+        }
+        // ---- Phase 2: mutate in memory ONLY after ALL validation passed ----
+        for (key, entry) in coalesced {
+            match file.pins.get(key) {
+                None => {
+                    file.pins.insert(
+                        key.to_owned(),
+                        IdentityPin {
+                            rpk_u: entry.rpk_u,
+                            root_generation: entry.root_generation,
+                            highest_roster_seq: entry.roster_seq,
+                        },
+                    );
+                }
+                Some(_) => {
+                    let pin_entry = file
+                        .pins
+                        .get_mut(key)
+                        .ok_or(CliError::PinRollbackDetected)?;
+                    if entry.has_advance {
+                        pin_entry.root_generation =
+                            pin_entry.root_generation.max(entry.root_generation);
+                        pin_entry.highest_roster_seq =
+                            pin_entry.highest_roster_seq.max(entry.roster_seq);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore a previously loaded pin file's exact on-disk bytes.
+    ///
+    /// Used by the pre-decrypt gate's two-phase Step 7 commit to roll back the
+    /// identity pin file when the SECOND persist (the workspace state file)
+    /// fails with an I/O error, so no partial commit is ever observable.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors from the hardened pin-file writer.
+    pub(crate) fn restore_from_file(&self, file: &IdentityPinFile) -> Result<()> {
+        self.persist(file)
     }
 }
 
 #[cfg(test)]
-// Tests intentionally exercise failure paths with panics/asserts; the
-// production lint policy (unwrap/expect/panic deny) applies to production
-// code only.
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -354,204 +638,228 @@ mod tests {
         dir.join("identity-pins.json")
     }
 
-    fn user(name: &str) -> UserId {
-        UserId::new(name).unwrap()
+    fn user(name: &str) -> crate::error::Result<UserId> {
+        Ok(UserId::new(name)?)
+    }
+
+    /// Unwrap a `Result<Option<IdentityPin>>` into the pin, failing the test
+    /// with a typed error when absent (expect-free helper).
+    fn expect_pin(pin: Option<IdentityPin>) -> crate::error::Result<IdentityPin> {
+        pin.ok_or(CliError::PinFileCorrupt)
+    }
+
+    /// Whether a `Duration::ZERO` store call failed with the expected
+    /// fail-closed lock-contention error (`CliError::Io(AlreadyExists)`).
+    fn is_zero_timeout_contention(err: &CliError) -> bool {
+        matches!(err, CliError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
+    }
+
+    /// Whether a `Duration::ZERO` store call failed with the expected
+    /// fail-closed contention error — either lock contention
+    /// (`AlreadyExists`) or a monotonicity rejection (`PinRollbackDetected`
+    /// when a concurrent writer advanced the counters between load and
+    /// persist). Both are legitimate fail-closed outcomes under zero-timeout
+    /// contention; anything else fails the test.
+    fn is_zero_timeout_tolerated(err: &CliError) -> bool {
+        is_zero_timeout_contention(err) || err == &CliError::PinRollbackDetected
     }
 
     #[test]
-    fn tofu_first_encounter_pins_root_key() {
+    fn tofu_first_encounter_pins_root_key() -> crate::error::Result<()> {
         let path = temp_path("tofu");
-        let store = IdentityPinStore::open(&path).unwrap();
-        assert_eq!(store.pinned_count().unwrap(), 0);
+        let store = IdentityPinStore::open(&path)?;
+        assert_eq!(store.pinned_count()?, 0);
 
-        store
-            .verify_and_advance(&user("alice"), &[1u8; 32], 1, 0)
-            .unwrap();
-        let pin = store.pin(&user("alice")).unwrap().unwrap();
+        store.verify_and_advance(&user("alice")?, &[1u8; 32], 1, 0)?;
+        let pin = expect_pin(store.pin(&user("alice")?)?)?;
         assert_eq!(pin.rpk_u, vec![1u8; 32]);
         assert_eq!(pin.root_generation, 1);
         assert_eq!(pin.highest_roster_seq, 0);
 
         // Re-encounter with identical key and non-decreasing counters is fine.
-        store
-            .verify_and_advance(&user("alice"), &[1u8; 32], 1, 5)
-            .unwrap();
-        let pin = store.pin(&user("alice")).unwrap().unwrap();
+        store.verify_and_advance(&user("alice")?, &[1u8; 32], 1, 5)?;
+        let pin = expect_pin(store.pin(&user("alice")?)?)?;
         assert_eq!(pin.highest_roster_seq, 5);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[test]
-    fn silent_root_key_swap_fails_closed() {
+    fn silent_root_key_swap_fails_closed() -> crate::error::Result<()> {
         let path = temp_path("swap");
-        let store = IdentityPinStore::open(&path).unwrap();
-        store
-            .verify_and_advance(&user("alice"), &[1u8; 32], 1, 0)
-            .unwrap();
+        let store = IdentityPinStore::open(&path)?;
+        store.verify_and_advance(&user("alice")?, &[1u8; 32], 1, 0)?;
         assert_eq!(
             store
-                .verify_and_advance(&user("alice"), &[2u8; 32], 1, 0)
+                .verify_and_advance(&user("alice")?, &[2u8; 32], 1, 0)
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
         // Different length also fails closed.
         assert_eq!(
             store
-                .verify_and_advance(&user("alice"), &[1u8; 31], 1, 0)
+                .verify_and_advance(&user("alice")?, &[1u8; 31], 1, 0)
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
         // The pin never changed.
-        let pin = store.pin(&user("alice")).unwrap().unwrap();
+        let pin = expect_pin(store.pin(&user("alice")?)?)?;
         assert_eq!(pin.rpk_u, vec![1u8; 32]);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[test]
-    fn root_generation_and_roster_seq_rollbacks_fail_closed() {
+    fn root_generation_and_roster_seq_rollbacks_fail_closed() -> crate::error::Result<()> {
         let path = temp_path("rollback");
-        let store = IdentityPinStore::open(&path).unwrap();
-        store
-            .verify_and_advance(&user("bob"), &[7u8; 32], 5, 10)
-            .unwrap();
+        let store = IdentityPinStore::open(&path)?;
+        store.verify_and_advance(&user("bob")?, &[7u8; 32], 5, 10)?;
         assert_eq!(
             store
-                .verify_and_advance(&user("bob"), &[7u8; 32], 4, 10)
+                .verify_and_advance(&user("bob")?, &[7u8; 32], 4, 10)
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
         assert_eq!(
             store
-                .verify_and_advance(&user("bob"), &[7u8; 32], 5, 9)
+                .verify_and_advance(&user("bob")?, &[7u8; 32], 5, 9)
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
         // Forward progress is accepted and persisted.
-        store
-            .verify_and_advance(&user("bob"), &[7u8; 32], 6, 11)
-            .unwrap();
-        let pin = store.pin(&user("bob")).unwrap().unwrap();
+        store.verify_and_advance(&user("bob")?, &[7u8; 32], 6, 11)?;
+        let pin = expect_pin(store.pin(&user("bob")?)?)?;
         assert_eq!(pin.root_generation, 6);
         assert_eq!(pin.highest_roster_seq, 11);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[test]
-    fn pin_count_cap_fails_closed_without_eviction() {
+    fn pin_count_cap_fails_closed_without_eviction() -> crate::error::Result<()> {
         let path = temp_path("cap");
-        let store = IdentityPinStore::with_limits(&path, 2, LOCK_TIMEOUT).unwrap();
-        store
-            .verify_and_advance(&user("u1"), &[1u8; 32], 1, 0)
-            .unwrap();
-        store
-            .verify_and_advance(&user("u2"), &[2u8; 32], 1, 0)
-            .unwrap();
+        let store = IdentityPinStore::with_limits(&path, 2, LOCK_TIMEOUT)?;
+        store.verify_and_advance(&user("u1")?, &[1u8; 32], 1, 0)?;
+        store.verify_and_advance(&user("u2")?, &[2u8; 32], 1, 0)?;
         assert_eq!(
             store
-                .verify_and_advance(&user("u3"), &[3u8; 32], 1, 0)
+                .verify_and_advance(&user("u3")?, &[3u8; 32], 1, 0)
                 .err(),
             Some(CliError::pin_cap_exceeded(PinCapKind::Count, 2))
         );
         // Existing pins are untouched (no eviction).
-        assert_eq!(store.pinned_count().unwrap(), 2);
-        assert!(store.pin(&user("u3")).unwrap().is_none());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(store.pinned_count()?, 2);
+        assert!(store.pin(&user("u3")?)?.is_none());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[test]
-    fn empty_rpk_is_rejected() {
+    fn empty_rpk_is_rejected() -> crate::error::Result<()> {
         let path = temp_path("empty-rpk");
-        let store = IdentityPinStore::open(&path).unwrap();
-        assert!(store.verify_and_advance(&user("alice"), &[], 1, 0).is_err());
-        assert_eq!(store.pinned_count().unwrap(), 0);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let store = IdentityPinStore::open(&path)?;
+        assert!(store
+            .verify_and_advance(&user("alice")?, &[], 1, 0)
+            .is_err());
+        assert_eq!(store.pinned_count()?, 0);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[test]
-    fn corrupt_pin_file_fails_closed_never_resets() {
+    fn corrupt_pin_file_fails_closed_never_resets() -> crate::error::Result<()> {
         let path = temp_path("corrupt");
-        let store = IdentityPinStore::open(&path).unwrap();
-        store
-            .verify_and_advance(&user("alice"), &[1u8; 32], 1, 0)
-            .unwrap();
+        let store = IdentityPinStore::open(&path)?;
+        store.verify_and_advance(&user("alice")?, &[1u8; 32], 1, 0)?;
         // Truncate the file: reads must fail closed, not reset.
         let _ = std::fs::write(&path, br#"{"version":1,"pins":{"alice"#);
         assert_eq!(
-            store.pin(&user("alice")).err(),
+            store.pin(&user("alice")?).err(),
             Some(CliError::PinFileCorrupt)
         );
         assert!(store
-            .verify_and_advance(&user("alice"), &[1u8; 32], 1, 0)
+            .verify_and_advance(&user("alice")?, &[1u8; 32], 1, 0)
             .is_err());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn persisted_file_mode_is_0600() {
+    fn persisted_file_mode_is_0600() -> crate::error::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let path = temp_path("mode");
-        let store = IdentityPinStore::open(&path).unwrap();
-        store
-            .verify_and_advance(&user("alice"), &[1u8; 32], 1, 0)
-            .unwrap();
-        let meta = std::fs::metadata(&path).unwrap();
+        let store = IdentityPinStore::open(&path)?;
+        store.verify_and_advance(&user("alice")?, &[1u8; 32], 1, 0)?;
+        let meta = std::fs::metadata(&path)?;
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[test]
-    fn zero_knowledge_only_public_pins_persisted() {
+    fn zero_knowledge_only_public_pins_persisted() -> crate::error::Result<()> {
         let path = temp_path("zk");
-        let store = IdentityPinStore::open(&path).unwrap();
-        store
-            .verify_and_advance(&user("alice"), &[9u8; 32], 3, 42)
-            .unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
+        let store = IdentityPinStore::open(&path)?;
+        store.verify_and_advance(&user("alice")?, &[9u8; 32], 3, 42)?;
+        let raw = std::fs::read_to_string(&path)?;
         // Only the public key, generation, and counters appear — no plaintext
         // document material of any kind is representable in this schema.
-        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let pins = parsed.get("pins").and_then(|v| v.as_object()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        let pins = parsed
+            .get("pins")
+            .and_then(|v| v.as_object())
+            .ok_or(CliError::PinFileCorrupt)?;
         assert_eq!(pins.len(), 1);
-        let entry = pins.get("alice").unwrap();
+        let entry = pins.get("alice").ok_or(CliError::PinFileCorrupt)?;
         assert!(entry.get("root_generation").is_some());
         assert!(entry.get("highest_roster_seq").is_some());
         assert!(entry.get("rpk_u").is_some());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[test]
-    fn pin_root_key_if_absent_tofu_inserts_zero_counters_never_regresses() {
+    fn pin_root_key_if_absent_tofu_inserts_zero_counters_never_regresses(
+    ) -> crate::error::Result<()> {
         let path = temp_path("pin-if-absent");
-        let store = IdentityPinStore::open(&path).unwrap();
+        let store = IdentityPinStore::open(&path)?;
 
         // Absent: TOFU insert of (rpk, 0, 0).
-        store
-            .pin_root_key_if_absent(&user("owner"), &[5u8; 32])
-            .unwrap();
-        let pin = store.pin(&user("owner")).unwrap().unwrap();
+        store.pin_root_key_if_absent(&user("owner")?, &[5u8; 32])?;
+        let pin = expect_pin(store.pin(&user("owner")?)?)?;
         assert_eq!(pin.rpk_u, vec![5u8; 32]);
         assert_eq!(pin.root_generation, 0);
         assert_eq!(pin.highest_roster_seq, 0);
 
         // Present-same: idempotent no-op, counters untouched.
-        store
-            .pin_root_key_if_absent(&user("owner"), &[5u8; 32])
-            .unwrap();
-        let pin = store.pin(&user("owner")).unwrap().unwrap();
+        store.pin_root_key_if_absent(&user("owner")?, &[5u8; 32])?;
+        let pin = expect_pin(store.pin(&user("owner")?)?)?;
         assert_eq!(pin.rpk_u, vec![5u8; 32]);
         assert_eq!(pin.root_generation, 0);
         assert_eq!(pin.highest_roster_seq, 0);
 
         // Counters advanced by a genuine roster lineage are never lowered by
         // pin_root_key_if_absent.
-        store
-            .verify_and_advance(&user("owner"), &[5u8; 32], 3, 42)
-            .unwrap();
-        store
-            .pin_root_key_if_absent(&user("owner"), &[5u8; 32])
-            .unwrap();
-        let pin = store.pin(&user("owner")).unwrap().unwrap();
+        store.verify_and_advance(&user("owner")?, &[5u8; 32], 3, 42)?;
+        store.pin_root_key_if_absent(&user("owner")?, &[5u8; 32])?;
+        let pin = expect_pin(store.pin(&user("owner")?)?)?;
         assert_eq!(pin.root_generation, 3);
         assert_eq!(pin.highest_roster_seq, 42);
 
@@ -559,166 +867,464 @@ mod tests {
         // length both fail closed with PinRollbackDetected); pin unchanged.
         assert_eq!(
             store
-                .pin_root_key_if_absent(&user("owner"), &[6u8; 32])
+                .pin_root_key_if_absent(&user("owner")?, &[6u8; 32])
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
         assert_eq!(
             store
-                .pin_root_key_if_absent(&user("owner"), &[5u8; 31])
+                .pin_root_key_if_absent(&user("owner")?, &[5u8; 31])
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
-        let pin = store.pin(&user("owner")).unwrap().unwrap();
+        let pin = expect_pin(store.pin(&user("owner")?)?)?;
         assert_eq!(pin.rpk_u, vec![5u8; 32]);
 
         // Empty rpk rejected; no pin created for a new user.
-        assert!(store.pin_root_key_if_absent(&user("owner"), &[]).is_err());
+        assert!(store.pin_root_key_if_absent(&user("owner")?, &[]).is_err());
         assert!(store
-            .pin_root_key_if_absent(&user("new-user"), &[])
+            .pin_root_key_if_absent(&user("new-user")?, &[])
             .is_err());
-        assert!(store.pin(&user("new-user")).unwrap().is_none());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert!(store.pin(&user("new-user")?)?.is_none());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[test]
-    fn pin_root_key_if_absent_cap_enforced_only_for_absent_users() {
+    fn pin_root_key_if_absent_cap_enforced_only_for_absent_users() -> crate::error::Result<()> {
         let path = temp_path("pin-if-absent-cap");
-        let store = IdentityPinStore::with_limits(&path, 2, LOCK_TIMEOUT).unwrap();
-        store
-            .pin_root_key_if_absent(&user("u1"), &[1u8; 32])
-            .unwrap();
-        store
-            .pin_root_key_if_absent(&user("u2"), &[2u8; 32])
-            .unwrap();
+        let store = IdentityPinStore::with_limits(&path, 2, LOCK_TIMEOUT)?;
+        store.pin_root_key_if_absent(&user("u1")?, &[1u8; 32])?;
+        store.pin_root_key_if_absent(&user("u2")?, &[2u8; 32])?;
         // At cap: an absent user fails closed with the standard count-cap error.
         assert_eq!(
-            store.pin_root_key_if_absent(&user("u3"), &[3u8; 32]).err(),
+            store.pin_root_key_if_absent(&user("u3")?, &[3u8; 32]).err(),
             Some(CliError::pin_cap_exceeded(PinCapKind::Count, 2))
         );
-        assert_eq!(store.pinned_count().unwrap(), 2);
-        assert!(store.pin(&user("u3")).unwrap().is_none());
+        assert_eq!(store.pinned_count()?, 2);
+        assert!(store.pin(&user("u3")?)?.is_none());
         // An already-pinned user with a matching key still verifies at cap.
-        store
-            .pin_root_key_if_absent(&user("u1"), &[1u8; 32])
-            .unwrap();
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        store.pin_root_key_if_absent(&user("u1")?, &[1u8; 32])?;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[test]
-    fn pin_root_key_if_absent_concurrent_never_regresses_counters() {
+    fn pin_root_key_if_absent_concurrent_never_regresses_counters() -> crate::error::Result<()> {
         // Concurrent pin_root_key_if_absent calls for the same user must all
         // observe a consistent (rpk, 0, 0) pin and never regress counters that
         // a concurrent verify_and_advance lineage has advanced.
         let path = temp_path("pin-if-absent-concurrent");
         {
-            let store = IdentityPinStore::open(&path).unwrap();
-            store
-                .verify_and_advance(&user("owner"), &[7u8; 32], 3, 42)
-                .unwrap();
+            let store = IdentityPinStore::open(&path)?;
+            store.verify_and_advance(&user("owner")?, &[7u8; 32], 3, 42)?;
         }
-        let handles: Vec<std::thread::JoinHandle<()>> = (0..8)
+        let succeeded = std::sync::Arc::new(AtomicUsize::new(0));
+        let handles: Vec<std::thread::JoinHandle<crate::error::Result<()>>> = (0..8)
             .map(|_| {
                 let path = path.clone();
-                std::thread::spawn(move || {
+                let succeeded = std::sync::Arc::clone(&succeeded);
+                std::thread::spawn(move || -> crate::error::Result<()> {
                     // Zero timeout: contention must fail closed, never reset.
-                    let result =
-                        IdentityPinStore::with_limits(&path, 64, std::time::Duration::ZERO);
-                    if let Ok(store) = result {
-                        // Matching key: idempotent no-op, counters untouched.
-                        store
-                            .pin_root_key_if_absent(&user("owner"), &[7u8; 32])
-                            .unwrap();
-                        let pin = store.pin(&user("owner")).unwrap().unwrap();
-                        assert_eq!(pin.rpk_u, vec![7u8; 32]);
-                        assert_eq!(pin.root_generation, 3);
-                        assert_eq!(pin.highest_roster_seq, 42);
-                        // Mismatching key: fails closed, never overwrites.
-                        assert_eq!(
-                            store
-                                .pin_root_key_if_absent(&user("owner"), &[8u8; 32])
-                                .err(),
-                            Some(CliError::PinRollbackDetected)
-                        );
-                    } else {
-                        assert!(
-                            matches!(
-                                &result,
-                                Err(CliError::Io(err))
-                                    if err.kind() == std::io::ErrorKind::AlreadyExists
-                            ),
-                            "unexpected error from zero-timeout open: {result:?}"
-                        );
+                    // Only the expected AlreadyExists contention error is
+                    // tolerated for EVERY zero-timeout call.
+                    match IdentityPinStore::with_limits(&path, 64, std::time::Duration::ZERO) {
+                        Ok(store) => {
+                            // Matching key: idempotent no-op, counters
+                            // untouched. Only the expected fail-closed
+                            // contention outcome is tolerated under zero
+                            // timeout; the success arm counts toward the
+                            // "at least one worker fully succeeded" assertion.
+                            match store.pin_root_key_if_absent(&user("owner")?, &[7u8; 32]) {
+                                Ok(()) => {
+                                    succeeded.fetch_add(1, Ordering::SeqCst);
+                                }
+                                Err(err) => assert!(
+                                    is_zero_timeout_contention(&err),
+                                    "unexpected error from zero-timeout pin_root_key_if_absent: {err:?}"
+                                ),
+                            }
+                            match store.pin(&user("owner")?) {
+                                Ok(Some(pin)) => {
+                                    assert_eq!(pin.rpk_u, vec![7u8; 32]);
+                                    assert_eq!(pin.root_generation, 3);
+                                    assert_eq!(pin.highest_roster_seq, 42);
+                                }
+                                Ok(None) => {
+                                    return Err(CliError::PinFileCorrupt);
+                                }
+                                Err(err) => assert!(
+                                    is_zero_timeout_contention(&err),
+                                    "unexpected error from zero-timeout pin: {err:?}"
+                                ),
+                            }
+                            match store.pin_root_key_if_absent(&user("owner")?, &[8u8; 32]) {
+                                Ok(()) => {
+                                    return Err(CliError::verification_failed(
+                                        "mismatching key must fail closed",
+                                    ));
+                                }
+                                Err(err) => assert!(
+                                    is_zero_timeout_tolerated(&err),
+                                    "unexpected error from zero-timeout mismatching-key pin: {err:?}"
+                                ),
+                            }
+                        }
+                        Err(err) => assert!(
+                            is_zero_timeout_contention(&err),
+                            "unexpected error from zero-timeout open: {err:?}"
+                        ),
                     }
+                    Ok(())
                 })
             })
             .collect();
         for handle in handles {
-            handle.join().unwrap();
+            handle
+                .join()
+                .map_err(|_| CliError::verification_failed("worker-panic"))??;
         }
-        let store = IdentityPinStore::open(&path).unwrap();
-        let pin = store.pin(&user("owner")).unwrap().unwrap();
+        // At least one worker must have fully succeeded.
+        assert!(succeeded.load(Ordering::SeqCst) >= 1);
+        let store = IdentityPinStore::open(&path)?;
+        let pin = expect_pin(store.pin(&user("owner")?)?)?;
         assert_eq!(pin.root_generation, 3);
         assert_eq!(pin.highest_roster_seq, 42);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 
     #[test]
-    fn concurrent_open_never_wipes_populated_pins() {
+    fn concurrent_open_never_wipes_populated_pins() -> crate::error::Result<()> {
         // Locked init: many concurrent opens of an existing store must all
         // observe the same populated pins — never a TOCTOU wipe back to empty.
         let path = temp_path("concurrent-open");
         {
-            let store = IdentityPinStore::open(&path).unwrap();
-            store
-                .verify_and_advance(&user("alice"), &[1u8; 32], 1, 0)
-                .unwrap();
+            let store = IdentityPinStore::open(&path)?;
+            store.verify_and_advance(&user("alice")?, &[1u8; 32], 1, 0)?;
         }
-        let handles: Vec<std::thread::JoinHandle<()>> = (0..8)
+        let handles: Vec<std::thread::JoinHandle<crate::error::Result<()>>> = (0..8)
             .map(|_| {
                 let path = path.clone();
-                std::thread::spawn(move || {
+                std::thread::spawn(move || -> crate::error::Result<()> {
                     // Zero timeout: contention must fail closed, never reset.
-                    // Tolerate only the expected zero-timeout lock contention
-                    // (CliError::Io(AlreadyExists)); any other error fails.
-                    let result =
-                        IdentityPinStore::with_limits(&path, 64, std::time::Duration::ZERO);
-                    match result {
+                    // Tolerate only the expected AlreadyExists contention error.
+                    match IdentityPinStore::with_limits(&path, 64, std::time::Duration::ZERO) {
                         Ok(store) => {
-                            // Every zero-timeout read must either return the
-                            // exact expected value or fail ONLY with the
-                            // expected AlreadyExists contention error.
                             match store.pinned_count() {
                                 Ok(count) => assert_eq!(count, 1),
                                 Err(err) => assert!(
-                                    matches!(&err, CliError::Io(e)
-                                        if e.kind() == std::io::ErrorKind::AlreadyExists),
+                                    is_zero_timeout_contention(&err),
                                     "unexpected error from zero-timeout pinned_count: {err:?}"
                                 ),
                             }
-                            match store.pin(&user("alice")) {
+                            match store.pin(&user("alice")?) {
                                 Ok(pin) => assert!(pin.is_some()),
                                 Err(err) => assert!(
-                                    matches!(&err, CliError::Io(e)
-                                        if e.kind() == std::io::ErrorKind::AlreadyExists),
+                                    is_zero_timeout_contention(&err),
                                     "unexpected error from zero-timeout pin: {err:?}"
                                 ),
                             }
                         }
                         Err(err) => assert!(
-                            matches!(&err, CliError::Io(e)
-                                if e.kind() == std::io::ErrorKind::AlreadyExists),
+                            is_zero_timeout_contention(&err),
                             "unexpected error from zero-timeout open: {err:?}"
                         ),
                     }
+                    Ok(())
                 })
             })
             .collect();
         for handle in handles {
-            handle.join().unwrap();
+            handle
+                .join()
+                .map_err(|_| CliError::verification_failed("worker-panic"))??;
         }
-        let store = IdentityPinStore::open(&path).unwrap();
-        assert_eq!(store.pinned_count().unwrap(), 1);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let store = IdentityPinStore::open(&path)?;
+        assert_eq!(store.pinned_count()?, 1);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    // ---- verify_and_advance_batch coverage ----
+
+    #[test]
+    fn batch_rejects_empty_rpk_without_mutation() -> crate::error::Result<()> {
+        let path = temp_path("batch-empty-rpk");
+        let store = IdentityPinStore::open(&path)?;
+        let alice = user("alice")?;
+        let err = store
+            .verify_and_advance_batch(&[IdentityUpdate::Advance {
+                user: &alice,
+                rpk_u: &[],
+                root_generation: 1,
+                roster_seq: 1,
+            }])
+            .err()
+            .ok_or(CliError::verification_failed("expected-empty-rpk"))?;
+        assert_eq!(err, CliError::verification_failed("empty-rpk"));
+        assert_eq!(store.pinned_count()?, 0);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rejects_intra_batch_rpk_mismatch() -> crate::error::Result<()> {
+        let path = temp_path("batch-intra-mismatch");
+        let store = IdentityPinStore::open(&path)?;
+        let alice = user("alice")?;
+        let err = store
+            .verify_and_advance_batch(&[
+                IdentityUpdate::Advance {
+                    user: &alice,
+                    rpk_u: &[1u8; 32],
+                    root_generation: 1,
+                    roster_seq: 1,
+                },
+                IdentityUpdate::Advance {
+                    user: &alice,
+                    rpk_u: &[2u8; 32],
+                    root_generation: 1,
+                    roster_seq: 1,
+                },
+            ])
+            .err()
+            .ok_or(CliError::verification_failed("expected-mismatch"))?;
+        assert_eq!(err, CliError::PinRollbackDetected);
+        assert_eq!(store.pinned_count()?, 0);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rejects_rpk_mismatch_against_existing_pin() -> crate::error::Result<()> {
+        let path = temp_path("batch-existing-mismatch");
+        let store = IdentityPinStore::open(&path)?;
+        let alice = user("alice")?;
+        store.verify_and_advance(&alice, &[1u8; 32], 1, 1)?;
+        let err = store
+            .verify_and_advance_batch(&[IdentityUpdate::Advance {
+                user: &alice,
+                rpk_u: &[2u8; 32],
+                root_generation: 2,
+                roster_seq: 2,
+            }])
+            .err()
+            .ok_or(CliError::verification_failed("expected-mismatch"))?;
+        assert_eq!(err, CliError::PinRollbackDetected);
+        let pin = expect_pin(store.pin(&alice)?)?;
+        assert_eq!(pin.rpk_u, vec![1u8; 32]);
+        assert_eq!(pin.root_generation, 1);
+        assert_eq!(pin.highest_roster_seq, 1);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_coalesces_duplicate_users_by_max_counters() -> crate::error::Result<()> {
+        let path = temp_path("batch-coalesce");
+        let store = IdentityPinStore::open(&path)?;
+        let alice = user("alice")?;
+        // Dual-role: writer advance (gen 1, seq 5) plus rotator advance
+        // (gen 3, seq 42) for the SAME identity coalesce to max counters.
+        store.verify_and_advance_batch(&[
+            IdentityUpdate::Advance {
+                user: &alice,
+                rpk_u: &[4u8; 32],
+                root_generation: 1,
+                roster_seq: 5,
+            },
+            IdentityUpdate::Advance {
+                user: &alice,
+                rpk_u: &[4u8; 32],
+                root_generation: 3,
+                roster_seq: 42,
+            },
+        ])?;
+        let pin = expect_pin(store.pin(&alice)?)?;
+        assert_eq!(pin.root_generation, 3);
+        assert_eq!(pin.highest_roster_seq, 42);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rollback_leaves_disk_byte_identical() -> crate::error::Result<()> {
+        let path = temp_path("batch-rollback");
+        let store = IdentityPinStore::with_limits(&path, 4, LOCK_TIMEOUT)?;
+        let alice = user("alice")?;
+        store.verify_and_advance(&alice, &[1u8; 32], 5, 10)?;
+        let before = std::fs::read(&path)?;
+        let bob = user("bob")?;
+        // A batch mixing a rolled-back alice advance and a brand-new bob must
+        // reject the ENTIRE batch with zero on-disk mutation.
+        let err = store
+            .verify_and_advance_batch(&[
+                IdentityUpdate::Advance {
+                    user: &alice,
+                    rpk_u: &[1u8; 32],
+                    root_generation: 4,
+                    roster_seq: 10,
+                },
+                IdentityUpdate::Advance {
+                    user: &bob,
+                    rpk_u: &[2u8; 32],
+                    root_generation: 1,
+                    roster_seq: 1,
+                },
+            ])
+            .err()
+            .ok_or(CliError::verification_failed("expected-rollback"))?;
+        assert_eq!(err, CliError::PinRollbackDetected);
+        let after = std::fs::read(&path)?;
+        assert_eq!(before, after, "failed batch must not mutate the pin file");
+        assert!(store.pin(&bob)?.is_none());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rejects_split_counter_rollback_for_one_user() -> crate::error::Result<()> {
+        let path = temp_path("batch-split-rollback");
+        let store = IdentityPinStore::open(&path)?;
+        let alice = user("alice")?;
+        // Pre-existing pin: (gen=5, seq=10).
+        store.verify_and_advance(&alice, &[1u8; 32], 5, 10)?;
+        let before = std::fs::read(&path)?;
+        // Split-counter rollback: entry A regresses root_generation (6 >= 5 ok,
+        // but seq 1 < 10 regresses) and entry B regresses roster_seq (gen 1 < 5,
+        // seq 12 >= 10 ok). Neither entry alone regresses BOTH counters, but
+        // EACH violates monotonicity against the pre-existing pin, so pre-
+        // coalescing max() must NOT mask either regression.
+        let err = store
+            .verify_and_advance_batch(&[
+                IdentityUpdate::Advance {
+                    user: &alice,
+                    rpk_u: &[1u8; 32],
+                    root_generation: 6,
+                    roster_seq: 1,
+                },
+                IdentityUpdate::Advance {
+                    user: &alice,
+                    rpk_u: &[1u8; 32],
+                    root_generation: 1,
+                    roster_seq: 12,
+                },
+            ])
+            .err()
+            .ok_or(CliError::verification_failed("expected-rollback"))?;
+        assert_eq!(err, CliError::PinRollbackDetected);
+        let after = std::fs::read(&path)?;
+        assert_eq!(
+            before, after,
+            "rolled-back batch must not mutate the pin file"
+        );
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rejects_mixed_valid_and_rolled_back_entries() -> crate::error::Result<()> {
+        let path = temp_path("batch-mixed-rollback");
+        let store = IdentityPinStore::open(&path)?;
+        let alice = user("alice")?;
+        // Pre-existing pin: (gen=5, seq=10).
+        store.verify_and_advance(&alice, &[1u8; 32], 5, 10)?;
+        let before = std::fs::read(&path)?;
+        // Mixed batch: entry A is a valid advance (6, 12); entry B is a
+        // rolled-back advance (5, 3 — seq regresses). Pre-coalescing max()
+        // previously masked B; every entry is now validated individually.
+        let err = store
+            .verify_and_advance_batch(&[
+                IdentityUpdate::Advance {
+                    user: &alice,
+                    rpk_u: &[1u8; 32],
+                    root_generation: 6,
+                    roster_seq: 12,
+                },
+                IdentityUpdate::Advance {
+                    user: &alice,
+                    rpk_u: &[1u8; 32],
+                    root_generation: 5,
+                    roster_seq: 3,
+                },
+            ])
+            .err()
+            .ok_or(CliError::verification_failed("expected-rollback"))?;
+        assert_eq!(err, CliError::PinRollbackDetected);
+        let after = std::fs::read(&path)?;
+        assert_eq!(before, after, "mixed batch must not mutate the pin file");
+        // A valid-only batch for the same user still succeeds.
+        store.verify_and_advance_batch(&[IdentityUpdate::Advance {
+            user: &alice,
+            rpk_u: &[1u8; 32],
+            root_generation: 6,
+            roster_seq: 12,
+        }])?;
+        let pin = expect_pin(store.pin(&alice)?)?;
+        assert_eq!(pin.root_generation, 6);
+        assert_eq!(pin.highest_roster_seq, 12);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_cap_exhaustion_leaves_disk_byte_identical() -> crate::error::Result<()> {
+        let path = temp_path("batch-cap");
+        let store = IdentityPinStore::with_limits(&path, 2, LOCK_TIMEOUT)?;
+        let u1 = user("u1")?;
+        let u2 = user("u2")?;
+        let u3 = user("u3")?;
+        store.verify_and_advance(&u1, &[1u8; 32], 1, 0)?;
+        let before = std::fs::read(&path)?;
+        // A batch introducing two NEW users against a cap of 2 fails closed
+        // with zero on-disk mutation.
+        let err = store
+            .verify_and_advance_batch(&[
+                IdentityUpdate::Advance {
+                    user: &u2,
+                    rpk_u: &[2u8; 32],
+                    root_generation: 1,
+                    roster_seq: 1,
+                },
+                IdentityUpdate::Advance {
+                    user: &u3,
+                    rpk_u: &[3u8; 32],
+                    root_generation: 1,
+                    roster_seq: 1,
+                },
+            ])
+            .err()
+            .ok_or(CliError::verification_failed("expected-cap"))?;
+        assert_eq!(err, CliError::pin_cap_exceeded(PinCapKind::Count, 2));
+        let after = std::fs::read(&path)?;
+        assert_eq!(before, after, "cap-exhausted batch must not mutate");
+        assert_eq!(store.pinned_count()?, 1);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
     }
 }
