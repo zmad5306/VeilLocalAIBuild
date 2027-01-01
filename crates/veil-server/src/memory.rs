@@ -17,8 +17,8 @@ use crate::store::{
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus,
-    WrappedKeyEnvelope,
+    OpaqueResource, RotationPolicy, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation,
+    WkekEpochStatus, WrappedKeyEnvelope,
 };
 use crate::verify::{decode_wkek_epoch_version, verify_wkek_epoch_commitment};
 
@@ -211,11 +211,26 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         // may rotate; every envelope must address the new epoch; epoch
         // retirement, commitment persistence, and all envelope inserts commit
         // together or not at all.
-        let current = state
-            .wkek_epochs
-            .get(&rotation.workspace_id)
-            .copied()
-            .ok_or_else(crate::store::not_found)?;
+        // RotationPolicy::RequireActive is enforced INSIDE this single atomic
+        // critical section: an absent OR STALE current epoch fails closed with
+        // WKEK_EPOCH_STALE (409) — never a caller-side pre-check that races
+        // with mark_wkek_epoch_stale across .await points, and never a 404
+        // for an unbootstrapped workspace. AllowStaleRecovery keeps the
+        // recovery contract: an absent epoch is NOT_FOUND (nothing to recover).
+        let current = match state.wkek_epochs.get(&rotation.workspace_id).copied() {
+            Some(epoch) => {
+                if rotation.policy() == RotationPolicy::RequireActive
+                    && epoch_is_stale(epoch.status)
+                {
+                    return Err(crate::store::wkek_epoch_stale());
+                }
+                epoch
+            }
+            None if rotation.policy() == RotationPolicy::RequireActive => {
+                return Err(crate::store::wkek_epoch_stale());
+            }
+            None => return Err(crate::store::not_found()),
+        };
         let next_epoch = current
             .epoch
             .checked_add(1)
@@ -286,7 +301,11 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         Ok(stale)
     }
 
-    async fn put_wrapped_key_envelope(&self, envelope: &WrappedKeyEnvelope) -> Result<()> {
+    async fn put_wrapped_key_envelope(
+        &self,
+        envelope: &WrappedKeyEnvelope,
+        resource_id: &ResourceId,
+    ) -> Result<()> {
         let mut state = self.lock_state()?;
         // Fail closed when the workspace has NO current epoch (never key-rotated)
         // and reject envelopes addressed to a superseded epoch with a distinct
@@ -295,6 +314,20 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             state.wkek_epochs.get(&envelope.workspace_id).copied(),
             Some(envelope.epoch),
         )?;
+        // L5 one-way commitment ratchet: once the owning opaque resource row is
+        // committed (revision > 0 or a head blob exists), further uncommitted
+        // envelope writes are rejected with BLOB_COMMITMENT_REQUIRED. Enforced
+        // atomically under the SAME single write guard as the L4 gate above, in
+        // strict L4 -> L5 order. An unregistered resource is pre-first-commit
+        // and proceeds to the envelope insert.
+        if let Some(existing) = state
+            .resources
+            .get(&(envelope.workspace_id.clone(), resource_id.clone()))
+        {
+            if existing.revision > 0 || existing.head_blob_sha256.is_some() {
+                return Err(crate::store::blob_commitment_required());
+            }
+        }
         let key = (
             envelope.workspace_id.clone(),
             envelope.epoch,

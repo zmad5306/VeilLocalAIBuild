@@ -29,7 +29,7 @@ use veil_crypto::signing::{
     WorkspaceMember, WorkspaceRole,
 };
 use veil_server::types::{
-    AuthorityStatementRecord, BlobFreshnessCommitmentInput, OpaqueResource,
+    AuthorityStatementRecord, BlobFreshnessCommitmentInput, OpaqueResource, RotationPolicy,
     WkekEpochCommitmentRecord, WkekEpochRotation, WrappedKeyEnvelope,
 };
 use veil_server::{
@@ -226,6 +226,24 @@ fn rotation_payload(
     current_epoch: u64,
     device_count: usize,
 ) -> TestResult<WkekEpochRotation> {
+    rotation_payload_with_policy(
+        signing_key,
+        workspace,
+        current_epoch,
+        device_count,
+        RotationPolicy::AllowStaleRecovery,
+    )
+}
+
+/// [`rotation_payload`] with an explicit [`RotationPolicy`]. The policy is
+/// enforced INSIDE the store's atomic critical section on both backends.
+fn rotation_payload_with_policy(
+    signing_key: &ed25519_dalek::SigningKey,
+    workspace: &WorkspaceId,
+    current_epoch: u64,
+    device_count: usize,
+    policy: RotationPolicy,
+) -> TestResult<WkekEpochRotation> {
     let next_epoch = current_epoch + 1;
     let commitment_raw_bytes =
         signed_wkek_commitment_bytes(signing_key, workspace, next_epoch, 1, 0x42)?;
@@ -237,12 +255,13 @@ fn rotation_payload(
             envelope_bytes: vec![i.wrapping_add(1); 8],
         })
         .collect();
-    Ok(WkekEpochRotation {
-        workspace_id: workspace.clone(),
+    Ok(WkekEpochRotation::new(
+        workspace.clone(),
         commitment_raw_bytes,
-        expected_signer_pk: signing_key.verifying_key().to_bytes(),
+        signing_key.verifying_key().to_bytes(),
         envelopes,
-    })
+    )
+    .with_policy(policy))
 }
 
 /// Rebuild the encoded statement wire bytes with `ed25519_signature[0]`
@@ -676,12 +695,15 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
 
     // Writing an envelope addressed to a retired epoch fails with WKEK_EPOCH_STALE.
     let retired_env = store
-        .put_wrapped_key_envelope(&WrappedKeyEnvelope {
-            workspace_id: workspace.clone(),
-            epoch: 1,
-            device_id: [4u8; 32],
-            envelope_bytes: vec![1, 2, 3],
-        })
+        .put_wrapped_key_envelope(
+            &WrappedKeyEnvelope {
+                workspace_id: workspace.clone(),
+                epoch: 1,
+                device_id: [4u8; 32],
+                envelope_bytes: vec![1, 2, 3],
+            },
+            &resource,
+        )
         .await;
     check(
         retired_env.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
@@ -739,12 +761,15 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
     )?;
 
     let put_after_stale = store
-        .put_wrapped_key_envelope(&WrappedKeyEnvelope {
-            workspace_id: workspace.clone(),
-            epoch: 2,
-            device_id: [4u8; 32],
-            envelope_bytes: vec![1, 2, 3],
-        })
+        .put_wrapped_key_envelope(
+            &WrappedKeyEnvelope {
+                workspace_id: workspace.clone(),
+                epoch: 2,
+                device_id: [4u8; 32],
+                envelope_bytes: vec![1, 2, 3],
+            },
+            &resource,
+        )
         .await;
     check(
         put_after_stale.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
@@ -762,12 +787,15 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
         "recovered epoch must be ACTIVE",
     )?;
     store
-        .put_wrapped_key_envelope(&WrappedKeyEnvelope {
-            workspace_id: workspace.clone(),
-            epoch: 3,
-            device_id: [4u8; 32],
-            envelope_bytes: vec![9, 9, 9],
-        })
+        .put_wrapped_key_envelope(
+            &WrappedKeyEnvelope {
+                workspace_id: workspace.clone(),
+                epoch: 3,
+                device_id: [4u8; 32],
+                envelope_bytes: vec![9, 9, 9],
+            },
+            &resource,
+        )
         .await?;
 
     // Missing epoch -> NOT_FOUND across get/rotate/mark_stale.
@@ -783,6 +811,22 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
     check(
         missing_rotate.err().map(ServerError::code) == Some(ErrorCode::NotFound),
         "rotate on missing epoch must fail with NOT_FOUND",
+    )?;
+    // RotationPolicy::RequireActive fails closed INSIDE the store's atomic
+    // critical section: an absent epoch is rejected with WKEK_EPOCH_STALE (409),
+    // never a caller-side pre-check that races with mark_wkek_epoch_stale.
+    let missing_rotate_active = store
+        .rotate_wkek_epoch(&rotation_payload_with_policy(
+            &test_signing_key(),
+            &unknown_ws,
+            1,
+            1,
+            RotationPolicy::RequireActive,
+        )?)
+        .await;
+    check(
+        missing_rotate_active.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
+        "RequireActive rotation on a missing epoch must fail with WKEK_EPOCH_STALE",
     )?;
     let missing_mark = store.mark_wkek_epoch_stale(unknown_ws).await;
     check(
@@ -804,7 +848,9 @@ async fn conf_wrapped_key_envelope_round_trip<S: KeyVaultStore + Send + Sync + '
         device_id: [5u8; 32],
         envelope_bytes: vec![0xde, 0xad, 0xbe, 0xef],
     };
-    store.put_wrapped_key_envelope(&envelope).await?;
+    store
+        .put_wrapped_key_envelope(&envelope, &resource_id()?)
+        .await?;
     let fetched = store
         .get_wrapped_key_envelope(workspace.clone(), 1, &[5u8; 32])
         .await?;
@@ -885,12 +931,15 @@ async fn conf_mutation_without_epoch_fails_closed<S: KeyVaultStore + Send + Sync
     // put_wrapped_key_envelope against an unversioned workspace ->
     // WKEK_EPOCH_STALE.
     let envelope = store
-        .put_wrapped_key_envelope(&WrappedKeyEnvelope {
-            workspace_id: workspace.clone(),
-            epoch: 1,
-            device_id: [4u8; 32],
-            envelope_bytes: vec![1, 2, 3],
-        })
+        .put_wrapped_key_envelope(
+            &WrappedKeyEnvelope {
+                workspace_id: workspace.clone(),
+                epoch: 1,
+                device_id: [4u8; 32],
+                envelope_bytes: vec![1, 2, 3],
+            },
+            &resource,
+        )
         .await;
     check(
         envelope.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
@@ -928,14 +977,27 @@ async fn conf_mutation_without_epoch_fails_closed<S: KeyVaultStore + Send + Sync
             expected_signer_pk: blob_commitment_signer_pk()?,
         })
         .await?;
-    store
-        .put_wrapped_key_envelope(&WrappedKeyEnvelope {
-            workspace_id: workspace.clone(),
-            epoch: 1,
-            device_id: [4u8; 32],
-            envelope_bytes: vec![1, 2, 3],
-        })
-        .await?;
+    // L5 one-way commitment ratchet: once the owning resource row is committed
+    // (revision > 0 or a head blob exists), further uncommitted envelope writes
+    // are rejected with BLOB_COMMITMENT_REQUIRED — atomically, in strict L4 ->
+    // L5 order, on EVERY backend. The envelope write above (pre-commit)
+    // succeeded; this post-commit write must fail closed.
+    let post_commit_envelope = store
+        .put_wrapped_key_envelope(
+            &WrappedKeyEnvelope {
+                workspace_id: workspace.clone(),
+                epoch: 1,
+                device_id: [4u8; 32],
+                envelope_bytes: vec![1, 2, 3],
+            },
+            &resource,
+        )
+        .await;
+    check(
+        post_commit_envelope.err().map(ServerError::code)
+            == Some(ErrorCode::BlobCommitmentRequired),
+        "put_wrapped_key_envelope on a committed resource must fail with BLOB_COMMITMENT_REQUIRED",
+    )?;
     Ok(())
 }
 
@@ -1935,12 +1997,15 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
                     3 => {
                         let outcome = classify_mixed(
                             store
-                                .put_wrapped_key_envelope(&WrappedKeyEnvelope {
-                                    workspace_id: workspace.clone(),
-                                    epoch: op as u64 + 1,
-                                    device_id: [worker as u8; 32],
-                                    envelope_bytes: vec![worker as u8; 8],
-                                })
+                                .put_wrapped_key_envelope(
+                                    &WrappedKeyEnvelope {
+                                        workspace_id: workspace.clone(),
+                                        epoch: op as u64 + 1,
+                                        device_id: [worker as u8; 32],
+                                        envelope_bytes: vec![worker as u8; 8],
+                                    },
+                                    &resource_b,
+                                )
                                 .await,
                         )?;
                         if outcome == MixedOutcome::Accepted {
