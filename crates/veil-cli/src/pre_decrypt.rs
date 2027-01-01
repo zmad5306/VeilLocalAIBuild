@@ -513,15 +513,15 @@ pub struct GateInputs<'a> {
     /// - `true`: a revoked signer may be accepted IF AND ONLY IF
     ///   [`GateInputs::historical_roster`] proves a genuine pre-revocation
     ///   snapshot at `(signer_root_generation, signer_roster_seq)` — signed by
-    ///   the SAME pinned Owner `RPK_u` — showing the signer device `Active` and
+    ///   the writer's `signer_root_key` — showing the signer device `Active` and
     ///   `signer_roster_seq` strictly below the latest roster sequence. A
     ///   post-revocation signature (signer roster state at/after the revocation
     ///   sequence) ALWAYS fails closed, even with this flag set.
     pub pre_revocation_document: bool,
     /// Optional historical roster snapshot for genuine pre-revocation opens:
     /// the roster state at `(signer_root_generation, signer_roster_seq)` where
-    /// the signer device was still `Active`. Must be signed by the pinned
-    /// Owner `RPK_u`. `None` means "current open" — a revoked signer then
+    /// the signer device was still `Active`. Must be signed by the writer's
+    /// `signer_root_key`. `None` means "current open" — a revoked signer then
     /// fails closed unconditionally.
     pub historical_roster: Option<SignedStatement<DeviceRosterStatement>>,
 }
@@ -564,14 +564,23 @@ pub fn verify_before_decrypt(
         return Err(CliError::verification_failed("signer-user-mismatch"));
     }
     // Cross-identity key consistency: whenever two of the three identities
-    // share a user id, they must share the same root key.
-    if inputs.owner_user_id == inputs.writer_user_id && owner_rpk != writer_rpk {
+    // share a user id, they must share the same root key (constant-time).
+    if inputs.owner_user_id == inputs.writer_user_id
+        && (owner_rpk.len() != writer_rpk.len()
+            || !bool::from(owner_rpk.as_slice().ct_eq(writer_rpk)))
+    {
         return Err(CliError::PinRollbackDetected);
     }
-    if inputs.owner_user_id == &inputs.rotator.statement.user_id && owner_rpk != rotator_rpk {
+    if inputs.owner_user_id == &inputs.rotator.statement.user_id
+        && (owner_rpk.len() != rotator_rpk.len()
+            || !bool::from(owner_rpk.as_slice().ct_eq(rotator_rpk)))
+    {
         return Err(CliError::PinRollbackDetected);
     }
-    if inputs.writer_user_id == &inputs.rotator.statement.user_id && writer_rpk != rotator_rpk {
+    if inputs.writer_user_id == &inputs.rotator.statement.user_id
+        && (writer_rpk.len() != rotator_rpk.len()
+            || !bool::from(writer_rpk.as_slice().ct_eq(rotator_rpk)))
+    {
         return Err(CliError::PinRollbackDetected);
     }
     // TOFU + constant-time pins: Owner root key against `owner_user_id`,
@@ -659,18 +668,18 @@ pub fn verify_before_decrypt(
         inputs.rotator.statement.root_generation,
         inputs.rotator.statement.roster_seq,
     )?;
-    // Advance the Owner identity pin only when the Owner is a distinct identity
-    // from both the writer and the rotator; otherwise the writer/rotator pin
-    // already carries the same root key and counters.
+    // Pin the Owner identity TOFU-style ONLY when the Owner is a distinct
+    // identity from both the writer and the rotator; otherwise the
+    // writer/rotator pin already carries the same root key. Crucially, the
+    // Owner's IdentityPin counters are NEVER derived from the writer's roster
+    // statement: `pin_root_key_if_absent` binds the Owner's root key with
+    // zeroed counters when absent and constant-time verifies when present, so
+    // a distinct Owner can never be locked out by cross-writer sequence
+    // numbers and no partial cross-store mutation window exists.
     if inputs.owner_user_id != inputs.writer_user_id
         && inputs.owner_user_id != &inputs.rotator.statement.user_id
     {
-        identity_store.verify_and_advance(
-            inputs.owner_user_id,
-            owner_rpk,
-            inputs.roster.statement.root_generation,
-            inputs.roster.statement.roster_seq,
-        )?;
+        identity_store.pin_root_key_if_absent(inputs.owner_user_id, owner_rpk)?;
     }
     Ok(approval)
 }
@@ -860,8 +869,8 @@ fn verify_roster_step(inputs: &GateInputs<'_>) -> Result<()> {
     // Data-derived pre/post-revocation rule: a freshness commitment whose signer
     // device is Revoked in the current verified roster fails closed UNLESS
     // `pre_revocation_document` is set AND a genuine historical roster snapshot
-    // at (signer_root_generation, signer_roster_seq) — signed by the SAME
-    // pinned Owner RPK_u with signer_roster_seq strictly below the latest —
+    // at (signer_root_generation, signer_roster_seq) — signed by the writer's
+    // signer_root_key with signer_roster_seq strictly below the latest —
     // proves the signer device was Active pre-revocation. When
     // `pre_revocation_document` is false, a revoked signer device fails closed
     // unconditionally: no historical snapshot can rescue it.
@@ -884,8 +893,8 @@ fn verify_roster_step(inputs: &GateInputs<'_>) -> Result<()> {
 ///
 /// 1. [`GateInputs::pre_revocation_document`] is `true` (a historical snapshot
 ///    can NEVER rescue a current open);
-/// 2. the snapshot signature strictly verifies against the pinned Owner `RPK_u`
-///    ([`GateInputs::signer_root_key`]);
+/// 2. the snapshot signature strictly verifies against the writer's
+///    `signer_root_key` ([`GateInputs::signer_root_key`]);
 /// 3. no duplicate `device_id` entries in the snapshot;
 /// 4. `hist.user_id == roster.user_id`,
 ///    `hist.root_generation == freshness.signer_root_generation`,

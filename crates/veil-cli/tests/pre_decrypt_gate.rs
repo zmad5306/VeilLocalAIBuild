@@ -1565,17 +1565,10 @@ fn zero_knowledge_error_surface_and_pin_files_leak_no_secrets() -> TestResult {
 // strictly against the Owner's distinct root key.
 // ---------------------------------------------------------------------------
 
-/// Build a shared-team [`GateInputs`]: the roster is signed by the writer's
-/// own root key (`writer_root_signer`) and declares `writer_user_id`; the
-/// authority statement is signed by the Owner's distinct root key and carries
-/// the writer with `writer_role`. The caller overrides the identity/root-key
-/// fields on the returned inputs.
-// Clippy's `too_many_arguments` is not warranted here: this helper mirrors the
-// 11-field `GateInputs` struct one-for-one, and bundling the fields into a
-// tuple would obscure the fixture wiring.
-#[allow(clippy::too_many_arguments)]
-fn shared_team_inputs<'a>(
-    fx: &'a GateFixture,
+/// Grouped parameters for [`shared_team_inputs`]: bundles the writer identity,
+/// the signed statements, and the Owner root-key fields so the helper needs no
+/// argument-count suppression.
+struct SharedTeamParams<'a> {
     writer_user: &'a UserId,
     writer_device: DeviceId,
     writer_root_signer: &'a SigningKey,
@@ -1586,14 +1579,31 @@ fn shared_team_inputs<'a>(
     sealed_blob: &'a [u8],
     owner_user_id: &'a UserId,
     owner_root_key: &'a VerifyingKey,
+    /// Writer roster counters `(root_generation, roster_seq)`; defaults to
+    /// `(1, 1)` for the standard shared-team fixtures.
+    writer_roster_counters: Option<(u64, u64)>,
+}
+
+/// Build a shared-team [`GateInputs`]: the roster is signed by the writer's
+/// own root key (`writer_root_signer`) and declares `writer_user_id`; the
+/// authority statement is signed by the Owner's distinct root key and carries
+/// the writer with `writer_role`.
+fn shared_team_inputs<'a>(
+    fx: &'a GateFixture,
+    params: SharedTeamParams<'a>,
 ) -> TestResult<GateInputs<'a>> {
+    let (root_generation, roster_seq) = params.writer_roster_counters.unwrap_or((1, 1));
     let roster = fx.sign_roster_as(
-        writer_root_signer,
-        writer_user.clone(),
-        1,
-        1,
+        params.writer_root_signer,
+        params.writer_user.clone(),
+        root_generation,
+        roster_seq,
         vec![
-            fx.device_record_with_dpk(writer_device, *writer_root_vk, DeviceStatus::Active),
+            fx.device_record_with_dpk(
+                params.writer_device.clone(),
+                *params.writer_root_vk,
+                DeviceStatus::Active,
+            ),
             fx.device_record_with_dpk(
                 device_id("device-rotator")?,
                 fx.rotator_signer.verifying_key(),
@@ -1607,15 +1617,15 @@ fn shared_team_inputs<'a>(
         resource_id: &fx.resource_id,
         roster,
         rotator,
-        owner_root_key,
-        owner_user_id,
-        writer_user_id: writer_user,
-        signer_root_key: writer_root_vk,
+        owner_root_key: params.owner_root_key,
+        owner_user_id: params.owner_user_id,
+        writer_user_id: params.writer_user,
+        signer_root_key: params.writer_root_vk,
         rotator_root_key: &fx.rotator_root_vk,
-        authority,
-        wkek_epoch,
-        freshness,
-        sealed_blob,
+        authority: params.authority,
+        wkek_epoch: params.wkek_epoch,
+        freshness: params.freshness,
+        sealed_blob: params.sealed_blob,
         pre_revocation_document: false,
         historical_roster: None,
     })
@@ -1737,16 +1747,19 @@ fn shared_team_admin_and_editor_writer_open_end_to_end_with_distinct_owner_key()
         )?;
         let inputs = shared_team_inputs(
             &fx,
-            &writer_user,
-            writer_device.clone(),
-            &writer_root_signer,
-            &writer_root_vk,
-            authority,
-            epoch,
-            freshness,
-            &fx.sealed_blob,
-            &owner_user,
-            &owner_root_vk,
+            SharedTeamParams {
+                writer_user: &writer_user,
+                writer_device: writer_device.clone(),
+                writer_root_signer: &writer_root_signer,
+                writer_root_vk: &writer_root_vk,
+                authority,
+                wkek_epoch: epoch,
+                freshness,
+                sealed_blob: &fx.sealed_blob,
+                owner_user_id: &owner_user,
+                owner_root_key: &owner_root_vk,
+                writer_roster_counters: None,
+            },
         )?;
         let (_, pt) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &real)
             .map_err(|e| fail(format!("shared-team {writer_name} open: {e}")))?;
@@ -1836,16 +1849,19 @@ fn shared_team_viewer_and_non_member_writer_fail_closed_before_decryption() -> T
     )?;
     let inputs = shared_team_inputs(
         &fx,
-        &viewer_user,
-        viewer_device.clone(),
-        &viewer_signer,
-        &viewer_root_vk,
-        authority,
-        epoch,
-        freshness,
-        &fx.sealed_blob,
-        &owner_user,
-        &owner_root_vk,
+        SharedTeamParams {
+            writer_user: &viewer_user,
+            writer_device: viewer_device.clone(),
+            writer_root_signer: &viewer_signer,
+            writer_root_vk: &viewer_root_vk,
+            authority,
+            wkek_epoch: epoch,
+            freshness,
+            sealed_blob: &fx.sealed_blob,
+            owner_user_id: &owner_user,
+            owner_root_key: &owner_root_vk,
+            writer_roster_counters: None,
+        },
     )?;
     let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
         .err()
@@ -1897,16 +1913,19 @@ fn shared_team_viewer_and_non_member_writer_fail_closed_before_decryption() -> T
     )?;
     let inputs = shared_team_inputs(
         &fx,
-        &outsider_user,
-        outsider_device.clone(),
-        &outsider_signer,
-        &outsider_root_vk,
-        authority,
-        epoch,
-        freshness,
-        &fx.sealed_blob,
-        &owner_user,
-        &owner_root_vk,
+        SharedTeamParams {
+            writer_user: &outsider_user,
+            writer_device: outsider_device.clone(),
+            writer_root_signer: &outsider_signer,
+            writer_root_vk: &outsider_root_vk,
+            authority,
+            wkek_epoch: epoch,
+            freshness,
+            sealed_blob: &fx.sealed_blob,
+            owner_user_id: &owner_user,
+            owner_root_key: &owner_root_vk,
+            writer_roster_counters: None,
+        },
     )?;
     let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
         .err()
@@ -1976,16 +1995,19 @@ fn shared_team_forged_or_swapped_owner_root_key_fails_closed() -> TestResult {
     )?;
     let inputs = shared_team_inputs(
         &fx,
-        &writer_user,
-        writer_device.clone(),
-        &writer_root_signer,
-        &writer_root_vk,
-        authority,
-        epoch,
-        freshness,
-        &fx.sealed_blob,
-        &owner_user,
-        &attacker_root_vk,
+        SharedTeamParams {
+            writer_user: &writer_user,
+            writer_device: writer_device.clone(),
+            writer_root_signer: &writer_root_signer,
+            writer_root_vk: &writer_root_vk,
+            authority,
+            wkek_epoch: epoch,
+            freshness,
+            sealed_blob: &fx.sealed_blob,
+            owner_user_id: &owner_user,
+            owner_root_key: &attacker_root_vk,
+            writer_roster_counters: None,
+        },
     )?;
     let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
         .err()
@@ -2023,16 +2045,19 @@ fn shared_team_forged_or_swapped_owner_root_key_fails_closed() -> TestResult {
     let real = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
     let inputs = shared_team_inputs(
         &fx,
-        &writer_user,
-        writer_device.clone(),
-        &writer_root_signer,
-        &writer_root_vk,
-        authority,
-        epoch,
-        freshness,
-        &fx.sealed_blob,
-        &owner_user,
-        &owner_root_vk,
+        SharedTeamParams {
+            writer_user: &writer_user,
+            writer_device: writer_device.clone(),
+            writer_root_signer: &writer_root_signer,
+            writer_root_vk: &writer_root_vk,
+            authority,
+            wkek_epoch: epoch,
+            freshness,
+            sealed_blob: &fx.sealed_blob,
+            owner_user_id: &owner_user,
+            owner_root_key: &owner_root_vk,
+            writer_roster_counters: None,
+        },
     )?;
     let (_, pt) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &real)
         .map_err(|e| fail(format!("first shared-team open: {e}")))?;
@@ -2063,16 +2088,19 @@ fn shared_team_forged_or_swapped_owner_root_key_fails_closed() -> TestResult {
     )?;
     let inputs = shared_team_inputs(
         &fx,
-        &writer_user,
-        writer_device.clone(),
-        &writer_root_signer,
-        &writer_root_vk,
-        attacker_authority,
-        epoch,
-        freshness,
-        &fx.sealed_blob,
-        &owner_user,
-        &attacker_root_vk,
+        SharedTeamParams {
+            writer_user: &writer_user,
+            writer_device: writer_device.clone(),
+            writer_root_signer: &writer_root_signer,
+            writer_root_vk: &writer_root_vk,
+            authority: attacker_authority,
+            wkek_epoch: epoch,
+            freshness,
+            sealed_blob: &fx.sealed_blob,
+            owner_user_id: &owner_user,
+            owner_root_key: &attacker_root_vk,
+            writer_roster_counters: None,
+        },
     )?;
     let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
         .err()
@@ -2109,16 +2137,19 @@ fn shared_team_forged_or_swapped_owner_root_key_fails_closed() -> TestResult {
     )?;
     let inputs = shared_team_inputs(
         &fx,
-        &writer_user,
-        writer_device.clone(),
-        &writer_root_signer,
-        &writer_root_vk,
-        authority,
-        epoch,
-        freshness,
-        &fx.sealed_blob,
-        &impostor_owner,
-        &owner_root_vk,
+        SharedTeamParams {
+            writer_user: &writer_user,
+            writer_device: writer_device.clone(),
+            writer_root_signer: &writer_root_signer,
+            writer_root_vk: &writer_root_vk,
+            authority,
+            wkek_epoch: epoch,
+            freshness,
+            sealed_blob: &fx.sealed_blob,
+            owner_user_id: &impostor_owner,
+            owner_root_key: &owner_root_vk,
+            writer_roster_counters: None,
+        },
     )?;
     let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
         .err()
@@ -2142,6 +2173,205 @@ fn shared_team_forged_or_swapped_owner_root_key_fails_closed() -> TestResult {
     check(
         owner_pin.rpk_u.as_slice() == owner_root_vk.as_bytes(),
         "owner identity pin must remain the genuine Owner root key",
+    )?;
+    Ok(())
+}
+
+/// Regression test for Issue #63: a distinct Workspace Owner must NEVER be
+/// locked out (or have its IdentityPin counters poisoned) by a writer's
+/// high `(root_generation, roster_seq)` roster lineage. Sequence: the Owner
+/// opens writer-A's doc whose roster declares `(root_generation=2,
+/// roster_seq=50)`, then opens writer-B's doc with lower `(1, 1)` counters,
+/// then an Owner-authored doc with `(1, 1)` counters — all three opens pass
+/// the gate and decrypt end-to-end, and the Owner's pin counters stay `(0, 0)`
+/// (never advanced from any writer's roster statement).
+#[test]
+fn shared_team_distinct_owner_not_locked_out_by_high_seq_writer() -> TestResult {
+    let fx = GateFixture::new("shared-team-owner-lockout")?;
+    let real = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
+
+    let owner_user = user_id("owner-user")?;
+    let owner_root_signer = signing_key(0x60);
+    let owner_root_vk = owner_root_signer.verifying_key();
+
+    // Writer A: high roster lineage (root_generation=2, roster_seq=50).
+    let writer_a_user = user_id("writer-a")?;
+    let writer_a_signer = signing_key(0x61);
+    let writer_a_vk = writer_a_signer.verifying_key();
+    let writer_a_device = device_id("device-writer-a")?;
+    let authority_a = sign_shared_authority(
+        &fx,
+        &owner_user,
+        &writer_a_user,
+        WorkspaceRole::Editor,
+        &owner_root_signer,
+        1,
+        1,
+    )?;
+    let epoch = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let freshness_a = sign_shared_freshness(
+        &fx,
+        &writer_a_signer,
+        writer_a_user.clone(),
+        writer_a_device.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+    )?;
+    let inputs_a = shared_team_inputs(
+        &fx,
+        SharedTeamParams {
+            writer_user: &writer_a_user,
+            writer_device: writer_a_device,
+            writer_root_signer: &writer_a_signer,
+            writer_root_vk: &writer_a_vk,
+            authority: authority_a,
+            wkek_epoch: epoch,
+            freshness: freshness_a,
+            sealed_blob: &fx.sealed_blob,
+            owner_user_id: &owner_user,
+            owner_root_key: &owner_root_vk,
+            writer_roster_counters: Some((2, 50)),
+        },
+    )?;
+    let (_, pt_a) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs_a, &real)
+        .map_err(|e| fail(format!("writer-A high-seq open: {e}")))?;
+    check(
+        pt_a.as_slice() == fx.plaintext.as_slice(),
+        "writer-A plaintext mismatch",
+    )?;
+
+    // Writer B: LOW roster lineage (1, 1) — must NOT trip a
+    // PinRollbackDetected against the Owner's pin.
+    let writer_b_user = user_id("writer-b")?;
+    let writer_b_signer = signing_key(0x62);
+    let writer_b_vk = writer_b_signer.verifying_key();
+    let writer_b_device = device_id("device-writer-b")?;
+    let authority_b = sign_shared_authority(
+        &fx,
+        &owner_user,
+        &writer_b_user,
+        WorkspaceRole::Editor,
+        &owner_root_signer,
+        1,
+        1,
+    )?;
+    let epoch = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let freshness_b = sign_shared_freshness(
+        &fx,
+        &writer_b_signer,
+        writer_b_user.clone(),
+        writer_b_device.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+    )?;
+    let inputs_b = shared_team_inputs(
+        &fx,
+        SharedTeamParams {
+            writer_user: &writer_b_user,
+            writer_device: writer_b_device,
+            writer_root_signer: &writer_b_signer,
+            writer_root_vk: &writer_b_vk,
+            authority: authority_b,
+            wkek_epoch: epoch,
+            freshness: freshness_b,
+            sealed_blob: &fx.sealed_blob,
+            owner_user_id: &owner_user,
+            owner_root_key: &owner_root_vk,
+            writer_roster_counters: Some((1, 1)),
+        },
+    )?;
+    let (_, pt_b) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs_b, &real)
+        .map_err(|e| fail(format!("writer-B low-seq open: {e}")))?;
+    check(
+        pt_b.as_slice() == fx.plaintext.as_slice(),
+        "writer-B plaintext mismatch",
+    )?;
+
+    // Owner-authored doc with LOW (1, 1) roster counters: the Owner identity
+    // must not be locked out by writer-A's (2, 50) lineage.
+    let owner_writer_device = device_id("device-owner-writer")?;
+    let authority_o = sign_shared_authority(
+        &fx,
+        &owner_user,
+        &owner_user,
+        WorkspaceRole::Owner,
+        &owner_root_signer,
+        1,
+        1,
+    )?;
+    let epoch = fx.sign_epoch(&fx.rotator_signer, 1, 1)?;
+    let freshness_o = sign_shared_freshness(
+        &fx,
+        &owner_root_signer,
+        owner_user.clone(),
+        owner_writer_device.clone(),
+        fx.blob_sha256,
+        [0u8; 32],
+    )?;
+    let inputs_o = shared_team_inputs(
+        &fx,
+        SharedTeamParams {
+            writer_user: &owner_user,
+            writer_device: owner_writer_device,
+            writer_root_signer: &owner_root_signer,
+            writer_root_vk: &owner_root_vk,
+            authority: authority_o,
+            wkek_epoch: epoch,
+            freshness: freshness_o,
+            sealed_blob: &fx.sealed_blob,
+            owner_user_id: &owner_user,
+            owner_root_key: &owner_root_vk,
+            writer_roster_counters: Some((1, 1)),
+        },
+    )?;
+    let (_, pt_o) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs_o, &real)
+        .map_err(|e| fail(format!("owner-authored low-seq open: {e}")))?;
+    check(
+        pt_o.as_slice() == fx.plaintext.as_slice(),
+        "owner-authored plaintext mismatch",
+    )?;
+
+    // The Owner's IdentityPin counters must NEVER inherit writer-A's
+    // (2, 50) lineage: `pin_root_key_if_absent` binds them at (0, 0) while
+    // the Owner is only a distinct-identity observer, and the final
+    // Owner-authored open (where the Owner IS the writer) legitimately
+    // advances the pin to exactly its own (1, 1) — never (2, 50).
+    let owner_pin = fx
+        .identity_store
+        .pin(&owner_user)
+        .map_err(|e| fail(format!("{e}")))?
+        .ok_or_else(|| fail("owner pin missing"))?;
+    check(
+        owner_pin.rpk_u.as_slice() == owner_root_vk.as_bytes(),
+        "owner identity pin must carry the owner root key",
+    )?;
+    check(
+        owner_pin.root_generation == 1 && owner_pin.highest_roster_seq == 1,
+        "owner identity pin counters must reflect only the Owner-authored roster, never a writer lineage",
+    )?;
+
+    // Writer pins carry their OWN root keys, independent of each other.
+    let writer_a_pin = fx
+        .identity_store
+        .pin(&writer_a_user)
+        .map_err(|e| fail(format!("{e}")))?
+        .ok_or_else(|| fail("writer-A pin missing"))?;
+    check(
+        writer_a_pin.rpk_u.as_slice() == writer_a_vk.as_bytes()
+            && writer_a_pin.root_generation == 2
+            && writer_a_pin.highest_roster_seq == 50,
+        "writer-A pin must carry writer-A's root key and (2, 50) counters",
+    )?;
+    let writer_b_pin = fx
+        .identity_store
+        .pin(&writer_b_user)
+        .map_err(|e| fail(format!("{e}")))?
+        .ok_or_else(|| fail("writer-B pin missing"))?;
+    check(
+        writer_b_pin.rpk_u.as_slice() == writer_b_vk.as_bytes()
+            && writer_b_pin.root_generation == 1
+            && writer_b_pin.highest_roster_seq == 1,
+        "writer-B pin must carry writer-B's root key and (1, 1) counters",
     )?;
     Ok(())
 }

@@ -198,6 +198,70 @@ impl IdentityPinStore {
         self.persist(&file)
     }
 
+    /// TOFU-pin a user's identity root key WITHOUT advancing any counters.
+    ///
+    /// Semantics:
+    /// - **Absent pin:** the user is inserted with a fresh
+    ///   `(root_generation = 0, highest_roster_seq = 0)` pin — the counters
+    ///   are seeded at zero because this entry is NOT derived from any roster
+    ///   statement; it exists solely to bind the identity to its root key. The
+    ///   hard `max_pinned_users` cap is enforced before insertion.
+    /// - **Present pin:** the observed `rpk_u` is constant-time verified
+    ///   (length check + [`subtle::ConstantTimeEq`]) against the pinned key;
+    ///   a mismatch fails closed with [`CliError::PinRollbackDetected`]. The
+    ///   existing `root_generation` / `highest_roster_seq` counters are NEVER
+    ///   read-modified by this method — they can only regress via
+    ///   [`IdentityPinStore::verify_and_advance`] driven by a genuine roster
+    ///   statement for this user's own identity.
+    ///
+    /// This keeps a distinct Workspace Owner's IdentityPin counters independent
+    /// of any writer's roster lineage (no Owner lockout from cross-writer
+    /// sequence numbers).
+    ///
+    /// # Errors
+    ///
+    /// - [`CliError::VerificationFailed`] when `rpk_u` is empty.
+    /// - [`CliError::PinCapExceeded`] when the user is absent and the pin
+    ///   count cap is reached.
+    /// - [`CliError::PinRollbackDetected`] when the user is already pinned
+    ///   under a different root key.
+    /// - I/O errors from the hardened pin-file layer.
+    pub fn pin_root_key_if_absent(&self, user: &UserId, rpk_u: &[u8]) -> Result<()> {
+        if rpk_u.is_empty() {
+            return Err(CliError::verification_failed("empty-rpk"));
+        }
+        let _lock = PinFileLock::acquire(&self.path, self.lock_timeout)?;
+        let mut file = self.load()?;
+        let key = user.as_str().to_owned();
+        match file.pins.get(&key) {
+            None => {
+                if file.pins.len() >= self.max_pinned_users {
+                    return Err(CliError::pin_cap_exceeded(
+                        PinCapKind::Count,
+                        self.max_pinned_users,
+                    ));
+                }
+                file.pins.insert(
+                    key,
+                    IdentityPin {
+                        rpk_u: rpk_u.to_vec(),
+                        root_generation: 0,
+                        highest_roster_seq: 0,
+                    },
+                );
+            }
+            Some(pin) => {
+                // Constant-time comparison: a silent root-key swap must never
+                // be observable via timing. Counters are left untouched.
+                if pin.rpk_u.len() != rpk_u.len() || !bool::from(pin.rpk_u.as_slice().ct_eq(rpk_u))
+                {
+                    return Err(CliError::PinRollbackDetected);
+                }
+            }
+        }
+        self.persist(&file)
+    }
+
     /// Look up the current pin for `user`, if any.
     ///
     /// # Errors
@@ -457,6 +521,149 @@ mod tests {
     }
 
     #[test]
+    fn pin_root_key_if_absent_tofu_inserts_zero_counters_never_regresses() {
+        let path = temp_path("pin-if-absent");
+        let store = IdentityPinStore::open(&path).unwrap();
+
+        // Absent: TOFU insert of (rpk, 0, 0).
+        store
+            .pin_root_key_if_absent(&user("owner"), &[5u8; 32])
+            .unwrap();
+        let pin = store.pin(&user("owner")).unwrap().unwrap();
+        assert_eq!(pin.rpk_u, vec![5u8; 32]);
+        assert_eq!(pin.root_generation, 0);
+        assert_eq!(pin.highest_roster_seq, 0);
+
+        // Present-same: idempotent no-op, counters untouched.
+        store
+            .pin_root_key_if_absent(&user("owner"), &[5u8; 32])
+            .unwrap();
+        let pin = store.pin(&user("owner")).unwrap().unwrap();
+        assert_eq!(pin.rpk_u, vec![5u8; 32]);
+        assert_eq!(pin.root_generation, 0);
+        assert_eq!(pin.highest_roster_seq, 0);
+
+        // Counters advanced by a genuine roster lineage are never lowered by
+        // pin_root_key_if_absent.
+        store
+            .verify_and_advance(&user("owner"), &[5u8; 32], 3, 42)
+            .unwrap();
+        store
+            .pin_root_key_if_absent(&user("owner"), &[5u8; 32])
+            .unwrap();
+        let pin = store.pin(&user("owner")).unwrap().unwrap();
+        assert_eq!(pin.root_generation, 3);
+        assert_eq!(pin.highest_roster_seq, 42);
+
+        // Present-mismatch: constant-time ct_eq rejection (same and different
+        // length both fail closed with PinRollbackDetected); pin unchanged.
+        assert_eq!(
+            store
+                .pin_root_key_if_absent(&user("owner"), &[6u8; 32])
+                .err(),
+            Some(CliError::PinRollbackDetected)
+        );
+        assert_eq!(
+            store
+                .pin_root_key_if_absent(&user("owner"), &[5u8; 31])
+                .err(),
+            Some(CliError::PinRollbackDetected)
+        );
+        let pin = store.pin(&user("owner")).unwrap().unwrap();
+        assert_eq!(pin.rpk_u, vec![5u8; 32]);
+
+        // Empty rpk rejected; no pin created for a new user.
+        assert!(store.pin_root_key_if_absent(&user("owner"), &[]).is_err());
+        assert!(store
+            .pin_root_key_if_absent(&user("new-user"), &[])
+            .is_err());
+        assert!(store.pin(&user("new-user")).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn pin_root_key_if_absent_cap_enforced_only_for_absent_users() {
+        let path = temp_path("pin-if-absent-cap");
+        let store = IdentityPinStore::with_limits(&path, 2, LOCK_TIMEOUT).unwrap();
+        store
+            .pin_root_key_if_absent(&user("u1"), &[1u8; 32])
+            .unwrap();
+        store
+            .pin_root_key_if_absent(&user("u2"), &[2u8; 32])
+            .unwrap();
+        // At cap: an absent user fails closed with the standard count-cap error.
+        assert_eq!(
+            store.pin_root_key_if_absent(&user("u3"), &[3u8; 32]).err(),
+            Some(CliError::pin_cap_exceeded(PinCapKind::Count, 2))
+        );
+        assert_eq!(store.pinned_count().unwrap(), 2);
+        assert!(store.pin(&user("u3")).unwrap().is_none());
+        // An already-pinned user with a matching key still verifies at cap.
+        store
+            .pin_root_key_if_absent(&user("u1"), &[1u8; 32])
+            .unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn pin_root_key_if_absent_concurrent_never_regresses_counters() {
+        // Concurrent pin_root_key_if_absent calls for the same user must all
+        // observe a consistent (rpk, 0, 0) pin and never regress counters that
+        // a concurrent verify_and_advance lineage has advanced.
+        let path = temp_path("pin-if-absent-concurrent");
+        {
+            let store = IdentityPinStore::open(&path).unwrap();
+            store
+                .verify_and_advance(&user("owner"), &[7u8; 32], 3, 42)
+                .unwrap();
+        }
+        let handles: Vec<std::thread::JoinHandle<()>> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    // Zero timeout: contention must fail closed, never reset.
+                    let result =
+                        IdentityPinStore::with_limits(&path, 64, std::time::Duration::ZERO);
+                    if let Ok(store) = result {
+                        // Matching key: idempotent no-op, counters untouched.
+                        store
+                            .pin_root_key_if_absent(&user("owner"), &[7u8; 32])
+                            .unwrap();
+                        let pin = store.pin(&user("owner")).unwrap().unwrap();
+                        assert_eq!(pin.rpk_u, vec![7u8; 32]);
+                        assert_eq!(pin.root_generation, 3);
+                        assert_eq!(pin.highest_roster_seq, 42);
+                        // Mismatching key: fails closed, never overwrites.
+                        assert_eq!(
+                            store
+                                .pin_root_key_if_absent(&user("owner"), &[8u8; 32])
+                                .err(),
+                            Some(CliError::PinRollbackDetected)
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                &result,
+                                Err(CliError::Io(err))
+                                    if err.kind() == std::io::ErrorKind::AlreadyExists
+                            ),
+                            "unexpected error from zero-timeout open: {result:?}"
+                        );
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let store = IdentityPinStore::open(&path).unwrap();
+        let pin = store.pin(&user("owner")).unwrap().unwrap();
+        assert_eq!(pin.root_generation, 3);
+        assert_eq!(pin.highest_roster_seq, 42);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn concurrent_open_never_wipes_populated_pins() {
         // Locked init: many concurrent opens of an existing store must all
         // observe the same populated pins — never a TOCTOU wipe back to empty.
@@ -476,18 +683,33 @@ mod tests {
                     // (CliError::Io(AlreadyExists)); any other error fails.
                     let result =
                         IdentityPinStore::with_limits(&path, 64, std::time::Duration::ZERO);
-                    if let Ok(store) = result {
-                        assert_eq!(store.pinned_count().unwrap(), 1);
-                        assert!(store.pin(&user("alice")).unwrap().is_some());
-                    } else {
-                        assert!(
-                            matches!(
-                                &result,
-                                Err(CliError::Io(err))
-                                    if err.kind() == std::io::ErrorKind::AlreadyExists
-                            ),
-                            "unexpected error from zero-timeout open: {result:?}"
-                        );
+                    match result {
+                        Ok(store) => {
+                            // Every zero-timeout read must either return the
+                            // exact expected value or fail ONLY with the
+                            // expected AlreadyExists contention error.
+                            match store.pinned_count() {
+                                Ok(count) => assert_eq!(count, 1),
+                                Err(err) => assert!(
+                                    matches!(&err, CliError::Io(e)
+                                        if e.kind() == std::io::ErrorKind::AlreadyExists),
+                                    "unexpected error from zero-timeout pinned_count: {err:?}"
+                                ),
+                            }
+                            match store.pin(&user("alice")) {
+                                Ok(pin) => assert!(pin.is_some()),
+                                Err(err) => assert!(
+                                    matches!(&err, CliError::Io(e)
+                                        if e.kind() == std::io::ErrorKind::AlreadyExists),
+                                    "unexpected error from zero-timeout pin: {err:?}"
+                                ),
+                            }
+                        }
+                        Err(err) => assert!(
+                            matches!(&err, CliError::Io(e)
+                                if e.kind() == std::io::ErrorKind::AlreadyExists),
+                            "unexpected error from zero-timeout open: {err:?}"
+                        ),
                     }
                 })
             })
