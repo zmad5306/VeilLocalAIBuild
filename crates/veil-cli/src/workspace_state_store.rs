@@ -585,17 +585,22 @@ impl WorkspaceStateStore {
         key_version: u64,
         prev_blob_sha256: Option<&[u8; 32]>,
     ) -> Result<()> {
+        // Stage ALL mutations on a cloned file so the documented invariant
+        // "no mutation occurs unless Ok is returned" holds even when the
+        // resource validation (second half) fails after the workspace half
+        // already mutated. The caller's file is only overwritten on success.
+        let mut staged = file.clone();
         // ---- Workspace validation + in-memory mutation ----
         let ws_key = workspace.as_str().to_owned();
-        match file.workspaces.get(&ws_key) {
+        match staged.workspaces.get(&ws_key) {
             None => {
-                if file.workspaces.len() >= self.max_pinned_workspaces {
+                if staged.workspaces.len() >= self.max_pinned_workspaces {
                     return Err(CliError::pin_cap_exceeded(
                         PinCapKind::Count,
                         self.max_pinned_workspaces,
                     ));
                 }
-                file.workspaces.insert(
+                staged.workspaces.insert(
                     ws_key,
                     WorkspacePin {
                         authority_seq,
@@ -630,7 +635,7 @@ impl WorkspaceStateStore {
                 }
                 if let Some(owner) = owner_rpk_u {
                     if pinned_owner_hex.is_none() {
-                        let entry = file
+                        let entry = staged
                             .workspaces
                             .get_mut(&ws_key)
                             .ok_or(CliError::PinRollbackDetected)?;
@@ -638,7 +643,7 @@ impl WorkspaceStateStore {
                     }
                 }
                 let (pinned_authority_seq, pinned_wk_version, pinned_genesis_wk_version) = {
-                    let p = file
+                    let p = staged
                         .workspaces
                         .get(&ws_key)
                         .ok_or(CliError::PinRollbackDetected)?;
@@ -661,14 +666,14 @@ impl WorkspaceStateStore {
                     if wkek_key_commitment.ct_eq(&pinned).unwrap_u8() != 1u8 {
                         return Err(CliError::PinRollbackDetected);
                     }
-                    let entry = file
+                    let entry = staged
                         .workspaces
                         .get_mut(&ws_key)
                         .ok_or(CliError::PinRollbackDetected)?;
                     entry.authority_seq = entry.authority_seq.max(authority_seq);
                     entry.genesis_wk_version = entry.genesis_wk_version.max(genesis_wk_version);
                 } else {
-                    let entry = file
+                    let entry = staged
                         .workspaces
                         .get_mut(&ws_key)
                         .ok_or(CliError::PinRollbackDetected)?;
@@ -682,9 +687,9 @@ impl WorkspaceStateStore {
 
         // ---- Resource validation + in-memory mutation ----
         let res_key = resource_key(workspace, resource);
-        match file.resources.get(&res_key) {
+        match staged.resources.get(&res_key) {
             None => {
-                if self.resource_count(file, workspace) >= self.max_pinned_resources {
+                if self.resource_count(&staged, workspace) >= self.max_pinned_resources {
                     return Err(CliError::pin_cap_exceeded(
                         PinCapKind::Count,
                         self.max_pinned_resources,
@@ -696,7 +701,7 @@ impl WorkspaceStateStore {
                 if revision > 1 && prev_blob_sha256.is_some_and(|prev| *prev == [0u8; 32]) {
                     return Err(CliError::PinRollbackDetected);
                 }
-                file.resources.insert(
+                staged.resources.insert(
                     res_key,
                     ResourcePin {
                         highest_revision: revision,
@@ -729,7 +734,7 @@ impl WorkspaceStateStore {
                         return Err(CliError::PinRollbackDetected);
                     }
                 }
-                let entry = file
+                let entry = staged
                     .resources
                     .get_mut(&res_key)
                     .ok_or(CliError::PinRollbackDetected)?;
@@ -742,6 +747,9 @@ impl WorkspaceStateStore {
             }
         }
 
+        // Every validation passed: commit the staged mutations to the caller's
+        // file exactly once.
+        *file = staged;
         Ok(())
     }
 
@@ -1273,7 +1281,15 @@ mod tests {
             &[1u8; 32],
             Some(&[7u8; 32]),
         )?;
-        store.verify_and_advance_resource(&ws("w1")?, &res("r1")?, 1, &[9u8; 32], 1, 1, None)?;
+        store.verify_and_advance_resource(
+            &ws("w1")?,
+            &res("r1")?,
+            1,
+            &[9u8; 32],
+            1,
+            1,
+            Some(&[0u8; 32]),
+        )?;
         let before = std::fs::read_to_string(&path)?;
         // Combined advance with a NEW resource exceeds the cap: must fail with
         // zero persisted mutation (workspace + resource pins unchanged on disk).

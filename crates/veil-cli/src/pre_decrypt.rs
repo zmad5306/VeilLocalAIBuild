@@ -653,6 +653,39 @@ pub fn verify_before_decrypt(
     //
     // The workspace's `owner_rpk_u` binding is the OWNER root key — never the
     // writer's `signer_root_key`.
+    let persist_workspace =
+        |file: &crate::workspace_state_store::WorkspaceStateFile| -> Result<()> {
+            workspace_store.persist(file)
+        };
+    commit_step_7(
+        identity_store,
+        workspace_store,
+        inputs,
+        rpk_u,
+        owner_rpk,
+        &approval,
+        &persist_workspace,
+    )?;
+    Ok(approval)
+}
+
+/// Step 7's two-phase commit, extracted so the workspace persist step is
+/// injectable crate-internally (tests drive a failing closure while the
+/// production gate passes a closure that persists the workspace state file).
+///
+/// Lock ordering is fixed: identity pin file lock -> workspace state file
+/// lock. Both files are loaded once and validated ENTIRELY in memory before
+/// either file is persisted; if the workspace persist fails, the identity
+/// file is restored to its prior bytes so no partial commit is observable.
+fn commit_step_7(
+    identity_store: &IdentityPinStore,
+    workspace_store: &WorkspaceStateStore,
+    inputs: &GateInputs<'_>,
+    rpk_u: &[u8],
+    owner_rpk: &[u8],
+    approval: &GateApproval,
+    persist_workspace: &dyn Fn(&crate::workspace_state_store::WorkspaceStateFile) -> Result<()>,
+) -> Result<()> {
     let identity_lock = crate::pin_file::PinFileLock::acquire(
         identity_store.path(),
         identity_store.lock_timeout(),
@@ -713,19 +746,20 @@ pub fn verify_before_decrypt(
         Some(&inputs.freshness.statement.prev_blob_sha256),
     )?;
 
-    // Phase 2: persist the identity file AT MOST ONCE, then the workspace
-    // file AT MOST ONCE. A failed second persist restores the identity
-    // file's prior bytes so no partial commit is observable.
+    // Phase 2: persist the identity file AT MOST ONCE, then invoke the
+    // workspace persist step AT MOST ONCE. A failed workspace persist
+    // restores the identity file's prior bytes so no partial commit is
+    // observable.
     identity_store.persist(&identity_file)?;
-    if let Err(err) = workspace_store.persist(&workspace_file) {
-        // Best-effort rollback of the first file; the original I/O error is
+    if let Err(err) = persist_workspace(&workspace_file) {
+        // Best-effort rollback of the first file; the original error is
         // returned either way (fail-closed, zero-leak).
         let _ = identity_store.restore_from_file(&prior_identity_file);
         return Err(err);
     }
     drop(workspace_lock);
     drop(identity_lock);
-    Ok(approval)
+    Ok(())
 }
 
 /// Steps 2-6: statement signature verification, roster/revocation rules,
@@ -1429,35 +1463,6 @@ mod tests {
         .map_err(crypto_err)
     }
 
-    /// Sign a roster statement whose devices carry an explicit `ed25519_dpk`
-    /// (used by the dual-role rpk-mismatch regression test).
-    #[expect(dead_code, reason = "reserved for future dual-role mismatch coverage")]
-    fn signed_roster_with_dpk(
-        signer: &SigningKey,
-        user_id: &UserId,
-        root_generation: u64,
-        roster_seq: u64,
-        signer_device: &DeviceId,
-        ed25519_dpk: [u8; veil_crypto::signing::ED25519_PK_LEN],
-    ) -> crate::error::Result<SignedStatement<DeviceRosterStatement>> {
-        SignedStatement::sign(
-            signer,
-            DeviceRosterStatement {
-                user_id: user_id.clone(),
-                root_generation,
-                roster_seq,
-                devices: vec![DeviceRecord {
-                    device_id: signer_device.clone(),
-                    x25519_pk: [0u8; 32],
-                    ml_kem_ek: [0u8; veil_crypto::kem_wrap::ML_KEM_768_EK_LEN],
-                    ed25519_dpk,
-                    status: DeviceStatus::Active,
-                }],
-            },
-        )
-        .map_err(crypto_err)
-    }
-
     fn roster(
         fx: &Fixture,
         status: DeviceStatus,
@@ -2136,67 +2141,139 @@ mod tests {
         Ok(())
     }
 
-    /// Injected post-workspace-advance I/O failure: when the workspace state
-    /// file's parent directory becomes unwritable AFTER the identity batch has
-    /// validated (simulating a second-persist failure), the gate must roll the
-    /// identity file back to its prior bytes — no partial commit is observable
-    /// through the public store API.
+    /// Injected post-identity-persist failure: the workspace persist step is
+    /// replaced by a closure that (a) proves the UPDATED identity bytes
+    /// (genuinely advancing `roster_seq`) were temporarily persisted at
+    /// `identity_store.path()` when the workspace step ran, then (b) returns
+    /// an I/O error. The gate must roll the identity file back so BOTH stores
+    /// end byte-identical to their pre-call state.
     #[test]
     fn step7_injected_persist_failure_rolls_back_identity_file() -> crate::error::Result<()> {
         let fx = fixture("io-rollback")?;
+        // First open pins (root_generation = 1, roster_seq = 1).
         let inputs = build_inputs(&fx)?;
-        // Warm the stores once so both pin files exist with prior content.
         verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)?;
         let identity_before = read_store_bytes(fx.identity_store.path())?;
-        let workspace_dir = fx
-            .workspace_path
-            .parent()
-            .ok_or(CliError::PinFileCorrupt)?
-            .to_path_buf();
-        // Inject the failure: make the workspace state file's directory
-        // unwritable so the workspace persist fails while the identity persist
-        // would otherwise have succeeded.
-        set_dir_read_only(&workspace_dir)?;
-        let err = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs)
-            .err()
-            .ok_or(CliError::verification_failed("expected-io-failure"))?;
-        restore_dir_writable(&workspace_dir);
-        // The injected failure surfaced as an I/O error.
+        let workspace_before = read_store_bytes(fx.workspace_store.path())?;
+
+        // Second open: the writer roster GENUINELY advances roster_seq to 2, so
+        // the identity file's persisted bytes would differ from the prior state
+        // if the rollback did not happen.
+        let mut inputs = build_inputs(&fx)?;
+        // The writer roster must GENUINELY advance roster_seq to 2. In this
+        // fixture owner/writer/rotator all share one identity, so the rotator
+        // statement is cloned from the ADVANCED roster too — otherwise the
+        // rotator's own Advance entry (roster_seq = 1) would regress the
+        // coalesced max counter for the shared user and fail closed with
+        // `PinRollbackDetected` before the injected closure ever runs.
+        let advanced = signed_roster(
+            &fx.signer,
+            &fx.writer_user_id,
+            1,
+            2,
+            &fx.signer_device,
+            &fx.signer_root_key,
+        )?;
+        inputs.roster = advanced.clone();
+        inputs.rotator = advanced;
+
+        // Inject the failure: the workspace persist step observes the
+        // temporarily persisted, advanced identity bytes, then fails with a
+        // typed I/O error.
+        let observed = std::cell::RefCell::new(None::<Vec<u8>>);
+        let observed_ref = &observed;
+        let err = super::commit_step_7(
+            &fx.identity_store,
+            &fx.workspace_store,
+            &inputs,
+            fx.signer_root_key.as_bytes(),
+            fx.signer_root_key.as_bytes(),
+            &GateApproval {
+                workspace_id: fx.workspace_id.clone(),
+                resource_id: fx.resource_id.clone(),
+                revision: 1,
+                authority_seq: 1,
+                genesis_wk_version: 1,
+                wk_version: 1,
+                // Must match the fixture's actual epoch commitment, otherwise
+                // the workspace advance fails closed with PinRollbackDetected
+                // before the injected persist closure ever runs.
+                wkek_key_commitment: veil_crypto::signing::wkek_key_commitment(&[0xAAu8; 32]),
+                blob_sha256: fx.blob_sha256,
+                opaque_blob_id: veil_crypto::blob_stream::OpaqueBlobName::random()
+                    .map_err(crypto_err)?,
+            },
+            &|_file| {
+                // The identity file on disk must already hold the ADVANCED
+                // counters (roster_seq = 2) — genuinely different from the
+                // prior bytes — proving phase 1 committed before the injected
+                // failure.
+                let current = std::fs::read(fx.identity_store.path()).map_err(CliError::Io)?;
+                assert_ne!(
+                    current, identity_before,
+                    "identity file must have advanced before the injected failure"
+                );
+                *observed_ref.borrow_mut() = Some(current);
+                Err(CliError::verification_failed("injected-io-failure"))
+            },
+        )
+        .err()
+        .ok_or(CliError::verification_failed("expected-injected-failure"))?;
+        assert_eq!(err, CliError::verification_failed("injected-io-failure"));
+
+        // The closure genuinely observed the advanced identity bytes.
         assert!(
-            matches!(err, CliError::Io(_)),
-            "expected an I/O error, got {err:?}"
+            observed.borrow().is_some(),
+            "the injected closure must run after the identity persist"
         );
-        // The identity file was rolled back to its prior bytes: zero partial
-        // commit through the public API.
+        // BOTH stores are byte-identical to their pre-call state: the identity
+        // file was rolled back and the workspace file was never touched.
         assert_eq!(read_store_bytes(fx.identity_store.path())?, identity_before);
+        assert_eq!(
+            read_store_bytes(fx.workspace_store.path())?,
+            workspace_before
+        );
         cleanup(&fx);
         Ok(())
     }
 
-    /// Best-effort chmod helper: mark a directory read-only (POSIX) so the
-    /// next file creation inside it fails with a permission error.
-    #[cfg(unix)]
-    fn set_dir_read_only(dir: &std::path::Path) -> crate::error::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o500);
-        std::fs::set_permissions(dir, perms).map_err(CliError::Io)
+    /// Workspace validation failure inside Step 7 (workspace cap of zero):
+    /// the identity store is NEVER persisted when the workspace advance fails
+    /// in-memory validation — both stores stay byte-identical.
+    #[test]
+    fn step7_workspace_validation_failure_never_persists_identity() -> crate::error::Result<()> {
+        let fx = fixture("ws-cap-zero")?;
+        // A workspace store that can never pin any workspace: every advance
+        // fails with `PinCapExceeded` during in-memory validation, BEFORE the
+        // identity file is persisted.
+        let capped_workspace_path = fx.workspace_path.clone();
+        let capped_workspace = WorkspaceStateStore::with_limits(
+            &capped_workspace_path,
+            0,
+            crate::workspace_state_store::DEFAULT_MAX_PINNED_RESOURCES,
+            fx.workspace_store.lock_timeout(),
+        )?;
+        let inputs = build_inputs(&fx)?;
+        let identity_before = read_store_bytes(fx.identity_store.path())?;
+        let workspace_before = read_store_bytes(capped_workspace.path())?;
+        let err = verify_before_decrypt(&fx.identity_store, &capped_workspace, &inputs)
+            .err()
+            .ok_or(CliError::PinCapExceeded {
+                kind: crate::error::PinCapKind::Count,
+                limit: 0,
+            })?;
+        assert_eq!(
+            err,
+            CliError::PinCapExceeded {
+                kind: crate::error::PinCapKind::Count,
+                limit: 0
+            }
+        );
+        // The identity store was never persisted: byte-identical (and the pin
+        // file may not even exist yet for a first-encounter fixture).
+        assert_eq!(read_store_bytes(fx.identity_store.path())?, identity_before);
+        assert_eq!(read_store_bytes(capped_workspace.path())?, workspace_before);
+        cleanup(&fx);
+        Ok(())
     }
-
-    #[cfg(not(unix))]
-    fn set_dir_read_only(_dir: &std::path::Path) -> crate::error::Result<()> {
-        // Non-POSIX hosts cannot inject the failure; the test skips itself by
-        // returning a typed error the caller never sees on Unix CI.
-        Err(CliError::verification_failed("io-injection-unsupported"))
-    }
-
-    /// Restore a directory's writable permissions after an injected failure.
-    #[cfg(unix)]
-    fn restore_dir_writable(dir: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o700);
-        let _ = std::fs::set_permissions(dir, perms);
-    }
-
-    #[cfg(not(unix))]
-    fn restore_dir_writable(_dir: &std::path::Path) {}
 }

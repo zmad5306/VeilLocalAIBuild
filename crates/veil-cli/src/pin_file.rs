@@ -69,43 +69,27 @@ const ENOTDIR_ERRNO: i32 = libc::ENOTDIR;
 #[cfg(unix)]
 const EISDIR_ERRNO: i32 = libc::EISDIR;
 
-/// Pure, host-independent decision for a Windows path prefix: a plain drive
-/// letter (`C:`) or its `\\?\` verbatim-disk spelling is accepted as a local
-/// disk prefix; UNC, device, and every other verbatim/non-disk prefix is a
-/// traversal hazard.
+/// Whether a Windows path prefix is an accepted local-disk prefix: a plain
+/// drive letter (`C:`) or its `\\?\` verbatim-disk spelling is accepted; UNC,
+/// device, and every other verbatim/non-disk prefix is a traversal hazard.
 ///
-/// Expressed over a plain boolean pair (`is_disk`, `is_verbatim_disk`) so the
-/// exact rule is unit-tested on every host, including Linux CI, without any
-/// Windows-only std types.
-#[cfg(any(windows, test))]
-fn prefix_kind_is_accepted(is_disk: bool, is_verbatim_disk: bool) -> bool {
-    is_disk || is_verbatim_disk
+/// `std::path::PrefixComponent` and `std::path::Prefix` exist on ALL hosts, so
+/// this exact code type-checks on Linux CI with no `#[cfg(windows)]` gate. On
+/// Unix, `Path::components()` simply never yields `Component::Prefix`.
+fn is_accepted_windows_prefix(prefix: &std::path::PrefixComponent<'_>) -> bool {
+    use std::path::Prefix;
+    matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
 }
 
-/// Whether a Windows path prefix is an accepted local-disk prefix, mapping the
-/// std `PrefixKind` onto [`prefix_kind_is_accepted`]. Windows-only: the
-/// `PrefixKind` variants do not exist on other hosts.
-#[cfg(windows)]
-fn is_accepted_windows_prefix(kind: &std::path::PrefixKind) -> bool {
-    use std::path::PrefixKind;
-    let (is_disk, is_verbatim_disk) = match kind {
-        PrefixKind::Disk(_) => (true, false),
-        PrefixKind::VerbatimDisk(_) => (false, true),
-        _ => (false, false),
-    };
-    prefix_kind_is_accepted(is_disk, is_verbatim_disk)
-}
-
-/// Whether a path component is a traversal hazard: empty, `..`, or an
-/// absolute/root component. Windows disk prefixes are accepted ONLY as the
-/// leading component of the path (checked by [`validate_path`]); anywhere else
-/// they are hazards.
+/// Whether a path component is a traversal hazard: empty, `..`, an
+/// absolute/root component, or ANY Windows prefix. [`validate_path`] consumes
+/// the single permitted leading `(Prefix(Disk|VerbatimDisk), RootDir)` pair
+/// before this check runs, so every remaining `Component::Prefix(_)` —
+/// including a non-leading or UNC/device disk prefix — is rejected here
+/// unconditionally.
 fn is_traversal_component(component: &Component) -> bool {
     match component {
         Component::ParentDir | Component::RootDir => true,
-        #[cfg(windows)]
-        Component::Prefix(kind) => !is_accepted_windows_prefix(kind),
-        #[cfg(not(windows))]
         Component::Prefix(_) => true,
         Component::Normal(_) | Component::CurDir => false,
     }
@@ -135,10 +119,11 @@ fn validate_path(path: &Path) -> Result<()> {
     // A single leading Windows disk prefix is permitted only when directly
     // followed by a RootDir and at least one real component (e.g.
     // `C:\Users\name\pin.json`). Bare drives, UNC, device, and verbatim
-    // non-disk prefixes remain hazards via `is_traversal_component`.
-    #[cfg(windows)]
-    if let Some(Component::Prefix(kind)) = components.peek() {
-        if is_accepted_windows_prefix(kind) {
+    // non-disk prefixes remain hazards via `is_traversal_component`. This
+    // code compiles on every host (std::path::PrefixComponent exists on all
+    // platforms); on Unix the branch simply never fires.
+    if let Some(Component::Prefix(prefix)) = components.peek() {
+        if is_accepted_windows_prefix(prefix) {
             let _ = components.next();
             if !matches!(components.peek(), Some(Component::RootDir)) {
                 return Err(CliError::SymlinkOrTraversal);
@@ -180,14 +165,25 @@ fn validate_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Pure, host-independent matcher for the exact canonical macOS root aliases:
+/// only `/var -> private/var` and `/tmp -> private/tmp` (exact `Path`
+/// equality, never stringly-typed) may be followed. Every other link —
+/// including a `/var` pointing elsewhere or a `/var/folders` child — is a
+/// traversal hazard.
+#[cfg(target_os = "macos")]
+fn is_macos_canonical_root_symlink(link: &Path, target: &Path) -> bool {
+    const ALLOWED: [(&str, &str); 2] = [("/var", "private/var"), ("/tmp", "private/tmp")];
+    ALLOWED
+        .iter()
+        .any(|(l, t)| link == Path::new(l) && target == Path::new(t))
+}
 /// Whether a resolved symlink is an exact, canonical OS root alias that may be
-/// followed: on macOS only `/var -> private/var` and `/tmp -> private/tmp`;
-/// every other link (including a `/var` pointing elsewhere) is rejected.
+/// followed: on macOS only [`is_macos_canonical_root_symlink`]; every other
+/// link is rejected.
 fn is_allowed_symlink_target(link: &Path, target: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
-        const ALLOWED: [(&str, &str); 2] = [("/var", "private/var"), ("/tmp", "private/tmp")];
-        ALLOWED.contains(&(&*link.to_string_lossy(), &*target.to_string_lossy()))
+        is_macos_canonical_root_symlink(link, target)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -524,6 +520,7 @@ mod tests {
     }
 
     /// Create a symlink, ignoring "already exists" races between tests.
+    #[cfg(unix)]
     fn make_symlink(src: &Path, dst: &Path) -> crate::error::Result<()> {
         match std::os::unix::fs::symlink(src, dst) {
             Ok(()) => Ok(()),
@@ -766,19 +763,87 @@ mod tests {
     }
 
     #[test]
+    fn rejects_bare_root_paths() -> crate::error::Result<()> {
+        // A bare root is a traversal hazard on every host: there is no real
+        // component to anchor the path.
+        assert_eq!(
+            read_pin_json::<Sample>(Path::new("/")).err(),
+            Some(CliError::SymlinkOrTraversal)
+        );
+        assert_eq!(
+            write_pin_json_atomic(Path::new("/"), &sample()).err(),
+            Some(CliError::SymlinkOrTraversal)
+        );
+        assert_eq!(
+            PinFileLock::acquire(Path::new("/"), Duration::ZERO).err(),
+            Some(CliError::SymlinkOrTraversal)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_utf8_path_segments() -> crate::error::Result<()> {
+        // Non-UTF-8 segments cannot be validated for NUL/control characters
+        // and are rejected as traversal hazards.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let dir = temp_dir("non-utf8")?;
+            let bad = dir.join(std::ffi::OsStr::from_bytes(b"bad\xff\xfe.json"));
+            assert_eq!(
+                read_pin_json::<Sample>(&bad).err(),
+                Some(CliError::SymlinkOrTraversal)
+            );
+            assert_eq!(
+                write_pin_json_atomic(&bad, &sample()).err(),
+                Some(CliError::SymlinkOrTraversal)
+            );
+            assert_eq!(
+                PinFileLock::acquire(&bad, Duration::ZERO).err(),
+                Some(CliError::SymlinkOrTraversal)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_bare_windows_drive_prefixes() -> crate::error::Result<()> {
+        // Bare drives (`C:`, `C:\`) carry no real component: traversal hazard.
+        for raw in ["C:", r"C:\"] {
+            assert_eq!(
+                validate_path(Path::new(raw)),
+                Err(CliError::SymlinkOrTraversal),
+                "path must be rejected: {raw}"
+            );
+            assert_eq!(
+                read_pin_json::<Sample>(Path::new(raw)).err(),
+                Some(CliError::SymlinkOrTraversal),
+                "read must be rejected: {raw}"
+            );
+        }
+        // A bare drive followed by a relative spelling (`C:rel.json`) is
+        // rejected: the prefix must be directly followed by a RootDir.
+        assert_eq!(
+            validate_path(Path::new(r"C:rel.json")),
+            Err(CliError::SymlinkOrTraversal)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn accepts_windows_drive_prefix_paths() -> crate::error::Result<()> {
         // A single leading Disk/VerbatimDisk prefix followed by a RootDir and
-        // at least one real component is accepted on Windows. The rule is
-        // host-independent (test-gated helper), so Linux CI exercises it too.
+        // at least one real component is accepted on Windows. The prefix
+        // helpers compile on every host, but on non-Windows hosts
+        // `Path::components()` never yields a prefix, so drive-letter paths
+        // parse as plain relative paths and must not fail validation.
         for raw in [
             r"C:\Users\name\pin.json",
             r"C:/Users/name/pin.json",
             r"\\?\C:\Users\name\pin.json",
         ] {
-            // On Windows these must be accepted; on other hosts the drive
-            // prefix never parses, so validate_path only needs to not accept
-            // them as a bare hazard-free path — assert acceptance on Windows
-            // and non-failure elsewhere.
             #[cfg(windows)]
             assert_eq!(
                 validate_path(Path::new(raw)),
@@ -793,12 +858,6 @@ mod tests {
 
     #[test]
     fn rejects_windows_bare_drive_bare_root_and_unc_device_prefixes() -> crate::error::Result<()> {
-        // The pure prefix rule accepts only plain drive letters and verbatim
-        // disk prefixes; UNC, device, and every other verbatim/non-disk
-        // prefix kind is a traversal hazard.
-        assert!(prefix_kind_is_accepted(true, false));
-        assert!(prefix_kind_is_accepted(false, true));
-        assert!(!prefix_kind_is_accepted(false, false));
         // UNC prefixes and verbatim non-disk prefixes (device paths like
         // \\.\COM1) remain traversal hazards on Windows; on other hosts they
         // never parse as Windows prefixes at all, so only the host-independent
@@ -819,15 +878,54 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "macos", test))]
     #[test]
-    #[allow(
-        non_snake_case,
-        reason = "test name mirrors the macOS rule it exercises"
-    )]
-    fn macOS_symlink_allowlist_permits_only_exact_var_and_tmp_targets() -> crate::error::Result<()>
+    fn macos_symlink_allowlist_permits_only_exact_var_and_tmp_targets() -> crate::error::Result<()>
     {
-        // The exact canonical OS root aliases are permitted...
+        // The pure matcher is host-independent: positive cases are the exact
+        // canonical aliases (positive assertions run on macOS, where the
+        // wrapper delegates to this matcher)...
+        #[cfg(target_os = "macos")]
+        {
+            assert!(is_macos_canonical_root_symlink(
+                Path::new("/var"),
+                Path::new("private/var")
+            ));
+            assert!(is_macos_canonical_root_symlink(
+                Path::new("/tmp"),
+                Path::new("private/tmp")
+            ));
+        }
+        // ...and every other (link, target) pair is rejected.
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!is_macos_canonical_root_symlink(
+                Path::new("/var"),
+                Path::new("private/etc")
+            ));
+            assert!(!is_macos_canonical_root_symlink(
+                Path::new("/var"),
+                Path::new("/usr/local")
+            ));
+            assert!(!is_macos_canonical_root_symlink(
+                Path::new("/tmp"),
+                Path::new("private/var")
+            ));
+            assert!(!is_macos_canonical_root_symlink(
+                Path::new("/etc"),
+                Path::new("private/etc")
+            ));
+            // Symlinked children under /var or /tmp are never allowlisted.
+            assert!(!is_macos_canonical_root_symlink(
+                Path::new("/var/folders"),
+                Path::new("private/var/folders")
+            ));
+            assert!(!is_macos_canonical_root_symlink(
+                Path::new("/tmp/evil"),
+                Path::new("private/tmp")
+            ));
+        }
+        // On macOS the gated wrapper delegates to the pure matcher; on other
+        // hosts the allowlist is empty: nothing is permitted.
         #[cfg(target_os = "macos")]
         {
             assert!(is_allowed_symlink_target(
@@ -838,34 +936,11 @@ mod tests {
                 Path::new("/tmp"),
                 Path::new("private/tmp")
             ));
+            assert!(!is_allowed_symlink_target(
+                Path::new("/var"),
+                Path::new("private/etc")
+            ));
         }
-        // Every other target (including a /var pointing elsewhere) is not.
-        assert!(!is_allowed_symlink_target(
-            Path::new("/var"),
-            Path::new("private/etc")
-        ));
-        assert!(!is_allowed_symlink_target(
-            Path::new("/var"),
-            Path::new("/usr/local")
-        ));
-        assert!(!is_allowed_symlink_target(
-            Path::new("/tmp"),
-            Path::new("private/var")
-        ));
-        assert!(!is_allowed_symlink_target(
-            Path::new("/etc"),
-            Path::new("private/etc")
-        ));
-        // Symlinked children under /var or /tmp are never allowlisted.
-        assert!(!is_allowed_symlink_target(
-            Path::new("/var/folders"),
-            Path::new("private/var/folders")
-        ));
-        assert!(!is_allowed_symlink_target(
-            Path::new("/tmp/evil"),
-            Path::new("private/tmp")
-        ));
-        // On non-macOS hosts the allowlist is empty: nothing is permitted.
         #[cfg(not(target_os = "macos"))]
         {
             assert!(!is_allowed_symlink_target(

@@ -402,13 +402,20 @@ impl IdentityPinStore {
     /// [`CliError::PinRollbackDetected`], or I/O errors from the hardened
     /// pin-file layer — always with zero persisted mutation.
     pub fn verify_and_advance_batch(&self, updates: &[IdentityUpdate<'_>]) -> Result<()> {
+        // Reject empty root keys BEFORE any lock is taken (documented contract).
+        for update in updates {
+            if update.rpk_u().is_empty() {
+                return Err(CliError::verification_failed("empty-rpk"));
+            }
+        }
         // ONE lock acquisition for the whole transaction.
         let _lock = PinFileLock::acquire(&self.path, self.lock_timeout)?;
         // ONE load for the whole transaction.
         let mut file = self.load()?;
-        // Shared validation core (empty-rpk, constant-time rpk checks,
-        // intra-batch max coalescing, monotonicity, atomic cap enforcement):
-        // identical logic drives the pre-decrypt gate's two-phase Step 7.
+        // Shared validation core (constant-time rpk checks, per-entry
+        // monotonicity against pre-existing pins, intra-batch max coalescing,
+        // atomic cap enforcement): identical logic drives the pre-decrypt
+        // gate's two-phase Step 7.
         self.validate_batch_in_memory(&mut file, updates)?;
         // ---- persist AT MOST ONCE ----
         self.persist(&file)
@@ -506,6 +513,27 @@ impl IdentityPinStore {
                 }
             }
         }
+        // Validate EVERY Advance entry's counters against the pre-existing pin
+        // BEFORE any max() coalescing: a rolled-back entry (even one paired
+        // with a higher entry for the same user) rejects the ENTIRE batch.
+        for update in updates {
+            if let IdentityUpdate::Advance {
+                user,
+                root_generation,
+                roster_seq,
+                ..
+            } = *update
+            {
+                if let Some(pin) = file.pins.get(user.as_str()) {
+                    if root_generation < pin.root_generation {
+                        return Err(CliError::PinRollbackDetected);
+                    }
+                    if roster_seq < pin.highest_roster_seq {
+                        return Err(CliError::PinRollbackDetected);
+                    }
+                }
+            }
+        }
         // Apply Advance counters (max coalescing) and validate against the
         // pre-existing pins.
         for update in updates {
@@ -532,14 +560,6 @@ impl IdentityPinStore {
                     || !bool::from(pin.rpk_u.as_slice().ct_eq(entry.rpk_u.as_slice()))
                 {
                     return Err(CliError::PinRollbackDetected);
-                }
-                if entry.has_advance {
-                    if entry.root_generation < pin.root_generation {
-                        return Err(CliError::PinRollbackDetected);
-                    }
-                    if entry.roster_seq < pin.highest_roster_seq {
-                        return Err(CliError::PinRollbackDetected);
-                    }
                 }
             }
         }
@@ -632,6 +652,16 @@ mod tests {
     /// fail-closed lock-contention error (`CliError::Io(AlreadyExists)`).
     fn is_zero_timeout_contention(err: &CliError) -> bool {
         matches!(err, CliError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
+    }
+
+    /// Whether a `Duration::ZERO` store call failed with the expected
+    /// fail-closed contention error — either lock contention
+    /// (`AlreadyExists`) or a monotonicity rejection (`PinRollbackDetected`
+    /// when a concurrent writer advanced the counters between load and
+    /// persist). Both are legitimate fail-closed outcomes under zero-timeout
+    /// contention; anything else fails the test.
+    fn is_zero_timeout_tolerated(err: &CliError) -> bool {
+        is_zero_timeout_contention(err) || err == &CliError::PinRollbackDetected
     }
 
     #[test]
@@ -904,10 +934,15 @@ mod tests {
                     // tolerated for EVERY zero-timeout call.
                     match IdentityPinStore::with_limits(&path, 64, std::time::Duration::ZERO) {
                         Ok(store) => {
-                            succeeded.fetch_add(1, Ordering::SeqCst);
-                            // Matching key: idempotent no-op, counters untouched.
+                            // Matching key: idempotent no-op, counters
+                            // untouched. Only the expected fail-closed
+                            // contention outcome is tolerated under zero
+                            // timeout; the success arm counts toward the
+                            // "at least one worker fully succeeded" assertion.
                             match store.pin_root_key_if_absent(&user("owner")?, &[7u8; 32]) {
-                                Ok(()) => {}
+                                Ok(()) => {
+                                    succeeded.fetch_add(1, Ordering::SeqCst);
+                                }
                                 Err(err) => assert!(
                                     is_zero_timeout_contention(&err),
                                     "unexpected error from zero-timeout pin_root_key_if_absent: {err:?}"
@@ -933,7 +968,10 @@ mod tests {
                                         "mismatching key must fail closed",
                                     ));
                                 }
-                                Err(err) => assert_eq!(err, CliError::PinRollbackDetected),
+                                Err(err) => assert!(
+                                    is_zero_timeout_tolerated(&err),
+                                    "unexpected error from zero-timeout mismatching-key pin: {err:?}"
+                                ),
                             }
                         }
                         Err(err) => assert!(
@@ -1157,6 +1195,95 @@ mod tests {
         let after = std::fs::read(&path)?;
         assert_eq!(before, after, "failed batch must not mutate the pin file");
         assert!(store.pin(&bob)?.is_none());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rejects_split_counter_rollback_for_one_user() -> crate::error::Result<()> {
+        let path = temp_path("batch-split-rollback");
+        let store = IdentityPinStore::open(&path)?;
+        let alice = user("alice")?;
+        // Pre-existing pin: (gen=5, seq=10).
+        store.verify_and_advance(&alice, &[1u8; 32], 5, 10)?;
+        let before = std::fs::read(&path)?;
+        // Split-counter rollback: entry A regresses root_generation (6 >= 5 ok,
+        // but seq 1 < 10 regresses) and entry B regresses roster_seq (gen 1 < 5,
+        // seq 12 >= 10 ok). Neither entry alone regresses BOTH counters, but
+        // EACH violates monotonicity against the pre-existing pin, so pre-
+        // coalescing max() must NOT mask either regression.
+        let err = store
+            .verify_and_advance_batch(&[
+                IdentityUpdate::Advance {
+                    user: &alice,
+                    rpk_u: &[1u8; 32],
+                    root_generation: 6,
+                    roster_seq: 1,
+                },
+                IdentityUpdate::Advance {
+                    user: &alice,
+                    rpk_u: &[1u8; 32],
+                    root_generation: 1,
+                    roster_seq: 12,
+                },
+            ])
+            .err()
+            .ok_or(CliError::verification_failed("expected-rollback"))?;
+        assert_eq!(err, CliError::PinRollbackDetected);
+        let after = std::fs::read(&path)?;
+        assert_eq!(
+            before, after,
+            "rolled-back batch must not mutate the pin file"
+        );
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rejects_mixed_valid_and_rolled_back_entries() -> crate::error::Result<()> {
+        let path = temp_path("batch-mixed-rollback");
+        let store = IdentityPinStore::open(&path)?;
+        let alice = user("alice")?;
+        // Pre-existing pin: (gen=5, seq=10).
+        store.verify_and_advance(&alice, &[1u8; 32], 5, 10)?;
+        let before = std::fs::read(&path)?;
+        // Mixed batch: entry A is a valid advance (6, 12); entry B is a
+        // rolled-back advance (5, 3 — seq regresses). Pre-coalescing max()
+        // previously masked B; every entry is now validated individually.
+        let err = store
+            .verify_and_advance_batch(&[
+                IdentityUpdate::Advance {
+                    user: &alice,
+                    rpk_u: &[1u8; 32],
+                    root_generation: 6,
+                    roster_seq: 12,
+                },
+                IdentityUpdate::Advance {
+                    user: &alice,
+                    rpk_u: &[1u8; 32],
+                    root_generation: 5,
+                    roster_seq: 3,
+                },
+            ])
+            .err()
+            .ok_or(CliError::verification_failed("expected-rollback"))?;
+        assert_eq!(err, CliError::PinRollbackDetected);
+        let after = std::fs::read(&path)?;
+        assert_eq!(before, after, "mixed batch must not mutate the pin file");
+        // A valid-only batch for the same user still succeeds.
+        store.verify_and_advance_batch(&[IdentityUpdate::Advance {
+            user: &alice,
+            rpk_u: &[1u8; 32],
+            root_generation: 6,
+            roster_seq: 12,
+        }])?;
+        let pin = expect_pin(store.pin(&alice)?)?;
+        assert_eq!(pin.root_generation, 6);
+        assert_eq!(pin.highest_roster_seq, 12);
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
