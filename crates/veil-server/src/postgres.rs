@@ -27,7 +27,8 @@ use crate::store::{
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochStatus, WrappedKeyEnvelope,
+    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus,
+    WrappedKeyEnvelope,
 };
 use crate::verify::verify_wkek_epoch_commitment;
 
@@ -326,24 +327,52 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         row_to_epoch(row)
     }
 
-    async fn rotate_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
+    async fn rotate_wkek_epoch(&self, rotation: &WkekEpochRotation) -> Result<WkekEpoch> {
+        // Strict Ed25519 verification of the WkekEpochCommitment runs EXACTLY
+        // ONCE, BEFORE opening the transaction or acquiring any lock, so
+        // forged/truncated/malleable bytes can never hold DB locks
+        // (pre-verification lock-contention DoS). The decoded wk_version is
+        // bound directly below — zero crypto under DB locks.
+        let statement = verify_wkek_epoch_commitment(
+            &rotation.commitment_raw_bytes,
+            &rotation.expected_signer_pk,
+        )?;
+        if statement.workspace_id != rotation.workspace_id {
+            return Err(crate::store::invalid_input());
+        }
+        if statement.authority_seq < 1 {
+            return Err(crate::store::invalid_input());
+        }
+        crate::store::i64_bound(statement.wk_version)?;
+        crate::store::i64_bound(statement.authority_seq)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        // A STALE current epoch is accepted: rotation is the recovery path that
-        // wraps WKEK(v+1) ACTIVE, so a stale workspace is never bricked. The
-        // anchor row is locked FOR UPDATE, so READ COMMITTED EvalPlanQual
-        // always re-reads the latest committed epoch under contention.
-        let current = lock_current_epoch(&mut tx, workspace_id.as_str())
+        // L4: lock the workspace's current epoch anchor FOR UPDATE. A STALE
+        // current epoch is accepted: rotation is the recovery path that wraps
+        // WKEK(v+1) ACTIVE, so a stale workspace is never bricked. READ
+        // COMMITTED EvalPlanQual always re-reads the latest committed anchor
+        // row under contention.
+        let current = lock_current_epoch(&mut tx, rotation.workspace_id.as_str())
             .await?
             .ok_or_else(crate::store::not_found)?;
         let next_epoch = current
             .epoch
             .checked_add(1)
             .ok_or_else(crate::store::invalid_input)?;
+        // Bind the commitment to this workspace's CURRENT epoch inside the
+        // single atomic critical section: only wk_version == current_epoch + 1
+        // may rotate; every envelope must address the new epoch.
+        if statement.wk_version != next_epoch {
+            return Err(crate::store::invalid_input());
+        }
+        crate::store::validate_rotation_envelopes(rotation, next_epoch)?;
+        // Retire epoch v (L4 history + anchor), then insert epoch v+1 ACTIVE,
+        // the commitment row, and every envelope — all in ONE transaction
+        // (L4 -> L5 order): commit together or not at all.
         sqlx::query(
             "UPDATE workspace_wkek_epochs SET wkek_epoch_status = 'STALE', retired_at = now() \
              WHERE workspace_id = $1 AND epoch = $2",
         )
-        .bind(workspace_id.as_str())
+        .bind(rotation.workspace_id.as_str())
         .bind(i64_try(current.epoch)?)
         .execute(&mut *tx)
         .await
@@ -352,7 +381,7 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             "INSERT INTO workspace_wkek_epochs (workspace_id, epoch, wkek_epoch_status) \
              VALUES ($1, $2, 'ACTIVE')",
         )
-        .bind(workspace_id.as_str())
+        .bind(rotation.workspace_id.as_str())
         .bind(i64_try(next_epoch)?)
         .execute(&mut *tx)
         .await
@@ -362,11 +391,45 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             "UPDATE workspace_wkek_state SET current_epoch = $2, wkek_epoch_status = 'ACTIVE' \
              WHERE workspace_id = $1",
         )
-        .bind(workspace_id.as_str())
+        .bind(rotation.workspace_id.as_str())
         .bind(i64_try(next_epoch)?)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        // Persist the verified commitment (L5) — identical rule to
+        // put_wkek_epoch_commitment, inside the same critical section.
+        sqlx::query(
+            "INSERT INTO wkek_epoch_commitments \
+                 (workspace_id, wk_version, authority_seq, wkek_key_commitment, recipient_devices_hash, statement_bytes) \
+              VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(rotation.workspace_id.as_str())
+        .bind(i64_try(statement.wk_version)?)
+        .bind(i64_try(statement.authority_seq)?)
+        .bind(&statement.wkek_key_commitment[..])
+        .bind(&statement.recipient_devices_hash[..])
+        .bind(&rotation.commitment_raw_bytes[..])
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        // Store every WKEK(v+1) envelope (L5) in the same transaction.
+        for envelope in &rotation.envelopes {
+            sqlx::query(
+                "INSERT INTO wrapped_key_envelopes (workspace_id, epoch, device_id, envelope_bytes) \
+                 VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (workspace_id, epoch, device_id) DO UPDATE \
+                 SET envelope_bytes = EXCLUDED.envelope_bytes",
+            )
+            .bind(envelope.workspace_id.as_str())
+            .bind(i64_try(envelope.epoch)?)
+            // `device_id` is a TEXT column (aligned with `veil_core::DeviceId`);
+            // bind the hex string, never the raw 32-byte slice.
+            .bind(hex::encode(envelope.device_id))
+            .bind(&envelope.envelope_bytes[..])
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
         tx.commit().await.map_err(map_sqlx)?;
         Ok(WkekEpoch {
             epoch: next_epoch,

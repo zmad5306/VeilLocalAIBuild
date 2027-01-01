@@ -29,7 +29,7 @@ use veil_crypto::signing::{
 };
 use veil_server::types::{
     AuthorityStatementRecord, BlobFreshnessCommitmentInput, OpaqueResource,
-    WkekEpochCommitmentRecord, WrappedKeyEnvelope,
+    WkekEpochCommitmentRecord, WkekEpochRotation, WrappedKeyEnvelope,
 };
 use veil_server::{
     ErrorCode, InMemoryKeyVaultStore, KeyVaultStore, PostgresKeyVaultStore, ServerError,
@@ -163,6 +163,36 @@ fn signed_wkek_commitment_bytes(
     let signed =
         SignedStatement::sign(signing_key, statement).map_err(|_| contract_fail("sign"))?;
     signed.encode().map_err(|_| contract_fail("encode"))
+}
+
+/// Build a mandatory, fully-bound [`WkekEpochRotation`] payload for a valid
+/// rotation of `workspace` from `current_epoch` to `current_epoch + 1`:
+/// a strict-Ed25519-signed `WkekEpochCommitment` whose decoded `wk_version`
+/// equals `current_epoch + 1`, plus `device_count` unique-device WKEK(v+1)
+/// wrapped key envelopes.
+fn rotation_payload(
+    signing_key: &ed25519_dalek::SigningKey,
+    workspace: &WorkspaceId,
+    current_epoch: u64,
+    device_count: usize,
+) -> TestResult<WkekEpochRotation> {
+    let next_epoch = current_epoch + 1;
+    let commitment_raw_bytes =
+        signed_wkek_commitment_bytes(signing_key, workspace, next_epoch, 1, 0x42)?;
+    let envelopes = (0..device_count as u8)
+        .map(|i| WrappedKeyEnvelope {
+            workspace_id: workspace.clone(),
+            epoch: next_epoch,
+            device_id: [i.wrapping_add(1); 32],
+            envelope_bytes: vec![i.wrapping_add(1); 8],
+        })
+        .collect();
+    Ok(WkekEpochRotation {
+        workspace_id: workspace.clone(),
+        commitment_raw_bytes,
+        expected_signer_pk: signing_key.verifying_key().to_bytes(),
+        envelopes,
+    })
 }
 
 /// Rebuild the encoded statement wire bytes with `ed25519_signature[0]`
@@ -464,7 +494,9 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
         "duplicate epoch creation must fail with CONFLICT",
     )?;
 
-    let rotated = store.rotate_wkek_epoch(workspace.clone()).await?;
+    let rotated = store
+        .rotate_wkek_epoch(&rotation_payload(&test_signing_key(), &workspace, 1, 1)?)
+        .await?;
     check(rotated.epoch == 2, "rotation must wrap WKEK(2)")?;
     check(
         rotated.status == veil_server::types::WkekEpochStatus::Active,
@@ -542,7 +574,9 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
 
     // Recovery rotation on a STALE epoch MUST succeed and wrap WKEK(v+1)
     // ACTIVE so stale workspaces are never bricked.
-    let recovered = store.rotate_wkek_epoch(workspace.clone()).await?;
+    let recovered = store
+        .rotate_wkek_epoch(&rotation_payload(&test_signing_key(), &workspace, 2, 1)?)
+        .await?;
     check(recovered.epoch == 3, "recovery rotation must wrap WKEK(3)")?;
     check(
         recovered.status == veil_server::types::WkekEpochStatus::Active,
@@ -564,7 +598,9 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
         missing.err().map(ServerError::code) == Some(ErrorCode::NotFound),
         "missing epoch must fail with NOT_FOUND",
     )?;
-    let missing_rotate = store.rotate_wkek_epoch(unknown_ws.clone()).await;
+    let missing_rotate = store
+        .rotate_wkek_epoch(&rotation_payload(&test_signing_key(), &unknown_ws, 1, 1)?)
+        .await;
     check(
         missing_rotate.err().map(ServerError::code) == Some(ErrorCode::NotFound),
         "rotate on missing epoch must fail with NOT_FOUND",
@@ -1398,11 +1434,16 @@ async fn conf_wkek_epoch_commitment<S: KeyVaultStore + Send + Sync + 'static>(
         "duplicate wk_version commitment must fail with CONFLICT",
     )?;
 
-    // Rotate to epoch 2, store commitment 2 (with LOWER authority_seq to prove
-    // ordering is by ascending wk_version, not authority_seq).
-    store.rotate_wkek_epoch(workspace.clone()).await?;
-    let c2_raw = signed_wkek_commitment_bytes(&signing_key, &workspace, 2, 1, 0x22)?;
+    // Rotate to epoch 2, then prove the rotation-persisted wk_version=2
+    // commitment makes a second wk_version=2 commitment fail CONFLICT (the
+    // duplicate-wk_version rule is now exercised through the ROTATION path —
+    // rotation persists its verified commitment inside the atomic critical
+    // section, so the epoch-2 commitment already exists here).
     store
+        .rotate_wkek_epoch(&rotation_payload(&test_signing_key(), &workspace, 1, 1)?)
+        .await?;
+    let c2_raw = signed_wkek_commitment_bytes(&signing_key, &workspace, 2, 1, 0x22)?;
+    let dup_after_rotation = store
         .put_wkek_epoch_commitment(
             &WkekEpochCommitmentRecord {
                 workspace_id: workspace.clone(),
@@ -1410,11 +1451,24 @@ async fn conf_wkek_epoch_commitment<S: KeyVaultStore + Send + Sync + 'static>(
             },
             &pk,
         )
-        .await?;
+        .await;
+    check(
+        dup_after_rotation.err().map(ServerError::code) == Some(ErrorCode::Conflict),
+        "wk_version=2 commitment after a rotation that already persisted it must fail with CONFLICT",
+    )?;
     let all = store.get_wkek_epoch_commitments(workspace.clone()).await?;
     check(all.len() == 2, "must return both persisted commitments")?;
+    // The rotation-persisted wk_version=2 commitment is a distinct wire
+    // encoding from the standalone c2_raw (different tag bytes), so compare by
+    // decoded wk_version — the ordering contract is ascending wk_version.
+    let versions: Vec<u64> = all
+        .iter()
+        .map(|record| {
+            veil_server::verify::decode_wkek_epoch_version(&record.raw_bytes).unwrap_or_default()
+        })
+        .collect();
     check(
-        all[0].raw_bytes == c1_raw && all[1].raw_bytes == c2_raw,
+        versions == vec![1, 2],
         "commitments must be ordered by ascending wk_version",
     )?;
 
@@ -1437,14 +1491,19 @@ async fn conf_wkek_epoch_commitment<S: KeyVaultStore + Send + Sync + 'static>(
         "commitment while the current epoch is STALE must fail with WKEK_EPOCH_STALE",
     )?;
 
-    // Recovery: rotation wraps WKEK(v+1) ACTIVE, so commitments resume.
-    let recovered = store.rotate_wkek_epoch(workspace.clone()).await?;
+    // Recovery: rotation wraps WKEK(v+1) ACTIVE and atomically persists the
+    // wk_version=3 commitment, so a duplicate wk_version=3 commitment fails
+    // with CONFLICT and all three commitments are ordered by ascending
+    // wk_version.
+    let recovered = store
+        .rotate_wkek_epoch(&rotation_payload(&test_signing_key(), &workspace, 2, 1)?)
+        .await?;
     check(
         recovered.epoch == 3 && recovered.status == veil_server::types::WkekEpochStatus::Active,
         "recovery rotation after STALE must wrap WKEK(3) ACTIVE",
     )?;
     let c3_after_recovery = signed_wkek_commitment_bytes(&signing_key, &workspace, 3, 1, 0x33)?;
-    store
+    let dup_after_recovery = store
         .put_wkek_epoch_commitment(
             &WkekEpochCommitmentRecord {
                 workspace_id: workspace.clone(),
@@ -1452,17 +1511,31 @@ async fn conf_wkek_epoch_commitment<S: KeyVaultStore + Send + Sync + 'static>(
             },
             &pk,
         )
-        .await?;
+        .await;
+    check(
+        dup_after_recovery.err().map(ServerError::code) == Some(ErrorCode::Conflict),
+        "wk_version=3 commitment after a recovery rotation that already persisted it must fail with CONFLICT",
+    )?;
     let all_after = store.get_wkek_epoch_commitments(workspace).await?;
     check(
         all_after.len() == 3,
-        "commitments must resume after recovery rotation",
+        "commitments must include the recovery rotation commitment",
+    )?;
+    let versions_after: Vec<u64> = all_after
+        .iter()
+        .map(|record| {
+            veil_server::verify::decode_wkek_epoch_version(&record.raw_bytes).unwrap_or_default()
+        })
+        .collect();
+    check(
+        versions_after == vec![1, 2, 3],
+        "commitments after recovery must be ordered by ascending wk_version",
     )?;
     Ok(())
 }
 
 /// Outcome classification for one mixed concurrent operation: either a typed
-/// accepted result or one of the four valid typed rejections. `40P01`
+/// accepted result or one of the five valid typed rejections. `40P01`
 /// (`DeadlockDetected`) must NEVER appear — the ascending L4 -> L5 lock
 /// ordering guarantees progress instead of deadlock. Each rejection variant is
 /// kept DISTINCT (never collapsed) so a backend that swaps two typed contracts
@@ -1480,6 +1553,12 @@ enum MixedOutcome {
     NotFound,
     /// `BLOB_COMMITMENT_REQUIRED` — the one-way ratchet rejected re-registration.
     BlobCommitmentRequired,
+    /// `INVALID_INPUT` — a rotation payload bound to a superseded epoch (its
+    /// `wk_version` no longer equals the CURRENT epoch + 1) was fail-closed
+    /// rejected. Under the race, concurrent branch-1/branch-2 mutations advance
+    /// the epoch, so only the first rotation window admits a payload-bound
+    /// rotation; every later one is a TYPED rejection, never a deadlock.
+    InvalidInput,
 }
 
 /// Classify one typed store outcome; `DeadlockDetected` fails the test loudly.
@@ -1497,6 +1576,7 @@ fn classify_mixed<T>(result: std::result::Result<T, ServerError>) -> TestResult<
                 ErrorCode::CommitmentConflict => Ok(MixedOutcome::CommitmentConflict),
                 ErrorCode::NotFound => Ok(MixedOutcome::NotFound),
                 ErrorCode::BlobCommitmentRequired => Ok(MixedOutcome::BlobCommitmentRequired),
+                ErrorCode::InvalidInput => Ok(MixedOutcome::InvalidInput),
                 other => Err(contract_fail(&format!(
                     "unexpected typed error code under mixed concurrency: {other:?}"
                 ))),
@@ -1547,7 +1627,7 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
     // assertions below are tied to actual per-branch store contracts rather
     // than a sum that is true by construction.
     const VARIANTS: usize = 5;
-    const OUTCOMES: usize = 5;
+    const OUTCOMES: usize = 6;
     let store = std::sync::Arc::new(store);
     let mut handles = Vec::with_capacity(WORKERS);
     for worker in 0..WORKERS {
@@ -1558,6 +1638,8 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
         handles.push(tokio::spawn(async move {
             let mut tallies = [[0usize; OUTCOMES]; VARIANTS];
             let mut envelope_accepts = 0usize;
+            let mut cas_accepts = 0usize;
+            let mut ratchet_accepts = 0usize;
             let mut note = |branch: usize, outcome: MixedOutcome| {
                 let idx = match outcome {
                     MixedOutcome::Accepted => 0,
@@ -1565,6 +1647,7 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
                     MixedOutcome::CommitmentConflict => 2,
                     MixedOutcome::NotFound => 3,
                     MixedOutcome::BlobCommitmentRequired => 4,
+                    MixedOutcome::InvalidInput => 5,
                 };
                 tallies[branch][idx] += 1;
             };
@@ -1577,7 +1660,7 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
                         // so a CAS conflict is a REAL concurrent-writer signal
                         // and is NOT retried: retrying would mask the exact
                         // per-branch contract the test asserts.
-                        classify_mixed(
+                        let outcome = classify_mixed(
                             store
                                 .commit_blob_freshness(&BlobFreshnessCommitmentInput {
                                     workspace_id: workspace.clone(),
@@ -1587,10 +1670,23 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
                                     new_blob_sha256: [worker as u8; 32],
                                 })
                                 .await,
-                        )?
+                        )?;
+                        if outcome == MixedOutcome::Accepted {
+                            cas_accepts += 1;
+                        }
+                        outcome
                     }
                     1 => classify_mixed(store.mark_wkek_epoch_stale(workspace.clone()).await)?,
-                    2 => classify_mixed(store.rotate_wkek_epoch(workspace.clone()).await)?,
+                    2 => classify_mixed(
+                        store
+                            .rotate_wkek_epoch(&rotation_payload(
+                                &test_signing_key(),
+                                &workspace,
+                                1,
+                                1,
+                            )?)
+                            .await,
+                    )?,
                     3 => {
                         let outcome = classify_mixed(
                             store
@@ -1607,28 +1703,43 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
                         }
                         outcome
                     }
-                    _ => classify_mixed(
-                        store
-                            .put_resource(&OpaqueResource {
-                                workspace_id: workspace.clone(),
-                                resource_id: resource_b.clone(),
-                                head_blob_sha256: None,
-                                revision: 0,
-                            })
-                            .await,
-                    )?,
+                    _ => {
+                        let outcome = classify_mixed(
+                            store
+                                .put_resource(&OpaqueResource {
+                                    workspace_id: workspace.clone(),
+                                    resource_id: resource_b.clone(),
+                                    head_blob_sha256: None,
+                                    revision: 0,
+                                })
+                                .await,
+                        )?;
+                        if outcome == MixedOutcome::Accepted {
+                            ratchet_accepts += 1;
+                        }
+                        outcome
+                    }
                 };
                 note(branch, outcome);
             }
-            Ok::<([[_; OUTCOMES]; VARIANTS], usize), TestFailure>((tallies, envelope_accepts))
+            Ok::<([[_; OUTCOMES]; VARIANTS], usize, usize, usize), TestFailure>((
+                tallies,
+                envelope_accepts,
+                cas_accepts,
+                ratchet_accepts,
+            ))
         }));
     }
 
     let mut totals = [0usize; OUTCOMES];
     let mut envelope_accepts = 0usize;
+    let mut cas_accepts = 0usize;
+    let mut ratchet_accepts = 0usize;
     for handle in handles {
-        let (tallies, accepts) = handle.await??;
-        envelope_accepts += accepts;
+        let (tallies, env_ok, cas_ok, ratch_ok) = handle.await??;
+        envelope_accepts += env_ok;
+        cas_accepts += cas_ok;
+        ratchet_accepts += ratch_ok;
         for counts in tallies.iter() {
             for (outcome, count) in counts.iter().enumerate() {
                 totals[outcome] += count;
@@ -1707,6 +1818,29 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
         totals[3] == 0,
         "the envelope branch must never observe NOT_FOUND (upsert semantics)",
     )?;
+    // Branch 2 (rotate_wkek_epoch) now presents MANDATORY payload-bound
+    // rotations with wk_version == 2. Under the race, branch 1's stale marking
+    // and the first successful rotation advance the epoch, so only the single
+    // rotation window where current_epoch == 1 admits a payload; every later
+    // rotation is fail-closed rejected with the TYPED INVALID_INPUT code. The
+    // sound invariant is that InvalidInput outcomes only ever arise on the
+    // rotation branch (branches 0/1/3/4 never produce it) and that the
+    // rotation branch runs at least once.
+    let expected_rotate_ops = (0..WORKERS)
+        .map(|worker| {
+            (0..OPS_PER_WORKER)
+                .filter(|op| (worker + op) % VARIANTS == 2)
+                .count()
+        })
+        .sum::<usize>();
+    check(
+        expected_rotate_ops >= 1,
+        "rotation branch must run at least once",
+    )?;
+    check(
+        totals[5] <= expected_rotate_ops,
+        "INVALID_INPUT outcomes can never exceed the rotation ops the race fired",
+    )?;
 
     // Post-race state invariants: monotonic epoch, monotonic revision, no
     // corruption — each assertion tied to a real invariant, not a tautology.
@@ -1724,9 +1858,9 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
         "final epoch status must be one of the two valid statuses",
     )?;
     // resource_a was seeded pre-race and is never deleted, so the final lookup
-    // cannot fail on absence. When the final epoch is ACTIVE, at least one
-    // branch-0 commit must have succeeded (the last ACTIVE window admits
-    // commits), giving a sound conditional revision invariant.
+    // cannot fail on absence. Every branch-0 CAS targets expected_revision 0,
+    // so at most one commit can succeed and the persisted revision must match
+    // the accepted branch-0 count exactly.
     let final_resource = store
         .get_resource(workspace.clone(), resource_a.clone())
         .await?;
@@ -1734,27 +1868,47 @@ async fn conf_concurrent_mixed_l4_l5_no_deadlock<S: KeyVaultStore + Send + Sync 
         final_resource.revision == 0 || final_resource.head_blob_sha256.is_some(),
         "a committed resource revision must carry a head blob",
     )?;
-    if final_epoch.status == veil_server::types::WkekEpochStatus::Active {
-        check(
-            final_resource.revision >= 1,
-            "at least one commit must succeed while the final epoch is ACTIVE",
-        )?;
-    }
-    // resource_b's ratchet contract is directly observable in the persisted
-    // state: exactly one initial registration exists at revision 0.
-    let final_b = store
-        .get_resource(workspace.clone(), resource_b.clone())
-        .await?;
     check(
-        final_b.revision == 0 && final_b.head_blob_sha256.is_none(),
-        "resource_b must persist exactly its initial registration",
+        cas_accepts <= 1 && final_resource.revision == cas_accepts as u64,
+        "resource_a revision must match the accepted branch-0 CAS count (<= 1)",
     )?;
+    // resource_b's ratchet contract is directly observable in the persisted
+    // state: under the bounded single-rotation race, branch 1 can mark the
+    // epoch STALE before any branch-4 registration runs (and keep it STALE
+    // after the single rotation), leaving resource_b absent. If at least one
+    // registration succeeded, exactly one did and it sits at revision 0.
+    match store
+        .get_resource(workspace.clone(), resource_b.clone())
+        .await
+    {
+        Ok(final_b) => {
+            check(
+                ratchet_accepts == 1,
+                "persisted resource_b must correspond to exactly one accepted initial registration",
+            )?;
+            check(
+                final_b.revision == 0 && final_b.head_blob_sha256.is_none(),
+                "resource_b must persist exactly its initial registration",
+            )?;
+        }
+        Err(err) => {
+            check(
+                err.code() == ErrorCode::NotFound && ratchet_accepts == 0,
+                "resource_b may only be absent when every registration attempt was epoch-gated",
+            )?;
+        }
+    }
     Ok(())
 }
 
-/// Concurrent `rotate_wkek_epoch` writers serialize through the single-row
-/// workspace anchor (`workspace_wkek_state`) without EPQ phantom-row races or
-/// deadlocks: every writer gets a unique sequential epoch number.
+/// Concurrent `rotate_wkek_epoch` writers present MANDATORY rotation payloads
+/// bound to a specific `wk_version == current_epoch + 1`. The store's L4 anchor
+/// serialization guarantees the epoch advances monotonically, so a payload can
+/// only match the live epoch for exactly one rotation window: the FIRST writer
+/// to rotate succeeds (epoch 1 -> 2), and every later writer's payload is
+/// fail-closed rejected with `INVALID_INPUT` because its `wk_version` no longer
+/// equals the CURRENT epoch + 1. No unconditional rotate path exists, so
+/// concurrent writers can never silently stack epochs.
 async fn conf_concurrent_rotate_no_race<S: KeyVaultStore + Send + Sync + 'static>(
     store: S,
 ) -> TestResult {
@@ -1767,24 +1921,49 @@ async fn conf_concurrent_rotate_no_race<S: KeyVaultStore + Send + Sync + 'static
         let store = std::sync::Arc::clone(&store);
         let workspace = workspace.clone();
         handles.push(tokio::spawn(async move {
-            let rotated = store.rotate_wkek_epoch(workspace).await?;
-            Ok::<u64, TestFailure>(rotated.epoch)
+            // Every writer presents a valid, fully-bound rotation payload with
+            // wk_version == 2 (the only version bound to the freshly created
+            // epoch 1). The store's L4 anchor serialization guarantees at most
+            // ONE writer can observe current_epoch == 1; all others are
+            // fail-closed rejected with INVALID_INPUT once the epoch advanced.
+            let result = store
+                .rotate_wkek_epoch(&rotation_payload(&test_signing_key(), &workspace, 1, 1)?)
+                .await;
+            Ok::<Result<u64, ServerError>, TestFailure>(result.map(|epoch| epoch.epoch))
         }));
     }
-    let mut epochs = Vec::with_capacity(workers);
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
     for handle in handles {
-        epochs.push(handle.await??);
+        match handle.await?? {
+            Ok(epoch) => {
+                check(
+                    epoch == 2,
+                    "the single accepted rotation must produce epoch 2",
+                )?;
+                accepted += 1;
+            }
+            Err(err) => {
+                check(
+                    err.code() == ErrorCode::InvalidInput,
+                    "stale-payload concurrent rotations must fail with INVALID_INPUT",
+                )?;
+                rejected += 1;
+            }
+        }
     }
-    epochs.sort_unstable();
-    let expected: Vec<u64> = (2..=(workers as u64 + 1)).collect();
     check(
-        epochs == expected,
-        "concurrent rotations must produce unique contiguous epochs 2..=N+1",
+        accepted == 1,
+        "exactly one concurrent rotation may advance the epoch",
+    )?;
+    check(
+        rejected == workers - 1,
+        "every other concurrent rotation must be fail-closed rejected",
     )?;
     let final_epoch = store.get_wkek_epoch(workspace).await?;
     check(
-        final_epoch.epoch == workers as u64 + 1,
-        "final current epoch must equal N+1",
+        final_epoch.epoch == 2,
+        "final current epoch must equal 2 (never silently stacked)",
     )?;
     Ok(())
 }

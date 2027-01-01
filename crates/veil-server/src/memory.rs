@@ -12,12 +12,13 @@ use veil_core::{ResourceId, WorkspaceId};
 
 use crate::error::{ErrorCode, Result};
 use crate::store::{
-    check_authority_transition, check_blob_commitment, epoch_is_stale,
+    check_authority_transition, check_blob_commitment, epoch_is_stale, validate_rotation_envelopes,
     verify_authority_statement_input, KeyVaultStore,
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochStatus, WrappedKeyEnvelope,
+    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus,
+    WrappedKeyEnvelope,
 };
 use crate::verify::{decode_wkek_epoch_version, verify_wkek_epoch_commitment};
 
@@ -167,23 +168,82 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .ok_or_else(crate::store::not_found)
     }
 
-    async fn rotate_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
+    async fn rotate_wkek_epoch(&self, rotation: &WkekEpochRotation) -> Result<WkekEpoch> {
+        // Strict Ed25519 verification of the WkekEpochCommitment runs BEFORE
+        // any lock is acquired (identical pre-lock ordering to
+        // put_authority_statement), so forged bytes can never hold the write
+        // lock. The decoded wk_version is bound directly below — zero crypto
+        // under the lock.
+        let statement = verify_wkek_epoch_commitment(
+            &rotation.commitment_raw_bytes,
+            &rotation.expected_signer_pk,
+        )?;
+        if statement.workspace_id != rotation.workspace_id {
+            return Err(crate::store::invalid_input());
+        }
+        if statement.authority_seq < 1 {
+            return Err(crate::store::invalid_input());
+        }
+        crate::store::i64_bound(statement.wk_version)?;
+        crate::store::i64_bound(statement.authority_seq)?;
         let mut state = self.lock_state()?;
+        // Bind the commitment to this workspace's CURRENT epoch inside the
+        // single atomic critical section: only wk_version == current_epoch + 1
+        // may rotate; every envelope must address the new epoch; epoch
+        // retirement, commitment persistence, and all envelope inserts commit
+        // together or not at all.
         let current = state
             .wkek_epochs
-            .get(&workspace_id)
+            .get(&rotation.workspace_id)
             .copied()
             .ok_or_else(crate::store::not_found)?;
+        let next_epoch = current
+            .epoch
+            .checked_add(1)
+            .ok_or_else(crate::store::invalid_input)?;
+        if statement.wk_version != next_epoch {
+            return Err(crate::store::invalid_input());
+        }
+        validate_rotation_envelopes(rotation, next_epoch)?;
+        if state
+            .wkek_epoch_commitments
+            .get(&rotation.workspace_id)
+            .is_some_and(|entries| {
+                entries.iter().any(|existing| {
+                    decode_wkek_epoch_version(&existing.raw_bytes).ok()
+                        == Some(statement.wk_version)
+                })
+            })
+        {
+            return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+        }
         // A STALE current epoch is accepted: rotation is the recovery path that
         // wraps WKEK(v+1) ACTIVE, so a stale workspace is never bricked.
         let next = WkekEpoch {
-            epoch: current
-                .epoch
-                .checked_add(1)
-                .ok_or_else(crate::store::invalid_input)?,
+            epoch: next_epoch,
             status: WkekEpochStatus::Active,
         };
-        state.wkek_epochs.insert(workspace_id, next);
+        state
+            .wkek_epochs
+            .insert(rotation.workspace_id.clone(), next);
+        let entries = state
+            .wkek_epoch_commitments
+            .entry(rotation.workspace_id.clone())
+            .or_default();
+        entries.push(WkekEpochCommitmentRecord {
+            workspace_id: rotation.workspace_id.clone(),
+            raw_bytes: rotation.commitment_raw_bytes.clone(),
+        });
+        for envelope in &rotation.envelopes {
+            state.envelopes.insert(
+                (
+                    envelope.workspace_id.clone(),
+                    envelope.epoch,
+                    envelope.device_id,
+                ),
+                envelope.clone(),
+            );
+        }
         Ok(next)
     }
 
