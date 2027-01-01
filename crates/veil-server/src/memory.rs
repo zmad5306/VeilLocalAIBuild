@@ -30,8 +30,16 @@ struct MemoryState {
     resources: BTreeMap<ResourceKey, OpaqueResource>,
     /// L4: current WKEK epoch per workspace.
     wkek_epochs: BTreeMap<WorkspaceId, WkekEpoch>,
-    /// L5: wrapped key envelopes keyed by (workspace, epoch, device).
+    /// L4/L5: workspace-scoped WKEK rotation envelopes keyed by
+    /// (workspace, epoch, device). Written EXCLUSIVELY by
+    /// [`KeyVaultStore::rotate_wkek_epoch`] — resource DEK envelopes are
+    /// isolated in [`MemoryState::dek_envelopes`].
     envelopes: BTreeMap<(WorkspaceId, u64, [u8; 32]), WrappedKeyEnvelope>,
+    /// L5: resource-scoped DEK envelopes keyed by
+    /// (workspace, resource, epoch, device). Written EXCLUSIVELY by
+    /// [`KeyVaultStore::put_wrapped_key_envelope`] — isolated from the
+    /// workspace-scoped WKEK rotation envelopes above.
+    dek_envelopes: BTreeMap<(WorkspaceId, ResourceId, u64, [u8; 32]), WrappedKeyEnvelope>,
     /// L4: latest verified authority statement per workspace.
     authority_statements: BTreeMap<WorkspaceId, AuthorityStatementRecord>,
     /// L4: verified WKEK epoch commitments per workspace (ascending wk_version).
@@ -239,6 +247,11 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             return Err(crate::store::invalid_input());
         }
         validate_rotation_envelopes(rotation, next_epoch)?;
+        // Immutable rotation: a duplicate wk_version replay fails closed with
+        // 409 CONFLICT BEFORE any state mutation (matches the PostgreSQL
+        // backend's `ON CONFLICT DO NOTHING` + rows_affected check). The
+        // check runs strictly before the first insert below so a rejected
+        // rotation never leaves partial envelope/commitment state behind.
         if state
             .wkek_epoch_commitments
             .get(&rotation.workspace_id)
@@ -269,14 +282,19 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             raw_bytes: rotation.commitment_raw_bytes.clone(),
         });
         for envelope in &rotation.envelopes {
-            state.envelopes.insert(
-                (
+            // Immutable insert: ON CONFLICT DO NOTHING semantics. A WKEK
+            // envelope for (workspace, epoch, device) is written EXACTLY
+            // ONCE — never overwritten — and only ever lands in the
+            // workspace-scoped WKEK envelope map, never in the isolated
+            // resource DEK envelope map.
+            state
+                .envelopes
+                .entry((
                     envelope.workspace_id.clone(),
                     envelope.epoch,
                     envelope.device_id,
-                ),
-                envelope.clone(),
-            );
+                ))
+                .or_insert_with(|| envelope.clone());
         }
         Ok(next)
     }
@@ -307,33 +325,43 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         resource_id: &ResourceId,
     ) -> Result<()> {
         let mut state = self.lock_state()?;
-        // Fail closed when the workspace has NO current epoch (never key-rotated)
-        // and reject envelopes addressed to a superseded epoch with a distinct
-        // typed error — identical rule to the PostgreSQL backend.
+        // L4 epoch gate FIRST (strict L4 -> L5 order): an absent or
+        // superseded/stale epoch fails closed with WKEK_EPOCH_STALE before
+        // any L5 row is touched — identical rule to the PostgreSQL backend.
         crate::store::gate_workspace_epoch(
             state.wkek_epochs.get(&envelope.workspace_id).copied(),
             Some(envelope.epoch),
         )?;
-        // L5 one-way commitment ratchet: once the owning opaque resource row is
-        // committed (revision > 0 or a head blob exists), further uncommitted
-        // envelope writes are rejected with BLOB_COMMITMENT_REQUIRED. Enforced
-        // atomically under the SAME single write guard as the L4 gate above, in
-        // strict L4 -> L5 order. An unregistered resource is pre-first-commit
-        // and proceeds to the envelope insert.
-        if let Some(existing) = state
-            .resources
-            .get(&(envelope.workspace_id.clone(), resource_id.clone()))
-        {
-            if existing.revision > 0 || existing.head_blob_sha256.is_some() {
-                return Err(crate::store::blob_commitment_required());
+        // L5: resolve the owning opaque resource row (the PostgreSQL backend
+        // locks it `FOR UPDATE` inside the same transaction). An UNREGISTERED
+        // resource fails closed with NOT_FOUND — envelope bytes are NEVER
+        // accepted against a resource that was never registered. A COMMITTED
+        // resource (revision > 0 or a head blob exists) fails closed with
+        // BLOB_COMMITMENT_REQUIRED.
+        let resource_key = (envelope.workspace_id.clone(), resource_id.clone());
+        match state.resources.get(&resource_key) {
+            Some(existing) => {
+                if existing.revision > 0 || existing.head_blob_sha256.is_some() {
+                    return Err(crate::store::blob_commitment_required());
+                }
             }
+            None => return Err(crate::store::not_found()),
         }
-        let key = (
+        // L5 immutable insert: ON CONFLICT DO NOTHING semantics. A DEK
+        // envelope for (workspace, resource, epoch, device) is written
+        // EXACTLY ONCE — a duplicate never overwrites the stored bytes —
+        // and only ever lands in the isolated resource DEK envelope map,
+        // never in the workspace-scoped WKEK rotation envelope map.
+        let dek_key = (
             envelope.workspace_id.clone(),
+            resource_id.clone(),
             envelope.epoch,
             envelope.device_id,
         );
-        state.envelopes.insert(key, envelope.clone());
+        if state.dek_envelopes.contains_key(&dek_key) {
+            return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+        }
+        state.dek_envelopes.insert(dek_key, envelope.clone());
         Ok(())
     }
 
@@ -351,9 +379,34 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .state
             .read()
             .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        // Reads SOLELY the workspace-scoped WKEK rotation envelope map —
+        // resource DEK envelopes are isolated in `dek_envelopes`.
         state
             .envelopes
             .get(&(workspace_id, epoch, *device_id))
+            .cloned()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn get_resource_dek_envelope(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+        epoch: u64,
+        device_id: &[u8; 32],
+    ) -> Result<WrappedKeyEnvelope> {
+        // Fail closed on the DB column domain identically to the PostgreSQL
+        // backend: an epoch > i64::MAX can never exist in a BIGINT column.
+        crate::store::i64_bound(epoch)?;
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        // Reads SOLELY the isolated resource DEK envelope map — workspace
+        // WKEK rotation envelopes (`envelopes`) are never consulted here.
+        state
+            .dek_envelopes
+            .get(&(workspace_id, resource_id, epoch, *device_id))
             .cloned()
             .ok_or_else(crate::store::not_found)
     }

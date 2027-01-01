@@ -2191,6 +2191,16 @@ async fn backend_matrix_wrapped_key_envelope_round_trip() -> TestResult {
             store.create_wkek_epoch(wid.clone()).await?;
             let device = [0x99u8; 32];
             let rid = unique_resource_id()?;
+            // #70: DEK envelopes are resource-scoped — the owning resource row
+            // must be registered before an envelope write succeeds.
+            store
+                .put_resource(&OpaqueResource {
+                    workspace_id: wid.clone(),
+                    resource_id: rid.clone(),
+                    head_blob_sha256: None,
+                    revision: 0,
+                })
+                .await?;
             store
                 .put_wrapped_key_envelope(
                     &WrappedKeyEnvelope {
@@ -2202,10 +2212,19 @@ async fn backend_matrix_wrapped_key_envelope_round_trip() -> TestResult {
                     &rid,
                 )
                 .await?;
-            let fetched = store.get_wrapped_key_envelope(wid, 1, &device).await?;
+            let fetched = store
+                .get_resource_dek_envelope(wid.clone(), rid.clone(), 1, &device)
+                .await?;
             check(
                 fetched.envelope_bytes == vec![0xaa, 0xbb],
                 "envelope bytes mismatch",
+            )?;
+            // Isolation: the resource DEK envelope never lands in the
+            // workspace-scoped WKEK envelope read path.
+            let wkek_read = store.get_wrapped_key_envelope(wid, 1, &device).await;
+            check(
+                wkek_read.err().map(ServerError::code) == Some(ErrorCode::NotFound),
+                "WKEK envelope read must not see resource DEK envelopes",
             )?;
             Ok(())
         })

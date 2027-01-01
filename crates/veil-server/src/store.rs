@@ -421,14 +421,40 @@ pub trait KeyVaultStore: Send + Sync {
         resource_id: &ResourceId,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 
-    /// Fetch the wrapped key envelope for `(workspace, epoch, device)`.
+    /// Fetch the workspace-scoped WKEK wrapped key envelope for
+    /// `(workspace, epoch, device)`.
+    ///
+    /// Reads SOLELY from the workspace-scoped WKEK envelope store (written
+    /// exclusively by [`KeyVaultStore::rotate_wkek_epoch`]) — resource DEK
+    /// envelopes are isolated in [`KeyVaultStore::get_resource_dek_envelope`].
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::NotFound`] when absent.
+    /// [`ErrorCode::NotFound`] when absent; [`ErrorCode::InvalidInput`] when
+    /// `epoch` exceeds the `i64` column domain.
     fn get_wrapped_key_envelope(
         &self,
         workspace_id: WorkspaceId,
+        epoch: u64,
+        device_id: &[u8; 32],
+    ) -> impl std::future::Future<Output = Result<WrappedKeyEnvelope>> + Send;
+
+    /// Fetch the resource-scoped DEK envelope for
+    /// `(workspace, resource, epoch, device)`.
+    ///
+    /// Reads SOLELY from the resource-scoped DEK envelope store (written
+    /// exclusively by [`KeyVaultStore::put_wrapped_key_envelope`]) — workspace
+    /// WKEK rotation envelopes are isolated in
+    /// [`KeyVaultStore::get_wrapped_key_envelope`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when absent; [`ErrorCode::InvalidInput`] when
+    /// `epoch` exceeds the `i64` column domain.
+    fn get_resource_dek_envelope(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
         epoch: u64,
         device_id: &[u8; 32],
     ) -> impl std::future::Future<Output = Result<WrappedKeyEnvelope>> + Send;

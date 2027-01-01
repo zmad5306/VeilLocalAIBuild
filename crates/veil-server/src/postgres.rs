@@ -463,12 +463,17 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .await
         .map_err(map_sqlx)?;
         // Store every WKEK(v+1) envelope (L5) in the same transaction.
+        // Immutable: ON CONFLICT DO NOTHING — a WKEK rotation envelope for
+        // (workspace, epoch, device) is written EXACTLY ONCE and never
+        // overwritten. A duplicate insert fails closed with 409 CONFLICT
+        // BEFORE any state mutation (checked below via rows_affected before
+        // commit). These rows land ONLY in the workspace-scoped
+        // wrapped_key_envelopes table, never in resource_dek_envelopes.
         for envelope in &rotation.envelopes {
-            sqlx::query(
+            let inserted = sqlx::query(
                 "INSERT INTO wrapped_key_envelopes (workspace_id, epoch, device_id, envelope_bytes) \
                  VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT (workspace_id, epoch, device_id) DO UPDATE \
-                 SET envelope_bytes = EXCLUDED.envelope_bytes",
+                 ON CONFLICT (workspace_id, epoch, device_id) DO NOTHING",
             )
             .bind(envelope.workspace_id.as_str())
             .bind(i64_try(envelope.epoch)?)
@@ -478,7 +483,11 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .bind(&envelope.envelope_bytes[..])
             .execute(&mut *tx)
             .await
-            .map_err(map_sqlx)?;
+            .map_err(map_sqlx)?
+            .rows_affected();
+            if inserted != 1 {
+                return Err(ServerError::new(ErrorCode::Conflict));
+            }
         }
         tx.commit().await.map_err(map_sqlx)?;
         Ok(WkekEpoch {
@@ -531,12 +540,13 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         // envelope targets a stale or superseded (non-current) epoch.
         let current_epoch = lock_current_epoch(&mut tx, envelope.workspace_id.as_str()).await?;
         gate_epoch(current_epoch, Some(envelope.epoch))?;
-        // L5 one-way commitment ratchet, enforced atomically inside this same
-        // transaction: lock the owning opaque resource row FOR UPDATE and reject
-        // uncommitted envelope writes once the resource is committed (revision >
-        // 0 or a head blob exists). An unregistered resource is pre-first-commit
-        // and proceeds to the envelope upsert.
-        let committed: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
+        // L5: resolve the owning opaque resource row (locked `FOR UPDATE` in
+        // this same transaction, strictly AFTER the L4 epoch gate). An
+        // UNREGISTERED resource fails closed with NOT_FOUND — envelope bytes
+        // are NEVER accepted against a resource that was never registered. A
+        // COMMITTED resource (revision > 0 or a head blob exists) fails
+        // closed with BLOB_COMMITMENT_REQUIRED.
+        let registered: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
             "SELECT revision, head_blob_sha256 FROM opaque_resources \
              WHERE workspace_id = $1 AND resource_id = $2 FOR UPDATE",
         )
@@ -545,19 +555,28 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        if let Some((revision, head_blob)) = committed {
-            let revision = u64_try(revision)?;
-            if revision > 0 || head_blob.is_some() {
-                return Err(crate::store::blob_commitment_required());
+        match registered {
+            Some((revision, head_blob)) => {
+                let revision = u64_try(revision)?;
+                if revision > 0 || head_blob.is_some() {
+                    return Err(crate::store::blob_commitment_required());
+                }
             }
+            None => return Err(crate::store::not_found()),
         }
-        sqlx::query(
-            "INSERT INTO wrapped_key_envelopes (workspace_id, epoch, device_id, envelope_bytes) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (workspace_id, epoch, device_id) DO UPDATE \
-             SET envelope_bytes = EXCLUDED.envelope_bytes",
+        // L5 immutable insert: ON CONFLICT DO NOTHING — a DEK envelope for
+        // (workspace, resource, epoch, device) is written EXACTLY ONCE and
+        // never overwritten. A duplicate insert fails closed with 409
+        // CONFLICT. Envelope bytes land ONLY in the isolated
+        // resource_dek_envelopes table, never in wrapped_key_envelopes.
+        let inserted = sqlx::query(
+            "INSERT INTO resource_dek_envelopes \
+             (workspace_id, resource_id, epoch, device_id, envelope_bytes) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (workspace_id, resource_id, epoch, device_id) DO NOTHING",
         )
         .bind(envelope.workspace_id.as_str())
+        .bind(resource_id.as_str())
         .bind(i64_try(envelope.epoch)?)
         // `device_id` is a TEXT column (aligned with `veil_core::DeviceId`);
         // bind the hex string, never the raw 32-byte slice.
@@ -565,7 +584,11 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .bind(&envelope.envelope_bytes[..])
         .execute(&mut *tx)
         .await
-        .map_err(map_sqlx)?;
+        .map_err(map_sqlx)?
+        .rows_affected();
+        if inserted != 1 {
+            return Err(ServerError::new(ErrorCode::Conflict));
+        }
         tx.commit().await.map_err(map_sqlx)?;
         Ok(())
     }
@@ -576,6 +599,10 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         epoch: u64,
         device_id: &[u8; 32],
     ) -> Result<WrappedKeyEnvelope> {
+        // Fail closed on the DB column domain BEFORE any query: an epoch >
+        // i64::MAX can never exist in a BIGINT column (identical on both
+        // backends).
+        crate::store::i64_bound(epoch)?;
         let row: Option<(Vec<u8>,)> = sqlx::query_as(
             "SELECT envelope_bytes FROM wrapped_key_envelopes \
              WHERE workspace_id = $1 AND epoch = $2 AND device_id = $3",
@@ -587,6 +614,42 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx)?;
+        // Reads SOLELY the workspace-scoped WKEK rotation envelope table —
+        // resource DEK envelopes are isolated in `resource_dek_envelopes`.
+        row.map(|(bytes,)| WrappedKeyEnvelope {
+            workspace_id,
+            epoch,
+            device_id: *device_id,
+            envelope_bytes: bytes,
+        })
+        .ok_or_else(crate::store::not_found)
+    }
+
+    async fn get_resource_dek_envelope(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+        epoch: u64,
+        device_id: &[u8; 32],
+    ) -> Result<WrappedKeyEnvelope> {
+        // Fail closed on the DB column domain BEFORE any query: an epoch >
+        // i64::MAX can never exist in a BIGINT column (identical on both
+        // backends).
+        crate::store::i64_bound(epoch)?;
+        let row: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT envelope_bytes FROM resource_dek_envelopes \
+             WHERE workspace_id = $1 AND resource_id = $2 AND epoch = $3 AND device_id = $4",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(i64_try(epoch)?)
+        // TEXT column: bind the hex string, matching the write path.
+        .bind(hex::encode(device_id))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        // Reads SOLELY the isolated resource DEK envelope table — the
+        // workspace-scoped WKEK rotation table is never consulted here.
         row.map(|(bytes,)| WrappedKeyEnvelope {
             workspace_id,
             epoch,
