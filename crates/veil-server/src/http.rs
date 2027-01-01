@@ -115,6 +115,7 @@ pub trait DynKeyVaultStore: Send + Sync + 'static {
     fn put_wrapped_key_envelope<'a>(
         &'a self,
         envelope: &'a WrappedKeyEnvelope,
+        resource_id: &'a ResourceId,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::error::Result<()>> + Send + 'a>>;
 
     /// Fetch a wrapped key envelope (see [`KeyVaultStore`]).
@@ -279,9 +280,14 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
     fn put_wrapped_key_envelope<'a>(
         &'a self,
         envelope: &'a WrappedKeyEnvelope,
+        resource_id: &'a ResourceId,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::error::Result<()>> + Send + 'a>>
     {
-        Box::pin(KeyVaultStore::put_wrapped_key_envelope(self, envelope))
+        Box::pin(KeyVaultStore::put_wrapped_key_envelope(
+            self,
+            envelope,
+            resource_id,
+        ))
     }
 
     fn get_wrapped_key_envelope<'a>(
@@ -747,12 +753,12 @@ async fn post_rotate_wkek(
     // all happen inside the store's single critical section.
     let epoch = state
         .store()
-        .rotate_wkek_epoch(&WkekEpochRotation {
+        .rotate_wkek_epoch(&WkekEpochRotation::new(
             workspace_id,
             commitment_raw_bytes,
-            expected_signer_pk: *state.authority_signer_pk(),
+            *state.authority_signer_pk(),
             envelopes,
-        })
+        ))
         .await?;
     Ok(Json(WkekEpochResponse {
         epoch: epoch.epoch,
@@ -832,36 +838,23 @@ async fn post_envelope(
     if request.epoch == 0 || envelope_bytes.is_empty() {
         return Err(ServerError::new(ErrorCode::InvalidInput));
     }
-    // L4 (WKEK epoch) is gated BEFORE L5 (blob commitment ratchet), so an
-    // absent/stale epoch always fails closed with `409 WKEK_EPOCH_STALE`.
-    let current_epoch = state.store().get_wkek_epoch(workspace_id.clone()).await?;
-    crate::store::gate_workspace_epoch(Some(current_epoch), Some(request.epoch))?;
-    // L5 one-way commitment ratchet: once a resource has a committed revision
-    // or a head blob, further uncommitted envelope writes are rejected with
-    // `409 BLOB_COMMITMENT_REQUIRED`. An unregistered resource (`404`) is
-    // treated as pre-first-commit and proceeds to the store, which enforces
-    // the epoch binding itself.
-    match state
-        .store()
-        .get_resource(workspace_id.clone(), resource_id.clone())
-        .await
-    {
-        Ok(resource) => {
-            if resource.revision > 0 || resource.head_blob_sha256.is_some() {
-                return Err(crate::store::blob_commitment_required());
-            }
-        }
-        Err(err) if err.code() == ErrorCode::NotFound => {}
-        Err(err) => return Err(err),
-    }
+    // L4 (WKEK epoch gate) and L5 (blob commitment ratchet) are enforced
+    // atomically INSIDE the store's single critical section (strict L4 -> L5
+    // order) — no handler-side pre-checks that race across .await points. An
+    // absent epoch fails closed with the SAME typed 409 WKEK_EPOCH_STALE as a
+    // STALE epoch; this route never leaks a 404 for an unbootstrapped
+    // workspace.
     state
         .store()
-        .put_wrapped_key_envelope(&WrappedKeyEnvelope {
-            workspace_id,
-            epoch: request.epoch,
-            device_id: device_key,
-            envelope_bytes,
-        })
+        .put_wrapped_key_envelope(
+            &WrappedKeyEnvelope {
+                workspace_id: workspace_id.clone(),
+                epoch: request.epoch,
+                device_id: device_key,
+                envelope_bytes,
+            },
+            &resource_id,
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -940,28 +933,23 @@ async fn post_keys_rotate(
         serde_json::from_slice(&raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
     let commitment_raw_bytes = decode_hex_body(request.commitment_hex.as_bytes())?;
     let envelopes = parse_rotate_envelopes(&request.workspace_id, &request.envelopes)?;
-    // Fail closed on absent/stale epochs BEFORE delegating to the store:
-    // rotation requires a live epoch (L4 gate), unlike the recovery route.
-    // An ABSENT epoch maps to the SAME typed 409 WKEK_EPOCH_STALE as a STALE
-    // epoch — this route never leaks a 404 for an unbootstrapped workspace.
-    let current_epoch = match state
-        .store()
-        .get_wkek_epoch(request.workspace_id.clone())
-        .await
-    {
-        Ok(epoch) => Some(epoch),
-        Err(err) if err.code() == ErrorCode::NotFound => None,
-        Err(err) => return Err(err),
-    };
-    crate::store::gate_workspace_epoch(current_epoch, None)?;
+    // Fail closed on absent/stale epochs INSIDE the store's single atomic
+    // critical section via `RotationPolicy::RequireActive` — never by a
+    // handler-side pre-check that races with mark_wkek_epoch_stale across
+    // .await points. An ABSENT epoch maps to the SAME typed 409
+    // WKEK_EPOCH_STALE as a STALE epoch — this route never leaks a 404 for
+    // an unbootstrapped workspace.
     let epoch = state
         .store()
-        .rotate_wkek_epoch(&WkekEpochRotation {
-            workspace_id: request.workspace_id,
-            commitment_raw_bytes,
-            expected_signer_pk: *state.authority_signer_pk(),
-            envelopes,
-        })
+        .rotate_wkek_epoch(
+            &WkekEpochRotation::new(
+                request.workspace_id,
+                commitment_raw_bytes,
+                *state.authority_signer_pk(),
+                envelopes,
+            )
+            .with_policy(crate::types::RotationPolicy::RequireActive),
+        )
         .await?;
     Ok(Json(WkekEpochResponse {
         epoch: epoch.epoch,
@@ -1056,22 +1044,11 @@ async fn put_resource_route(
     let (workspace_raw, resource_raw) = path.0;
     let workspace_id = workspace_id(&workspace_raw)?;
     let resource_id = resource_id(&resource_raw)?;
-    // L4 gate first: key material is never registered against an unversioned
-    // or stale epoch.
-    let current_epoch = state.store().get_wkek_epoch(workspace_id.clone()).await?;
-    crate::store::gate_workspace_epoch(Some(current_epoch), None)?;
-    // L5 ratchet: the store admits each opaque resource row exactly once, so
-    // ANY pre-existing row (committed or not) is a fail-closed 409 here —
-    // only commit_blob_freshness may advance the resource afterwards.
-    match state
-        .store()
-        .get_resource(workspace_id.clone(), resource_id.clone())
-        .await
-    {
-        Ok(_existing) => return Err(crate::store::blob_commitment_required()),
-        Err(err) if err.code() == ErrorCode::NotFound => {}
-        Err(err) => return Err(err),
-    }
+    // L4 (WKEK epoch gate) and L5 (one-way commitment ratchet) are enforced
+    // atomically INSIDE the store's single critical section — no handler-side
+    // pre-checks that race across .await points. An absent epoch fails closed
+    // with the SAME typed 409 WKEK_EPOCH_STALE as a STALE epoch; this route
+    // never leaks a 404 for an unbootstrapped workspace.
     let resource = state
         .store()
         .put_resource(&OpaqueResource {

@@ -369,8 +369,11 @@ pub trait KeyVaultStore: Send + Sync {
     /// any lock/transaction is acquired; the epoch-v retirement (`STALE`),
     /// epoch-`v+1` activation, commitment persistence, and every envelope
     /// insert commit atomically in one critical section (single lock guard /
-    /// single SQLx transaction, `L4 -> L5` order). A `STALE` current epoch is
-    /// accepted (recovery rotation) and never bricks the workspace.
+    /// single SQLx transaction, `L4 -> L5` order). The payload's
+    /// [`RotationPolicy`] is enforced INSIDE that critical section:
+    /// `RequireActive` rejects an absent or `STALE` current epoch with
+    /// `WKEK_EPOCH_STALE`; `AllowStaleRecovery` accepts a `STALE` epoch so a
+    /// revoked device can recover and the workspace is never bricked.
     ///
     /// # Errors
     ///
@@ -378,7 +381,8 @@ pub trait KeyVaultStore: Send + Sync {
     /// wrong-key commitment bytes; [`ErrorCode::InvalidInput`] on an empty
     /// envelope list, duplicate device ids, wrong-workspace/wrong-epoch
     /// bindings, empty envelope bytes, or epoch overflow;
-    /// [`ErrorCode::NotFound`] when no epoch exists.
+    /// [`ErrorCode::WkekEpochStale`] under `RotationPolicy::RequireActive`
+    /// when the current epoch is absent or `STALE`.
     fn rotate_wkek_epoch(
         &self,
         rotation: &WkekEpochRotation,
@@ -395,14 +399,26 @@ pub trait KeyVaultStore: Send + Sync {
         workspace_id: WorkspaceId,
     ) -> impl std::future::Future<Output = Result<WkekEpoch>> + Send;
 
-    /// Store a wrapped key envelope for `(workspace, epoch, device)`.
+    /// Store a wrapped key envelope for `(workspace, epoch, device)`, bound to
+    /// its owning opaque resource row.
+    ///
+    /// Enforces, atomically in ONE critical section on every backend, the L4
+    /// WKEK epoch gate (absent or `STALE` epoch, or an envelope epoch that is
+    /// not the current epoch -> `WKEK_EPOCH_STALE`) BEFORE the L5 one-way
+    /// commitment ratchet (a committed resource row — `revision > 0` or a head
+    /// blob exists — can never receive further uncommitted envelope writes ->
+    /// `BLOB_COMMITMENT_REQUIRED`), then stores the envelope. Strict
+    /// `L4 -> L5` ordering; identical error codes on both backends.
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::WkekEpochStale`] when the target epoch is not current.
+    /// [`ErrorCode::WkekEpochStale`] when the workspace epoch is absent or
+    /// stale; [`ErrorCode::BlobCommitmentRequired`] when the owning resource
+    /// row is already committed.
     fn put_wrapped_key_envelope(
         &self,
         envelope: &WrappedKeyEnvelope,
+        resource_id: &ResourceId,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 
     /// Fetch the wrapped key envelope for `(workspace, epoch, device)`.

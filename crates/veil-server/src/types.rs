@@ -137,6 +137,25 @@ pub struct WkekEpochCommitmentRecord {
     pub raw_bytes: Vec<u8>,
 }
 
+/// How a WKEK rotation treats the workspace's CURRENT epoch, enforced INSIDE
+/// the store's single atomic critical section (never by a caller pre-check):
+///
+/// * [`RotationPolicy::RequireActive`] — the current epoch must be present and
+///   `ACTIVE`; an absent or `STALE` epoch is rejected fail-closed with
+///   [`crate::error::ErrorCode::WkekEpochStale`] (`409 WKEK_EPOCH_STALE`).
+///   Used by the staleness-enforced `POST /v1/keys/rotate` route.
+/// * [`RotationPolicy::AllowStaleRecovery`] — a `STALE` current epoch is
+///   accepted so a revoked device can recover; the rotation wraps `WKEK(v+1)`
+///   `ACTIVE`. Used by the recovery route `POST /v1/workspaces/{id}/rotate-wkek`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RotationPolicy {
+    /// Accept a `STALE` current epoch and recover it to `ACTIVE` (recovery path).
+    #[default]
+    AllowStaleRecovery,
+    /// Require the current epoch to be present and `ACTIVE` (staleness-enforced path).
+    RequireActive,
+}
+
 /// A mandatory WKEK rotation payload: the signed `WkekEpochCommitment` for
 /// `WKEK(v+1)` plus the non-empty set of unique-device wrapped key envelopes
 /// for every verified surviving device.
@@ -166,6 +185,58 @@ pub struct WkekEpochRotation {
     /// `workspace_id` and epoch `current_epoch + 1`, with non-empty
     /// `envelope_bytes`.
     pub envelopes: Vec<WrappedKeyEnvelope>,
+    /// How the store treats the workspace's CURRENT epoch inside its atomic
+    /// critical section. Set by the HTTP handlers (`RequireActive` for the
+    /// staleness-enforced `POST /v1/keys/rotate` route, `AllowStaleRecovery`
+    /// for the recovery route). The store — never the handler — enforces it.
+    ///
+    /// This field is PRIVATE: construct payloads with
+    /// [`WkekEpochRotation::new`] (which defaults to
+    /// [`RotationPolicy::AllowStaleRecovery`]) and apply
+    /// [`WkekEpochRotation::with_policy`] to upgrade the policy. Keeping the
+    /// field private makes the policy ALWAYS explicit at the call site and
+    /// prevents accidental struct-literal construction that silently drops it.
+    policy: RotationPolicy,
+}
+
+impl WkekEpochRotation {
+    /// Build a rotation payload with the default
+    /// [`RotationPolicy::AllowStaleRecovery`] policy (the recovery path: a
+    /// `STALE` current epoch is accepted and recovered to `ACTIVE`). The
+    /// staleness-enforced `POST /v1/keys/rotate` route upgrades its payload
+    /// with `with_policy(RotationPolicy::RequireActive)`.
+    pub fn new(
+        workspace_id: WorkspaceId,
+        commitment_raw_bytes: Vec<u8>,
+        expected_signer_pk: [u8; 32],
+        envelopes: Vec<WrappedKeyEnvelope>,
+    ) -> Self {
+        Self {
+            workspace_id,
+            commitment_raw_bytes,
+            expected_signer_pk,
+            envelopes,
+            policy: RotationPolicy::default(),
+        }
+    }
+
+    /// Read the payload's [`RotationPolicy`]. The policy is enforced INSIDE
+    /// the store's single atomic critical section on every backend — never by
+    /// a caller-side pre-check.
+    #[must_use]
+    pub fn policy(&self) -> RotationPolicy {
+        self.policy
+    }
+    /// Return a copy of this payload with `policy` applied. The staleness-
+    /// enforced `POST /v1/keys/rotate` route upgrades its payload with
+    /// `RotationPolicy::RequireActive` via this helper — the policy is ALWAYS
+    /// enforced inside the store's single atomic critical section, never by a
+    /// caller-side pre-check.
+    #[must_use]
+    pub fn with_policy(mut self, policy: RotationPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
 }
 
 #[cfg(test)]

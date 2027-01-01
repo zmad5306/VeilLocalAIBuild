@@ -27,8 +27,8 @@ use crate::store::{
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus,
-    WrappedKeyEnvelope,
+    OpaqueResource, RotationPolicy, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation,
+    WkekEpochStatus, WrappedKeyEnvelope,
 };
 use crate::verify::verify_wkek_epoch_commitment;
 
@@ -383,9 +383,27 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         // WKEK(v+1) ACTIVE, so a stale workspace is never bricked. READ
         // COMMITTED EvalPlanQual always re-reads the latest committed anchor
         // row under contention.
-        let current = lock_current_epoch(&mut tx, rotation.workspace_id.as_str())
-            .await?
-            .ok_or_else(crate::store::not_found)?;
+        // RotationPolicy::RequireActive is enforced INSIDE this transaction,
+        // strictly after the L4 `FOR UPDATE` anchor lock: an absent OR STALE
+        // current epoch fails closed with WKEK_EPOCH_STALE (409) — never a
+        // caller-side pre-check that races with mark_wkek_epoch_stale across
+        // .await points, and never a 404 for an unbootstrapped workspace.
+        // AllowStaleRecovery keeps the recovery contract: an absent epoch is
+        // NOT_FOUND (nothing to recover).
+        let current = match lock_current_epoch(&mut tx, rotation.workspace_id.as_str()).await? {
+            Some(epoch) => {
+                if rotation.policy() == RotationPolicy::RequireActive
+                    && epoch_is_stale(epoch.status)
+                {
+                    return Err(crate::store::wkek_epoch_stale());
+                }
+                epoch
+            }
+            None if rotation.policy() == RotationPolicy::RequireActive => {
+                return Err(crate::store::wkek_epoch_stale());
+            }
+            None => return Err(crate::store::not_found()),
+        };
         let next_epoch = current
             .epoch
             .checked_add(1)
@@ -502,13 +520,37 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         })
     }
 
-    async fn put_wrapped_key_envelope(&self, envelope: &WrappedKeyEnvelope) -> Result<()> {
+    async fn put_wrapped_key_envelope(
+        &self,
+        envelope: &WrappedKeyEnvelope,
+        resource_id: &ResourceId,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // L4 first (strict L4 -> L5 order): fail closed when the workspace has
+        // no epoch row yet (identical to the in-memory backend) or when the
+        // envelope targets a stale or superseded (non-current) epoch.
         let current_epoch = lock_current_epoch(&mut tx, envelope.workspace_id.as_str()).await?;
-        // Fail closed when the workspace has no epoch row yet (identical to
-        // the in-memory backend) or when the envelope targets a stale or
-        // superseded (non-current) epoch.
         gate_epoch(current_epoch, Some(envelope.epoch))?;
+        // L5 one-way commitment ratchet, enforced atomically inside this same
+        // transaction: lock the owning opaque resource row FOR UPDATE and reject
+        // uncommitted envelope writes once the resource is committed (revision >
+        // 0 or a head blob exists). An unregistered resource is pre-first-commit
+        // and proceeds to the envelope upsert.
+        let committed: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT revision, head_blob_sha256 FROM opaque_resources \
+             WHERE workspace_id = $1 AND resource_id = $2 FOR UPDATE",
+        )
+        .bind(envelope.workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if let Some((revision, head_blob)) = committed {
+            let revision = u64_try(revision)?;
+            if revision > 0 || head_blob.is_some() {
+                return Err(crate::store::blob_commitment_required());
+            }
+        }
         sqlx::query(
             "INSERT INTO wrapped_key_envelopes (workspace_id, epoch, device_id, envelope_bytes) \
              VALUES ($1, $2, $3, $4) \

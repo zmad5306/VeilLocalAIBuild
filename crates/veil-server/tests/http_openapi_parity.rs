@@ -191,12 +191,12 @@ fn rotation_payload(
             envelope_bytes: vec![i.wrapping_add(1); 8],
         })
         .collect();
-    Ok(WkekEpochRotation {
-        workspace_id: workspace.clone(),
+    Ok(WkekEpochRotation::new(
+        workspace.clone(),
         commitment_raw_bytes,
-        expected_signer_pk: signer_pk(),
+        signer_pk(),
         envelopes,
-    })
+    ))
 }
 
 fn rotate_json_body(commitment_bytes: &[u8], envelopes: &[(u64, [u8; 32], &[u8])]) -> String {
@@ -273,6 +273,45 @@ struct BlobCommitmentMeta {
     authority_seq: u64,
     prev_blob_sha256: [u8; 32],
     blob_sha256: [u8; 32],
+}
+
+/// Rebuild the encoded `WkekEpochCommitment` statement wire bytes with the
+/// Ed25519 `S` scalar replaced by `S + L`, producing a *malleable* high-S
+/// signature that still frame-decodes but must fail `verify_strict`.
+fn malleable_high_s_wkek_commitment_bytes(workspace: &str, wk_version: u64) -> TestResult<Vec<u8>> {
+    // Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493.
+    const ORDER_L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xef,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ];
+    let raw = signed_wkek_commitment_bytes(workspace, wk_version)?;
+    let mut signed: SignedStatement<WkekEpochCommitment> =
+        SignedStatement::decode(&raw).map_err(|_| fail("decode before malleable"))?;
+    let s_canonical: [u8; 32] = signed.signature.ed25519_signature[32..64]
+        .try_into()
+        .map_err(|_| fail("signature S slice length"))?;
+    // S + L (little-endian): since S < L < 2^253, there is no 2^256 overflow.
+    let mut s_malleable = [0u8; 32];
+    let mut carry = 0u16;
+    for i in 0..32 {
+        let sum = u16::from(s_canonical[i]) + u16::from(ORDER_L[i]) + carry;
+        s_malleable[i] = sum as u8;
+        carry = sum >> 8;
+    }
+    check(carry == 0, "S + L must not overflow 256 bits")?;
+    check(
+        s_malleable != s_canonical,
+        "malleable reconstruction must change the S scalar bytes",
+    )?;
+    signed.signature.ed25519_signature[32..64].copy_from_slice(&s_malleable);
+    let out = signed
+        .encode()
+        .map_err(|_| fail("encode malleable wkek commitment"))?;
+    // Ensure wire framing still decodes cleanly so strict verification is what rejects it.
+    let _: SignedStatement<WkekEpochCommitment> =
+        SignedStatement::decode(&out).map_err(|_| fail("malleable framing decode"))?;
+    Ok(out)
 }
 
 /// Build the exact canonical strictly-signed
@@ -657,17 +696,16 @@ fn expected_response_statuses(method: &str, path: &str) -> &'static [&'static st
         ("POST", "/v1/workspaces/{id}/wkek-commitment") => &["200", "400", "401", "403", "409"],
         ("GET", "/v1/workspaces/{id}/wkek-commitment") => &["200", "400", "401", "403", "404"],
         ("POST", "/v1/workspaces/{id}/rotate-wkek") => &["200", "400", "401", "403", "404", "409"],
-        ("POST", "/v1/workspaces/{id}/wkek-epoch") => &["200", "400", "401", "403", "409"],
+        ("POST", "/v1/workspaces/{id}/wkek-epoch") => &["201", "400", "401", "403", "409"],
         ("GET", "/v1/workspaces/{id}/wkek-epoch") => &["200", "400", "401", "403", "404"],
         // Idempotent recovery mutation: 404 when the workspace has no epoch,
         // 200 otherwise — never 409 (verified over HTTP by
-        // `http_keys_rotate_and_resource_lifecycle_end_to_end`).
+        // `backend_matrix_http_keyvault_lifecycle_end_to_end` and
+        // `backend_matrix_http_keys_rotate_staleness_enforcement`).
         ("POST", "/v1/workspaces/{id}/wkek-epoch/stale") => &["200", "400", "401", "403", "404"],
         ("GET", "/v1/workspaces/{id}/roles") => &["200", "400", "401", "403", "404"],
         ("PUT", "/v1/workspaces/{id}/roles") => &["400", "401", "403", "404", "409"],
-        ("PUT", "/v1/workspaces/{id}/resources/{res}") => {
-            &["200", "201", "400", "401", "403", "409"]
-        }
+        ("PUT", "/v1/workspaces/{id}/resources/{res}") => &["201", "400", "401", "403", "409"],
         ("GET", "/v1/workspaces/{id}/resources/{res}") => &["200", "400", "401", "403", "404"],
         ("POST", "/v1/workspaces/{id}/resources/{res}/envelopes") => {
             &["204", "400", "401", "403", "404", "409"]
@@ -1983,13 +2021,17 @@ async fn backend_matrix_wrapped_key_envelope_round_trip() -> TestResult {
             let wid = unique_workspace_id()?;
             store.create_wkek_epoch(wid.clone()).await?;
             let device = [0x99u8; 32];
+            let rid = unique_resource_id()?;
             store
-                .put_wrapped_key_envelope(&WrappedKeyEnvelope {
-                    workspace_id: wid.clone(),
-                    epoch: 1,
-                    device_id: device,
-                    envelope_bytes: vec![0xaa, 0xbb],
-                })
+                .put_wrapped_key_envelope(
+                    &WrappedKeyEnvelope {
+                        workspace_id: wid.clone(),
+                        epoch: 1,
+                        device_id: device,
+                        envelope_bytes: vec![0xaa, 0xbb],
+                    },
+                    &rid,
+                )
                 .await?;
             let fetched = store.get_wrapped_key_envelope(wid, 1, &device).await?;
             check(
@@ -2053,6 +2095,22 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
                 format!("/v1/workspaces/{}/resources/{}", wid.as_str(), rid.as_str());
             let envelope_uri = format!("{resource_uri}/envelopes");
             let commitment_uri = format!("{resource_uri}/commitment");
+
+            // Absent epoch on PUT /resources/{res}: fail closed with the typed
+            // 409 WKEK_EPOCH_STALE (never a 404) — the store's atomic L4 gate
+            // rejects unbootstrapped workspaces identically to STALE epochs.
+            let req = authed_req("PUT", &resource_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+
+            // Absent epoch on POST /envelopes: same fail-closed 409 contract.
+            let envelope_body = format!(
+                r#"{{"epoch":1,"device_id_hex":"{}","envelope_bytes_hex":"deadbeef"}}"#,
+                hex_encode(&[0x11u8; 32])
+            );
+            let req = authed_req("POST", &envelope_uri, Body::from(envelope_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
 
             // Epoch reads fail closed with 404 before bootstrap.
             let req = authed_req("GET", &epoch_uri, Body::empty())?;
@@ -2460,7 +2518,7 @@ async fn backend_matrix_http_keys_rotate_staleness_enforcement() -> TestResult {
 
             // Malleable high-S Ed25519 commitment on a live epoch ->
             // 403 VERIFICATION_FAILED (strict Ed25519 verification).
-            let malleable = malleable_high_s_authority_bytes(wid.as_str(), 9)?;
+            let malleable = malleable_high_s_wkek_commitment_bytes(wid.as_str(), 4)?;
             let malleable_body =
                 keys_rotate_json_body(&wid, &malleable, &[(4, [0x33u8; 32], &[0x01])]);
             let req = authed_req("POST", keys_rotate_uri, Body::from(malleable_body))?;
