@@ -106,12 +106,25 @@ impl IdentityPinStore {
             max_pinned_users,
             lock_timeout,
         };
-        // Initialize an empty store file on first use.
-        if !path.exists() {
-            store.persist(&IdentityPinFile {
-                version: 1,
-                pins: BTreeMap::new(),
-            })?;
+        // Initialize an empty store file ONLY while holding the exclusive OS
+        // lockfile, and only on NotFound: concurrent `open()` calls can never
+        // observe a missing path and wipe a populated store (TOCTOU eliminated).
+        // Any existing file is validated (corrupt/oversized/symlink fail closed)
+        // by `load()` below — never silently reset.
+        let _lock = PinFileLock::acquire(path, lock_timeout)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                // Force structural validation of the existing file before
+                // returning the store.
+                store.load()?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                store.persist(&IdentityPinFile {
+                    version: 1,
+                    pins: BTreeMap::new(),
+                })?;
+            }
+            Err(err) => return Err(CliError::from(err)),
         }
         Ok(store)
     }
@@ -408,6 +421,39 @@ mod tests {
         assert!(entry.get("root_generation").is_some());
         assert!(entry.get("highest_roster_seq").is_some());
         assert!(entry.get("rpk_u").is_some());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_open_never_wipes_populated_pins() {
+        // Locked init: many concurrent opens of an existing store must all
+        // observe the same populated pins — never a TOCTOU wipe back to empty.
+        let path = temp_path("concurrent-open");
+        {
+            let store = IdentityPinStore::open(&path).unwrap();
+            store
+                .verify_and_advance(&user("alice"), &[1u8; 32], 1, 0)
+                .unwrap();
+        }
+        let handles: Vec<std::thread::JoinHandle<()>> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    // Zero timeout: contention must fail closed, never reset.
+                    let result =
+                        IdentityPinStore::with_limits(&path, 64, std::time::Duration::ZERO);
+                    if let Ok(store) = result {
+                        assert_eq!(store.pinned_count().unwrap(), 1);
+                        assert!(store.pin(&user("alice")).unwrap().is_some());
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let store = IdentityPinStore::open(&path).unwrap();
+        assert_eq!(store.pinned_count().unwrap(), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

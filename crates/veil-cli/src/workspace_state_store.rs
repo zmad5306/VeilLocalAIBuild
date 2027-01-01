@@ -136,13 +136,26 @@ impl WorkspaceStateStore {
             max_pinned_resources,
             lock_timeout,
         };
-        // Initialize an empty store file on first use.
-        if !path.exists() {
-            store.persist(&WorkspaceStateFile {
-                version: 1,
-                workspaces: BTreeMap::new(),
-                resources: BTreeMap::new(),
-            })?;
+        // Initialize an empty store file ONLY while holding the exclusive OS
+        // lockfile, and only on NotFound: concurrent `open()` calls can never
+        // observe a missing path and wipe a populated store (TOCTOU eliminated).
+        // Any existing file is validated (corrupt/oversized/symlink fail closed)
+        // by `load()` below — never silently reset.
+        let _lock = PinFileLock::acquire(path, lock_timeout)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                // Force structural validation of the existing file before
+                // returning the store.
+                store.load()?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                store.persist(&WorkspaceStateFile {
+                    version: 1,
+                    workspaces: BTreeMap::new(),
+                    resources: BTreeMap::new(),
+                })?;
+            }
+            Err(err) => return Err(CliError::from(err)),
         }
         Ok(store)
     }
@@ -202,6 +215,29 @@ impl WorkspaceStateStore {
                 if genesis_wk_version < pin.genesis_wk_version {
                     return Err(CliError::PinRollbackDetected);
                 }
+                // Same-epoch equivocation: while the WKEK epoch version is
+                // unchanged, the WKEK key commitment is IMMUTABLE. A different
+                // commitment at the same epoch means the server is trying to
+                // swap the epoch key without a rotation — fail closed with
+                // constant-time comparison.
+                if wk_version == pin.wk_version {
+                    let pinned: [u8; 32] = hex::decode(pin.wkek_key_commitment.as_bytes())
+                        .ok()
+                        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                        .ok_or(CliError::PinFileCorrupt)?;
+                    if wkek_key_commitment.ct_eq(&pinned).unwrap_u8() != 1u8 {
+                        return Err(CliError::PinRollbackDetected);
+                    }
+                    let entry = file
+                        .workspaces
+                        .get_mut(&key)
+                        .ok_or(CliError::PinRollbackDetected)?;
+                    entry.authority_seq = entry.authority_seq.max(authority_seq);
+                    entry.genesis_wk_version = entry.genesis_wk_version.max(genesis_wk_version);
+                    return self.persist(&file);
+                }
+                // Cross-epoch rotation (wk_version > pinned): record the newest
+                // commitment observed at the higher epoch.
                 let entry = file
                     .workspaces
                     .get_mut(&key)
@@ -209,12 +245,7 @@ impl WorkspaceStateStore {
                 entry.authority_seq = entry.authority_seq.max(authority_seq);
                 entry.genesis_wk_version = entry.genesis_wk_version.max(genesis_wk_version);
                 entry.wk_version = entry.wk_version.max(wk_version);
-                if authority_seq > 0 {
-                    // A newer authority sequence may legitimately rotate the
-                    // WKEK; record the newest commitment observed at the
-                    // highest authority sequence.
-                    entry.wkek_key_commitment = hex::encode(wkek_key_commitment);
-                }
+                entry.wkek_key_commitment = hex::encode(wkek_key_commitment);
             }
         }
         self.persist(&file)
@@ -778,6 +809,43 @@ mod tests {
         ] {
             assert!(res_entry.get(field).is_some(), "missing field {field}");
         }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_open_never_wipes_populated_state() {
+        // Locked init: many concurrent opens of an existing store must all
+        // observe the same populated pins — never a TOCTOU wipe back to empty.
+        let path = temp_path("concurrent-open");
+        {
+            let store = WorkspaceStateStore::open(&path).unwrap();
+            store
+                .verify_and_advance_workspace(&ws("w1"), 1, 1, 1, &[1u8; 32])
+                .unwrap();
+        }
+        let handles: Vec<std::thread::JoinHandle<()>> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    // Zero timeout: contention must fail closed, never reset.
+                    let result = WorkspaceStateStore::with_limits(
+                        &path,
+                        32,
+                        1_024,
+                        std::time::Duration::ZERO,
+                    );
+                    if let Ok(store) = result {
+                        assert_eq!(store.pinned_workspace_count().unwrap(), 1);
+                        assert!(store.workspace_pin(&ws("w1")).unwrap().is_some());
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let store = WorkspaceStateStore::open(&path).unwrap();
+        assert_eq!(store.pinned_workspace_count().unwrap(), 1);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

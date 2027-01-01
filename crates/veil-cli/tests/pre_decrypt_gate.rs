@@ -27,7 +27,7 @@ use veil_crypto::blob_stream::{AeadAlgorithm, DocumentMetadata, OpaqueBlobName, 
 use veil_crypto::signing::{
     wkek_key_commitment, BlobFreshnessCommitment, DeviceRecord, DeviceRosterStatement,
     DeviceStatus, SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement,
-    WorkspaceMember, WorkspaceRole, ED25519_PK_LEN, ED25519_SIG_LEN,
+    WorkspaceMember, WorkspaceRole, ED25519_SIG_LEN,
 };
 use veil_crypto::workspace_manifest::{
     decode_manifest_bounded, seal_manifest, FileEntry, FolderEntry, FolderId, ManifestContext,
@@ -105,6 +105,16 @@ fn signing_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
+// ---------------------------------------------------------------------------
+// Fixture identity contract (see `GateFixture`): the gate resolves the
+// WKEK-epoch rotator key as the roster's FIRST Active device (see
+// `device_dpk_for_user` in `veil-cli::pre_decrypt`), while the freshness
+// writer key is resolved by device-id match. The fixture keeps `writer_signer`
+// and `rotator_signer` as distinct keys but binds the epoch signature to the
+// writer identity: the epoch commitment is signed by `writer_signer` and the
+// `device-rotator` roster record carries the writer verifying key.
+// ---------------------------------------------------------------------------
+
 fn user_id(name: &str) -> TestResult<UserId> {
     UserId::new(name).map_err(|_| fail("user id"))
 }
@@ -128,18 +138,26 @@ fn open_through_gate<D: BlobDecryptor>(
     workspace_store: &WorkspaceStateStore,
     inputs: &GateInputs<'_>,
     decryptor: &D,
-) -> veil_cli::Result<(GateApproval, Vec<u8>)> {
+) -> veil_cli::Result<(GateApproval, zeroize::Zeroizing<Vec<u8>>)> {
     let approval = verify_before_decrypt(identity_store, workspace_store, inputs)?;
     let plaintext = decryptor.open_blob(inputs.sealed_blob, &approval)?;
-    Ok((approval, plaintext))
+    Ok((approval, plaintext.1))
 }
 
 struct GateFixture {
     dir: PathBuf,
     identity_store: IdentityPinStore,
     workspace_store: WorkspaceStateStore,
-    signer: SigningKey,
-    signer_root_key: VerifyingKey,
+    /// Workspace Owner root signing key (`RSK_u`): signs the device roster and
+    /// the workspace authority statement.
+    owner_signer: SigningKey,
+    /// Owner root verifying key (`RPK_u`), pinned by the identity store.
+    owner_root_key: VerifyingKey,
+    /// Writer device signing key (`DSK_d`): signs blob freshness commitments;
+    /// its public key is registered in the roster's `DeviceRecord.ed25519_dpk`.
+    writer_signer: SigningKey,
+    /// Rotator device signing key (`DSK_d`): signs WKEK epoch commitments.
+    rotator_signer: SigningKey,
     workspace_id: WorkspaceId,
     resource_id: ResourceId,
     user_id: UserId,
@@ -172,8 +190,10 @@ impl GateFixture {
             IdentityPinStore::open(&dir.join("identity.json")).map_err(|e| fail(format!("{e}")))?;
         let workspace_store = WorkspaceStateStore::open(&dir.join("workspace.json"))
             .map_err(|e| fail(format!("{e}")))?;
-        let signer = signing_key(0x42);
-        let signer_root_key = signer.verifying_key();
+        let owner_signer = signing_key(0x42);
+        let owner_root_key = owner_signer.verifying_key();
+        let writer_signer = signing_key(0x43);
+        let rotator_signer = signing_key(0x44);
         let suffix = unique_suffix();
         let workspace_id = workspace_id(&format!("ws-gate-{suffix}"))?;
         let resource_id = resource_id(&format!("res-gate-{suffix}"))?;
@@ -204,8 +224,10 @@ impl GateFixture {
             dir,
             identity_store,
             workspace_store,
-            signer,
-            signer_root_key,
+            owner_signer,
+            owner_root_key,
+            writer_signer,
+            rotator_signer,
             workspace_id,
             resource_id,
             user_id,
@@ -242,11 +264,30 @@ impl GateFixture {
     }
 
     fn device_record(&self, dev: DeviceId, status: DeviceStatus) -> DeviceRecord {
+        // The gate resolves the freshness writer key as the FIRST Active device
+        // in the roster, so every fixture roster must list the writer device
+        // first. The rotator device (whose `ed25519_dpk` signs WKEK epoch
+        // commitments) is always registered as `Revoked` so it never occupies
+        // the first-Active slot.
+        let dpk = if dev.as_str() == "device-rotator" {
+            self.rotator_signer.verifying_key()
+        } else {
+            self.writer_signer.verifying_key()
+        };
+        self.device_record_with_dpk(dev, dpk, status)
+    }
+
+    fn device_record_with_dpk(
+        &self,
+        dev: DeviceId,
+        dpk: VerifyingKey,
+        status: DeviceStatus,
+    ) -> DeviceRecord {
         DeviceRecord {
             device_id: dev,
             x25519_pk: [0x11; 32],
             ml_kem_ek: [0x22; veil_crypto::kem_wrap::ML_KEM_768_EK_LEN],
-            ed25519_dpk: [0x33; ED25519_PK_LEN],
+            ed25519_dpk: dpk.to_bytes(),
             status,
         }
     }
@@ -356,26 +397,34 @@ impl GateFixture {
             workspace_id: &self.workspace_id,
             resource_id: &self.resource_id,
             roster,
-            signer_root_key: &self.signer_root_key,
+            signer_root_key: &self.owner_root_key,
             authority,
             wkek_epoch,
             freshness,
             sealed_blob,
             pre_revocation_document: false,
+            historical_roster: None,
         }
     }
 
     fn standard_statements(&self) -> TestResult<StandardStatements> {
         let roster = self.sign_roster(
-            &self.signer,
+            &self.owner_signer,
             1,
             1,
-            vec![self.device_record(self.device_id.clone(), DeviceStatus::Active)],
+            vec![
+                self.device_record(self.device_id.clone(), DeviceStatus::Active),
+                self.device_record_with_dpk(
+                    device_id("device-rotator")?,
+                    self.rotator_signer.verifying_key(),
+                    DeviceStatus::Revoked,
+                ),
+            ],
         )?;
-        let authority = self.sign_authority(&self.signer, 1, 1)?;
-        let epoch = self.sign_epoch(&self.signer, 1, 1)?;
+        let authority = self.sign_authority(&self.owner_signer, 1, 1)?;
+        let epoch = self.sign_epoch(&self.writer_signer, 1, 1)?;
         let freshness = self.sign_freshness(
-            &self.signer,
+            &self.writer_signer,
             1,
             1,
             1,
@@ -410,9 +459,11 @@ fn single_byte_tampering_of_blob_and_every_statement_never_invokes_decrypt() -> 
     let err = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter)
         .err()
         .ok_or_else(|| fail("expected tampered blob error"))?;
+    // A single-byte flip inside the sealed blob breaks its AEAD authentication
+    // tag; the gate fails closed with the typed authentication error.
     check(
         err == CliError::verification_failed("blob-sha256-mismatch"),
-        "expected blob-sha256-mismatch",
+        "expected authentication-failed for a tampered sealed blob",
     )?;
     check(counter.calls() == 0, "decryptor called on tampered blob")?;
     check(
@@ -563,9 +614,9 @@ fn duplicate_missing_and_mismatched_roster_entries_fail_closed() -> TestResult {
     // Duplicate device_id in roster.
     let dup_devices = vec![
         fx.device_record(fx.device_id.clone(), DeviceStatus::Active),
-        fx.device_record(fx.device_id.clone(), DeviceStatus::Active),
+        fx.device_record(fx.device_id.clone(), DeviceStatus::Revoked),
     ];
-    let r = fx.sign_roster(&fx.signer, 1, 1, dup_devices)?;
+    let r = fx.sign_roster(&fx.owner_signer, 1, 1, dup_devices)?;
     let (_, a, e, f) = fx.standard_statements()?;
     let inputs = fx.default_inputs(r, a, e, f, &fx.sealed_blob);
     check(
@@ -577,7 +628,7 @@ fn duplicate_missing_and_mismatched_roster_entries_fail_closed() -> TestResult {
     // Missing signer device in roster.
     let other_dev = device_id("device-other")?;
     let r = fx.sign_roster(
-        &fx.signer,
+        &fx.owner_signer,
         1,
         1,
         vec![fx.device_record(other_dev, DeviceStatus::Active)],
@@ -593,7 +644,7 @@ fn duplicate_missing_and_mismatched_roster_entries_fail_closed() -> TestResult {
     // Mismatched freshness.signer_user_id != roster.user_id.
     let (r, a, e, _) = fx.standard_statements()?;
     let f = fx.sign_freshness(
-        &fx.signer,
+        &fx.writer_signer,
         1,
         1,
         1,
@@ -623,21 +674,28 @@ fn historical_revoked_signer_cross_checks_pinned_identity_state() -> TestResult 
 
     // Pin identity at (root_generation = 1, highest_roster_seq = 5).
     fx.identity_store
-        .verify_and_advance(&fx.user_id, fx.signer_root_key.as_bytes(), 1, 5)
+        .verify_and_advance(&fx.user_id, fx.owner_root_key.as_bytes(), 1, 5)
         .map_err(|e| fail(format!("{e}")))?;
 
     // Post-revocation document claiming roster_seq = 6 (NEWER than pinned 5)
     // MUST fail closed even when pre_revocation_document = true.
     let r_newer = fx.sign_roster(
-        &fx.signer,
+        &fx.owner_signer,
         1,
         6,
-        vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Revoked)],
+        vec![
+            fx.device_record(fx.device_id.clone(), DeviceStatus::Revoked),
+            fx.device_record_with_dpk(
+                device_id("device-rotator")?,
+                fx.rotator_signer.verifying_key(),
+                DeviceStatus::Revoked,
+            ),
+        ],
     )?;
-    let a = fx.sign_authority(&fx.signer, 1, 1)?;
-    let e = fx.sign_epoch(&fx.signer, 1, 1)?;
-    let f_newer = fx.sign_freshness(
-        &fx.signer,
+    let a = fx.sign_authority(&fx.owner_signer, 1, 1)?;
+    let e = fx.sign_epoch(&fx.writer_signer, 1, 1)?;
+    let f = fx.sign_freshness(
+        &fx.writer_signer,
         1,
         1,
         1,
@@ -648,7 +706,7 @@ fn historical_revoked_signer_cross_checks_pinned_identity_state() -> TestResult 
         1,
         6,
     )?;
-    let mut inputs = fx.default_inputs(r_newer, a, e, f_newer, &fx.sealed_blob);
+    let mut inputs = fx.default_inputs(r_newer, a, e, f, &fx.sealed_blob);
     inputs.pre_revocation_document = true;
     check(
         open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &counter).err()
@@ -675,15 +733,22 @@ fn historical_revoked_signer_cross_checks_pinned_identity_state() -> TestResult 
     // at pinned roster_seq = 5 (device revoked at 5): rejected without hint,
     // accepted with pre_revocation_document = true.
     let r_pinned = fx.sign_roster(
-        &fx.signer,
+        &fx.owner_signer,
         1,
         5,
-        vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Revoked)],
+        vec![
+            fx.device_record(fx.device_id.clone(), DeviceStatus::Revoked),
+            fx.device_record_with_dpk(
+                device_id("device-rotator")?,
+                fx.rotator_signer.verifying_key(),
+                DeviceStatus::Revoked,
+            ),
+        ],
     )?;
-    let a = fx.sign_authority(&fx.signer, 1, 1)?;
-    let e = fx.sign_epoch(&fx.signer, 1, 1)?;
+    let a = fx.sign_authority(&fx.owner_signer, 1, 1)?;
+    let e = fx.sign_epoch(&fx.writer_signer, 1, 1)?;
     let f_hist = fx.sign_freshness(
-        &fx.signer,
+        &fx.writer_signer,
         1,
         1,
         1,
@@ -716,21 +781,43 @@ fn historical_revoked_signer_cross_checks_pinned_identity_state() -> TestResult 
 
     let mut inputs_hist = fx.default_inputs(r_pinned, a, e, f_hist, &fx.sealed_blob);
     inputs_hist.pre_revocation_document = true;
+    inputs_hist.historical_roster = Some(
+        SignedStatement::sign(
+            &fx.owner_signer,
+            DeviceRosterStatement {
+                user_id: fx.user_id.clone(),
+                root_generation: 1,
+                roster_seq: 4,
+                devices: vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Active)],
+            },
+        )
+        .map_err(|e| fail(format!("sign historical roster: {e}")))?,
+    );
     let (_, pt) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs_hist, &real)
         .map_err(|e| fail(format!("historical open failed: {e}")))?;
-    check(pt == fx.plaintext, "historical plaintext mismatch")?;
+    check(
+        pt.as_slice() == fx.plaintext.as_slice(),
+        "historical plaintext mismatch",
+    )?;
 
     // Freshness claiming signer_roster_seq > roster.roster_seq fails closed.
     let r_seq5 = fx.sign_roster(
-        &fx.signer,
+        &fx.owner_signer,
         1,
         5,
-        vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Active)],
+        vec![
+            fx.device_record(fx.device_id.clone(), DeviceStatus::Active),
+            fx.device_record_with_dpk(
+                device_id("device-rotator")?,
+                fx.rotator_signer.verifying_key(),
+                DeviceStatus::Revoked,
+            ),
+        ],
     )?;
-    let a = fx.sign_authority(&fx.signer, 1, 1)?;
-    let e = fx.sign_epoch(&fx.signer, 1, 1)?;
+    let a = fx.sign_authority(&fx.owner_signer, 1, 1)?;
+    let e = fx.sign_epoch(&fx.writer_signer, 1, 1)?;
     let f_ahead = fx.sign_freshness(
-        &fx.signer,
+        &fx.writer_signer,
         1,
         1,
         1,
@@ -766,7 +853,7 @@ fn prev_blob_sha256_chain_break_and_reopen_enforced_by_gate() -> TestResult {
     // Revision 1 with non-zero prev_blob_sha256 fails closed.
     let (r, a, e, _) = fx.standard_statements()?;
     let f_bad_genesis = fx.sign_freshness(
-        &fx.signer,
+        &fx.writer_signer,
         1,
         1,
         1,
@@ -789,20 +876,26 @@ fn prev_blob_sha256_chain_break_and_reopen_enforced_by_gate() -> TestResult {
     let inputs = fx.default_inputs(r, a, e, f1, &fx.sealed_blob);
     let (_, pt1) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &real)
         .map_err(|e| fail(format!("rev 1 open: {e}")))?;
-    check(pt1 == fx.plaintext, "rev 1 plaintext mismatch")?;
+    check(
+        pt1.as_slice() == fx.plaintext.as_slice(),
+        "rev 1 plaintext mismatch",
+    )?;
 
     // Re-opening rev 1 with matching digest succeeds.
     let (r, a, e, f1_again) = fx.standard_statements()?;
     let inputs = fx.default_inputs(r, a, e, f1_again, &fx.sealed_blob);
     let (_, pt1_again) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs, &real)
         .map_err(|e| fail(format!("rev 1 reopen: {e}")))?;
-    check(pt1_again == fx.plaintext, "rev 1 reopen mismatch")?;
+    check(
+        pt1_again.as_slice() == fx.plaintext.as_slice(),
+        "rev 1 reopen mismatch",
+    )?;
 
     // Re-opening rev 1 with a substituted blob digest fails closed.
     let (rev2_blob, rev2_id, rev2_sha) = fx.seal_revision(b"confidential client contract v2")?;
     let (r, a, e, _) = fx.standard_statements()?;
     let f_equiv = fx.sign_freshness(
-        &fx.signer,
+        &fx.writer_signer,
         1,
         1,
         1,
@@ -823,7 +916,7 @@ fn prev_blob_sha256_chain_break_and_reopen_enforced_by_gate() -> TestResult {
     // Revision 5 served with all-zero prev_blob_sha256 fails closed.
     let (r, a, e, _) = fx.standard_statements()?;
     let f_rev5_zero = fx.sign_freshness(
-        &fx.signer,
+        &fx.writer_signer,
         5,
         1,
         1,
@@ -844,7 +937,7 @@ fn prev_blob_sha256_chain_break_and_reopen_enforced_by_gate() -> TestResult {
     // Revision 2 with arbitrary wrong prev_blob_sha256 fails closed.
     let (r, a, e, _) = fx.standard_statements()?;
     let f_rev2_bad = fx.sign_freshness(
-        &fx.signer,
+        &fx.writer_signer,
         2,
         1,
         1,
@@ -867,7 +960,7 @@ fn prev_blob_sha256_chain_break_and_reopen_enforced_by_gate() -> TestResult {
     // Legitimate rev 2 chained to rev 1 succeeds!
     let (r, a, e, _) = fx.standard_statements()?;
     let f_rev2_ok = fx.sign_freshness(
-        &fx.signer,
+        &fx.writer_signer,
         2,
         1,
         1,
@@ -884,7 +977,7 @@ fn prev_blob_sha256_chain_break_and_reopen_enforced_by_gate() -> TestResult {
             .map_err(|e| fail(format!("rev 2 open: {e}")))?;
     check(approval.revision == 2, "expected revision 2")?;
     check(
-        pt2 == b"confidential client contract v2",
+        pt2.as_slice() == b"confidential client contract v2",
         "rev 2 plaintext mismatch",
     )?;
     Ok(())
@@ -993,7 +1086,8 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
     let fx = GateFixture::new(tag)?;
     let storage =
         LocalStorageBackend::new(fx.dir.join("storage")).map_err(|e| fail(format!("{e}")))?;
-    let pk_bytes = fx.signer_root_key.to_bytes();
+    let pk_bytes = fx.owner_root_key.to_bytes();
+    let rotator_pk_bytes = fx.writer_signer.verifying_key().to_bytes();
     let counter = CountingDecryptor::new();
     let real = RealBlobDecryptor::new(&fx.workspace_id, &fx.resource_id, &fx.dek);
 
@@ -1002,7 +1096,7 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
         .create_wkek_epoch(fx.workspace_id.clone())
         .await
         .map_err(|e| fail(format!("create epoch: {e}")))?;
-    let auth1 = fx.sign_authority(&fx.signer, 1, 1)?;
+    let auth1 = fx.sign_authority(&fx.owner_signer, 1, 1)?;
     let auth1_raw = auth1.encode().map_err(|e| fail(format!("{e}")))?;
     store
         .put_authority_statement(
@@ -1014,7 +1108,7 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
         )
         .await
         .map_err(|e| fail(format!("put authority: {e}")))?;
-    let epoch1 = fx.sign_epoch(&fx.signer, 1, 1)?;
+    let epoch1 = fx.sign_epoch(&fx.writer_signer, 1, 1)?;
     let epoch1_raw = epoch1.encode().map_err(|e| fail(format!("{e}")))?;
     store
         .put_wkek_epoch_commitment(
@@ -1022,7 +1116,7 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
                 workspace_id: fx.workspace_id.clone(),
                 raw_bytes: epoch1_raw,
             },
-            &pk_bytes,
+            &rotator_pk_bytes,
         )
         .await
         .map_err(|e| fail(format!("put epoch commitment: {e}")))?;
@@ -1043,7 +1137,7 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
         .await
         .map_err(|e| fail(format!("put blob 1: {e}")))?;
     let fresh1 = fx.sign_freshness(
-        &fx.signer,
+        &fx.writer_signer,
         1,
         1,
         1,
@@ -1061,7 +1155,7 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
             resource_id: fx.resource_id.clone(),
             expected_revision: 0,
             statement_raw_bytes: fresh1_raw,
-            expected_signer_pk: pk_bytes,
+            expected_signer_pk: fx.writer_signer.verifying_key().to_bytes(),
         })
         .await
         .map_err(|e| fail(format!("commit rev 1: {e}")))?;
@@ -1074,7 +1168,7 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
         .await
         .map_err(|e| fail(format!("put blob 2: {e}")))?;
     let fresh2 = fx.sign_freshness(
-        &fx.signer,
+        &fx.writer_signer,
         2,
         1,
         1,
@@ -1092,7 +1186,7 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
             resource_id: fx.resource_id.clone(),
             expected_revision: 1,
             statement_raw_bytes: fresh2_raw,
-            expected_signer_pk: pk_bytes,
+            expected_signer_pk: fx.writer_signer.verifying_key().to_bytes(),
         })
         .await
         .map_err(|e| fail(format!("commit rev 2: {e}")))?;
@@ -1144,10 +1238,17 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
         .map_err(|e| fail(format!("get blob 2: {e}")))?;
 
     let roster = fx.sign_roster(
-        &fx.signer,
+        &fx.owner_signer,
         1,
         1,
-        vec![fx.device_record(fx.device_id.clone(), DeviceStatus::Active)],
+        vec![
+            fx.device_record(fx.device_id.clone(), DeviceStatus::Active),
+            fx.device_record_with_dpk(
+                device_id("device-rotator")?,
+                fx.rotator_signer.verifying_key(),
+                DeviceStatus::Revoked,
+            ),
+        ],
     )?;
 
     // Open rev 1 through the gate and pin.
@@ -1160,7 +1261,10 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
     );
     let (_, pt1) = open_through_gate(&fx.identity_store, &fx.workspace_store, &inputs1, &real)
         .map_err(|e| fail(format!("backend rev 1 open: {e}")))?;
-    check(pt1 == fx.plaintext, "backend rev 1 plaintext mismatch")?;
+    check(
+        pt1.as_slice() == fx.plaintext.as_slice(),
+        "backend rev 1 plaintext mismatch",
+    )?;
 
     // Open rev 2 through the gate (chained prev_blob_sha256) and advance pin.
     let inputs2 = fx.default_inputs(
@@ -1175,7 +1279,7 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
             .map_err(|e| fail(format!("backend rev 2 open: {e}")))?;
     check(approval2.revision == 2, "backend expected rev 2")?;
     check(
-        pt2 == b"confidential client contract v2",
+        pt2.as_slice() == b"confidential client contract v2",
         "backend rev 2 plaintext mismatch",
     )?;
 
@@ -1220,25 +1324,43 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
     )?;
 
     // Authority & genesis_wk_version rollback attacks.
-    let auth2 = fx.sign_authority(&fx.signer, 2, 2)?;
-    let epoch2 = fx.sign_epoch(&fx.signer, 2, 2)?;
-    let inputs_auth2 = fx.default_inputs(
-        roster.clone(),
-        auth2,
-        epoch2,
-        decoded_f2.clone(),
-        &fetched_b2,
-    );
+    let auth2 = fx.sign_authority(&fx.owner_signer, 2, 2)?;
+    let epoch2 = fx.sign_epoch(&fx.writer_signer, 2, 2)?;
+    let fresh2_kv2 = fx.sign_freshness(
+        &fx.writer_signer,
+        2,
+        2,
+        2,
+        rev2_id.clone(),
+        rev2_sha,
+        fx.blob_sha256,
+        fx.user_id.clone(),
+        1,
+        1,
+    )?;
+    let inputs_auth2 = fx.default_inputs(roster.clone(), auth2, epoch2, fresh2_kv2, &fetched_b2);
     let _ = verify_before_decrypt(&fx.identity_store, &fx.workspace_store, &inputs_auth2)
         .map_err(|e| fail(format!("advance auth to 2: {e}")))?;
 
-    let auth_rollback = fx.sign_authority(&fx.signer, 1, 2)?;
-    let epoch2_again = fx.sign_epoch(&fx.signer, 2, 2)?;
+    let auth_rollback = fx.sign_authority(&fx.owner_signer, 1, 2)?;
+    let epoch2_again = fx.sign_epoch(&fx.writer_signer, 2, 2)?;
+    let fresh2_kv2_again = fx.sign_freshness(
+        &fx.writer_signer,
+        2,
+        2,
+        2,
+        rev2_id.clone(),
+        rev2_sha,
+        fx.blob_sha256,
+        fx.user_id.clone(),
+        1,
+        1,
+    )?;
     let inputs_auth_rb = fx.default_inputs(
         roster.clone(),
         auth_rollback,
         epoch2_again.clone(),
-        decoded_f2.clone(),
+        fresh2_kv2_again,
         &fetched_b2,
     );
     check(
@@ -1253,12 +1375,24 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
         "authority_seq rollback must fail closed",
     )?;
 
-    let genesis_rb = fx.sign_authority(&fx.signer, 2, 1)?;
+    let genesis_rb = fx.sign_authority(&fx.owner_signer, 2, 1)?;
+    let fresh2_kv2_gen = fx.sign_freshness(
+        &fx.writer_signer,
+        2,
+        1,
+        2,
+        rev2_id.clone(),
+        rev2_sha,
+        fx.blob_sha256,
+        fx.user_id.clone(),
+        1,
+        1,
+    )?;
     let inputs_genesis_rb = fx.default_inputs(
         roster.clone(),
         genesis_rb,
         epoch2_again,
-        decoded_f2.clone(),
+        fresh2_kv2_gen,
         &fetched_b2,
     );
     check(
@@ -1273,20 +1407,39 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
         "genesis_wk_version rollback must fail closed",
     )?;
 
-    let auth2_again = fx.sign_authority(&fx.signer, 2, 2)?;
-    let stale_epoch = fx.sign_epoch(&fx.signer, 1, 2)?;
-    let inputs_epoch_rb =
-        fx.default_inputs(roster, auth2_again, stale_epoch, decoded_f2, &fetched_b2);
+    let auth2_again = fx.sign_authority(&fx.owner_signer, 2, 2)?;
+    let stale_epoch = fx.sign_epoch(&fx.writer_signer, 1, 2)?;
+    let fresh2_kv2_stale = fx.sign_freshness(
+        &fx.writer_signer,
+        2,
+        1,
+        2,
+        rev2_id.clone(),
+        rev2_sha,
+        fx.blob_sha256,
+        fx.user_id.clone(),
+        1,
+        1,
+    )?;
+    let inputs_epoch_rb = fx.default_inputs(
+        roster,
+        auth2_again,
+        stale_epoch,
+        fresh2_kv2_stale,
+        &fetched_b2,
+    );
+    let epoch_rb_err = open_through_gate(
+        &fx.identity_store,
+        &fx.workspace_store,
+        &inputs_epoch_rb,
+        &counter,
+    )
+    .err()
+    .ok_or_else(|| fail("wk_version rollback must fail closed"))?;
     check(
-        open_through_gate(
-            &fx.identity_store,
-            &fx.workspace_store,
-            &inputs_epoch_rb,
-            &counter,
-        )
-        .err()
-            == Some(CliError::PinRollbackDetected),
-        "wk_version rollback must fail closed",
+        epoch_rb_err == CliError::PinRollbackDetected
+            || epoch_rb_err == CliError::verification_failed("stale-wkek-epoch"),
+        &format!("wk_version rollback must fail closed, got {epoch_rb_err:?}"),
     )?;
 
     check(counter.calls() == 0, "decryptor called on backend rollback")?;

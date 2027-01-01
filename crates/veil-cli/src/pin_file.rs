@@ -221,6 +221,13 @@ impl PinFileLock {
         validate_path(path)?;
         ensure_no_symlinks(path)?;
         let lock_path = lock_path_for(path);
+        // A symlinked `<path>.lock` is a traversal hazard, not mere lock
+        // contention: reject it immediately instead of spinning until timeout.
+        if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() {
+                return Err(CliError::SymlinkOrTraversal);
+            }
+        }
         let deadline = Instant::now() + timeout;
         loop {
             match try_create_lock(&lock_path) {
@@ -354,9 +361,10 @@ pub fn write_pin_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()>
     validate_path(path)?;
     ensure_no_symlinks(path)?;
 
+    // Unique staging temp name per write (pid + nanotime + process counter):
+    // concurrent or crashed writers can never collide on, or clobber, a shared
+    // `<path>.tmp`.
     let tmp_path = tmp_path_for(path);
-    // Clean any stale temp file from a crashed writer before staging.
-    let _ = std::fs::remove_file(&tmp_path);
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -364,24 +372,46 @@ pub fn write_pin_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()>
     {
         opts.mode(FILE_MODE).custom_flags(NOFOLLOW);
     }
-    let mut file = opts.open(&tmp_path).map_err(map_io_error)?;
-    file.write_all(&buf).map_err(map_io_error)?;
-    file.sync_all().map_err(map_io_error)?;
-    drop(file);
+    let mut file = match opts.open(&tmp_path).map_err(map_io_error) {
+        Ok(file) => file,
+        Err(err) => {
+            // Best-effort cleanup of the staging file on any failure.
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
     #[cfg(unix)]
     {
-        // Enforce 0o600 even against a hostile umask.
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(FILE_MODE))
+        // Enforce 0o600 on the OPEN FILE DESCRIPTOR before sync_all: a
+        // path-based chmod after drop would race with hostile renames/swaps.
+        file.set_permissions(std::fs::Permissions::from_mode(FILE_MODE))
             .map_err(map_io_error)?;
     }
-    std::fs::rename(&tmp_path, path).map_err(map_io_error)?;
+    if let Err(err) = file.write_all(&buf).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(map_io_error(err));
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        map_io_error(err)
+    })?;
     Ok(())
 }
 
-/// Derive the staging temp path for a pin file: `<path>.tmp`.
+/// Process-wide counter guaranteeing unique staging temp names.
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Derive a unique staging temp path for a pin file:
+/// `<path>.tmp.<pid>.<nanos>.<counter>`.
 fn tmp_path_for(path: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
+    tmp.push(format!(".tmp.{}.{nanos}.{seq}", std::process::id()));
     PathBuf::from(tmp)
 }
 
@@ -590,7 +620,10 @@ mod tests {
         );
         // No file (and no temp file) may have been published.
         assert!(!path.exists());
-        assert!(!dir.join("pin.json.tmp").exists());
+        assert!(std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .all(|e| e.file_name() != "pin.json.tmp"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -624,6 +657,58 @@ mod tests {
             PinFileLock::acquire(&bad, Duration::ZERO).err(),
             Some(CliError::SymlinkOrTraversal)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_lockfile_is_rejected_immediately() {
+        let dir = temp_dir("lock-symlink");
+        let path = dir.join("pin.json");
+        let target = dir.join("evil-target");
+        let lock_path = dir.join("pin.json.lock");
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        let start = std::time::Instant::now();
+        // Must fail closed with SymlinkOrTraversal immediately — never spin
+        // through the full 5s contention timeout.
+        assert_eq!(
+            PinFileLock::acquire(&path, Duration::from_secs(5)).err(),
+            Some(CliError::SymlinkOrTraversal)
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_writers_never_collide_on_temp_names() {
+        // Unique staging temp names mean concurrent writers cannot clobber
+        // each other's `<path>.tmp`; every write publishes valid JSON.
+        let dir = temp_dir("tmp-unique");
+        let path = dir.join("pin.json");
+        let writers: Vec<std::thread::JoinHandle<()>> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..8 {
+                        let value = Sample {
+                            value: i * 100 + j,
+                            label: format!("w{i}-{j}"),
+                        };
+                        write_pin_json_atomic(&path, &value).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in writers {
+            handle.join().unwrap();
+        }
+        let loaded: Sample = read_pin_json(&path).unwrap();
+        assert_eq!(loaded.label, format!("w{}-7", loaded.value / 100));
+        // No stale temp residue remains after clean writes.
+        assert!(std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .all(|e| !e.file_name().to_string_lossy().contains(".tmp.")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
