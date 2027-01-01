@@ -26,7 +26,7 @@ use veil_crypto::signing::{
     SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement, WorkspaceMember,
     WorkspaceRole,
 };
-use veil_server::error::ServerError;
+use veil_server::error::{ErrorCode, ServerError};
 use veil_server::http::{build_router, mounted_routes, AppState, DynKeyVaultStore, MAX_BODY_BYTES};
 use veil_server::types::{
     AuthorityStatementRecord, BlobFreshnessCommitmentInput, OpaqueResource,
@@ -326,21 +326,75 @@ fn openapi_document_declares_bearer_security_scheme_and_error_codes() -> TestRes
     let codes = doc["components"]["schemas"]["ErrorBody"]["properties"]["error"]["enum"]
         .as_array()
         .ok_or_else(|| fail("missing ErrorBody error enum"))?;
-    for required in [
-        "COMMITMENT_CONFLICT",
-        "BLOB_COMMITMENT_REQUIRED",
-        "WKEK_EPOCH_STALE",
-        "SIGNED_AUTHORITY_REQUIRED",
-        "INVALID_INPUT",
-        "NOT_FOUND",
-        "UNAUTHORIZED",
-        "VERIFICATION_FAILED",
-        "UNAVAILABLE",
-    ] {
+
+    // Every ErrorCode enum entry (via its canonical `as_str()` wire code) must
+    // be declared in the OpenAPI ErrorBody enum — exactly, in both directions.
+    let all_codes = [
+        ErrorCode::Conflict,
+        ErrorCode::CommitmentConflict,
+        ErrorCode::SerializationFailure,
+        ErrorCode::DeadlockDetected,
+        ErrorCode::ForeignKeyViolation,
+        ErrorCode::Unavailable,
+        ErrorCode::WkekEpochStale,
+        ErrorCode::SignedAuthorityRequired,
+        ErrorCode::NotFound,
+        ErrorCode::BlobCommitmentRequired,
+        ErrorCode::Unauthorized,
+        ErrorCode::VerificationFailed,
+        ErrorCode::InvalidInput,
+        ErrorCode::Internal,
+    ];
+    check(
+        all_codes.len() == 14,
+        "expected exactly 14 ErrorCode enum entries",
+    )?;
+    for code in all_codes {
+        let required = code.as_str();
         check(
             codes.iter().any(|v| v == required),
             format!("OpenAPI ErrorBody enum missing {required}"),
         )?;
+    }
+    check(
+        codes.len() == all_codes.len(),
+        format!(
+            "OpenAPI ErrorBody enum has {} entries, expected exactly {}",
+            codes.len(),
+            all_codes.len()
+        ),
+    )?;
+
+    // Every operation declares 400/401/403 responses; authority,
+    // wkek-commitment, envelopes, and commitment additionally declare 409.
+    let paths = doc["paths"]
+        .as_object()
+        .ok_or_else(|| fail("openapi paths object"))?;
+    for (path, ops) in paths {
+        let ops_obj = ops
+            .as_object()
+            .ok_or_else(|| fail("openapi path methods object"))?;
+        for (method, op) in ops_obj {
+            let responses = op["responses"]
+                .as_object()
+                .ok_or_else(|| fail(format!("openapi responses for {method} {path}")))?;
+            for status in ["400", "401", "403"] {
+                check(
+                    responses.contains_key(status),
+                    format!("openapi {method} {path} missing {status} response"),
+                )?;
+            }
+            let needs_conflict = path.contains("/authority")
+                || path.contains("/wkek-commitment")
+                || path.contains("/envelopes")
+                || path.contains("/commitment");
+            if needs_conflict {
+                check(
+                    responses.contains_key("409"),
+                    format!("openapi {method} {path} missing 409 response"),
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -719,6 +773,15 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             let payload2 = format!(
                 r#"{{"expected_revision":0,"prev_blob_sha256_hex":"{zero_hex}","new_blob_sha256_hex":"{sha2_hex}"}}"#
             );
+            // Valid chain continuation: revision 2 must chain from revision 1's
+            // new_blob_sha256_hex (prev_blob_sha256 chaining enforcement).
+            let payload3 = format!(
+                r#"{{"expected_revision":1,"prev_blob_sha256_hex":"{sha1_hex}","new_blob_sha256_hex":"{sha2_hex}"}}"#
+            );
+            // Broken chain: revision 2 claiming a mismatched prev hash.
+            let payload_broken_chain = format!(
+                r#"{{"expected_revision":1,"prev_blob_sha256_hex":"{zero_hex}","new_blob_sha256_hex":"{sha2_hex}"}}"#
+            );
 
             // Seed epoch + initial resource row
             store.create_wkek_epoch(wid.clone()).await?;
@@ -745,7 +808,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 .await?;
 
             // First write wins: 0 -> 1
-            let req = authed_req("POST", &uri, Body::from(payload1))?;
+            let req = authed_req("POST", &uri, Body::from(payload1.clone()))?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             check(status == StatusCode::OK, format!("expected 200, got {status}"))?;
             assert_no_leakage(&body)?;
@@ -757,11 +820,129 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
 
+            // Revision 1 must chain from [0; 32]: a non-zero prev_blob_sha256_hex
+            // on a fresh resource fails closed with 409 COMMITMENT_CONFLICT.
+            let fresh_rid = unique_resource_id()?;
+            store
+                .put_resource(&OpaqueResource {
+                    workspace_id: wid.clone(),
+                    resource_id: fresh_rid.clone(),
+                    head_blob_sha256: None,
+                    revision: 0,
+                })
+                .await?;
+            let fresh_uri = format!(
+                "/v1/workspaces/{}/resources/{}/commitment",
+                wid.as_str(),
+                fresh_rid.as_str()
+            );
+            let payload_nonzero_prev = format!(
+                r#"{{"expected_revision":0,"prev_blob_sha256_hex":"{sha1_hex}","new_blob_sha256_hex":"{sha2_hex}"}}"#
+            );
+            let req = authed_req("POST", &fresh_uri, Body::from(payload_nonzero_prev))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
+
+            // Valid chain: revision 1 -> 2 succeeds when revision 2 passes
+            // revision 1's new_blob_sha256_hex as prev_blob_sha256_hex.
+            let req = authed_req("POST", &uri, Body::from(payload3.clone()))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for valid chain rev 2, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["revision"] == 2, "expected revision 2")?;
+
+            // Mismatched prev_blob_sha256_hex at revision 2 -> 409 COMMITMENT_CONFLICT.
+            let req = authed_req("POST", &uri, Body::from(payload_broken_chain.clone()))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
+
+            // Regression attempt: expected_revision below the current revision
+            // fails closed with 409 COMMITMENT_CONFLICT (one-way ratchet).
+            let req = authed_req("POST", &uri, Body::from(payload1))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
+            let req = authed_req("POST", &uri, Body::from(payload3))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
+
             // Mark WKEK epoch stale -> 409 WKEK_EPOCH_STALE
             store.mark_wkek_epoch_stale(wid).await?;
-            let req = authed_req("POST", &uri, Body::from(payload2))?;
+            let req = authed_req("POST", &fresh_uri, Body::from(payload2))?;
             let (status, body) = send(app(store)?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn http_concurrent_commitment_cas_contention_single_winner() -> TestResult {
+    run_backend_matrix("http_concurrent_cas", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rid = unique_resource_id()?;
+            let uri = format!(
+                "/v1/workspaces/{}/resources/{}/commitment",
+                wid.as_str(),
+                rid.as_str()
+            );
+            store.create_wkek_epoch(wid.clone()).await?;
+            store
+                .put_resource(&OpaqueResource {
+                    workspace_id: wid.clone(),
+                    resource_id: rid,
+                    head_blob_sha256: None,
+                    revision: 0,
+                })
+                .await?;
+
+            // 8 concurrent CAS writers all targeting expected_revision: 0.
+            const WRITERS: usize = 8;
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..WRITERS {
+                let router = app(Arc::clone(&store))?;
+                let uri = uri.clone();
+                let zero_hex = hex_encode(&[0u8; 32]);
+                let new_hex = hex_encode(&[u8::try_from(i + 1).unwrap_or(1); 32]);
+                set.spawn(async move {
+                    let body = format!(
+                        r#"{{"expected_revision":0,"prev_blob_sha256_hex":"{zero_hex}","new_blob_sha256_hex":"{new_hex}"}}"#
+                    );
+                    let req = authed_req("POST", &uri, Body::from(body))?;
+                    send(router, req).await
+                });
+            }
+
+            let mut winners = 0usize;
+            while let Some(joined) = set.join_next().await {
+                let (status, body) =
+                    joined.map_err(|_| fail("concurrent CAS task panicked"))??;
+                assert_no_leakage(&body)?;
+                if status == StatusCode::OK {
+                    winners += 1;
+                    let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+                    check(
+                        json["revision"] == 1,
+                        format!("winner must observe revision 1, got {json}"),
+                    )?;
+                } else {
+                    assert_status_and_error(
+                        status,
+                        &body,
+                        StatusCode::CONFLICT,
+                        "COMMITMENT_CONFLICT",
+                    )?;
+                }
+            }
+            check(
+                winners == 1,
+                format!("expected exactly 1 CAS winner, got {winners}"),
+            )?;
             Ok(())
         })
     })
