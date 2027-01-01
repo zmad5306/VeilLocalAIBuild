@@ -384,11 +384,11 @@ impl std::fmt::Debug for AppState {
 
 /// SHA-256 digest of a secret value — the fixed-width unit of comparison for
 /// the bearer token (constant-time, length-independent).
-fn sha256_digest(value: &str) -> [u8; 32] {
+fn sha256_digest(value: &str) -> zeroize::Zeroizing<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(value.as_bytes());
-    hasher.finalize().into()
+    zeroize::Zeroizing::new(hasher.finalize().into())
 }
 
 impl AppState {
@@ -414,7 +414,7 @@ impl AppState {
         let token_digest = sha256_digest(&bearer_token);
         Ok(Self {
             store,
-            token_digest: Arc::new(zeroize::Zeroizing::new(token_digest)),
+            token_digest: Arc::new(token_digest),
             authority_signer_pk: Arc::new(authority_signer_pk),
         })
     }
@@ -482,7 +482,7 @@ impl IntoResponse for ServerError {
 /// construction rejects empty tokens) can never match a provided token here.
 fn token_matches(expected_digest: &[u8; 32], provided: &str) -> bool {
     let provided_digest = sha256_digest(provided);
-    expected_digest.ct_eq(&provided_digest).into()
+    expected_digest.ct_eq(provided_digest.as_slice()).into()
 }
 
 /// Extract and authenticate the single `Authorization: Bearer` header.
@@ -579,10 +579,10 @@ fn decode_hex_body(raw: &[u8]) -> Result<Vec<u8>, ServerError> {
 /// `WorkspaceAuthorityStatement` against the server-configured signer key.
 async fn post_authority(
     State(state): State<AppState>,
-    _headers: HeaderMap,
-    path: axum::extract::Path<String>,
+    path: std::result::Result<axum::extract::Path<String>, PathRejection>,
     body: axum::body::Body,
 ) -> Result<Json<AuthorityStatementResponse>, ServerError> {
+    let path = path?;
     let workspace_id = workspace_id(&path.0)?;
     let raw = read_bounded_body(body).await?;
     let statement_bytes = decode_hex_body(&raw)?;
@@ -608,10 +608,10 @@ async fn post_authority(
 /// `WkekEpochCommitment` bound to the current epoch.
 async fn post_wkek_commitment(
     State(state): State<AppState>,
-    _headers: HeaderMap,
-    path: axum::extract::Path<String>,
+    path: std::result::Result<axum::extract::Path<String>, PathRejection>,
     body: axum::body::Body,
 ) -> Result<Json<WkekEpochCommitmentResponse>, ServerError> {
+    let path = path?;
     let workspace_id = workspace_id(&path.0)?;
     let raw = read_bounded_body(body).await?;
     let commitment_bytes = decode_hex_body(&raw)?;
@@ -637,9 +637,9 @@ async fn post_wkek_commitment(
 /// `WKEK(v+1)`.
 async fn post_rotate_wkek(
     State(state): State<AppState>,
-    _headers: HeaderMap,
-    path: axum::extract::Path<String>,
+    path: std::result::Result<axum::extract::Path<String>, PathRejection>,
 ) -> Result<Json<WkekEpochResponse>, ServerError> {
+    let path = path?;
     let workspace_id = workspace_id(&path.0)?;
     let epoch = state.store().rotate_wkek_epoch(workspace_id).await?;
     Ok(Json(WkekEpochResponse {
@@ -652,9 +652,9 @@ async fn post_rotate_wkek(
 /// statement locking legacy unsigned role mutations.
 async fn get_roles(
     State(state): State<AppState>,
-    _headers: HeaderMap,
-    path: axum::extract::Path<String>,
+    path: std::result::Result<axum::extract::Path<String>, PathRejection>,
 ) -> Result<Json<AuthorityStatementResponse>, ServerError> {
+    let path = path?;
     let workspace_id = workspace_id(&path.0)?;
     let record = state.store().get_authority_statement(workspace_id).await?;
     Ok(Json(AuthorityStatementResponse {
@@ -677,10 +677,10 @@ struct EnvelopeRequest {
 
 async fn post_envelope(
     State(state): State<AppState>,
-    _headers: HeaderMap,
-    path: axum::extract::Path<(String, String)>,
+    path: std::result::Result<axum::extract::Path<(String, String)>, PathRejection>,
     body: axum::body::Body,
 ) -> Result<StatusCode, ServerError> {
+    let path = path?;
     let (workspace_raw, resource_raw) = path.0;
     let workspace_id = workspace_id(&workspace_raw)?;
     let _resource_id = resource_id(&resource_raw)?;
@@ -728,10 +728,10 @@ struct CommitmentRequest {
 
 async fn post_commitment(
     State(state): State<AppState>,
-    _headers: HeaderMap,
-    path: axum::extract::Path<(String, String)>,
+    path: std::result::Result<axum::extract::Path<(String, String)>, PathRejection>,
     body: axum::body::Body,
 ) -> Result<Json<CommitmentResponse>, ServerError> {
+    let path = path?;
     let (workspace_raw, resource_raw) = path.0;
     let workspace_id = workspace_id(&workspace_raw)?;
     let resource_id = resource_id(&resource_raw)?;
@@ -990,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn app_state_debug_is_redacted() {
+    fn app_state_debug_is_redacted() -> Result<(), crate::error::ServerError> {
         let store = Arc::new(crate::InMemoryKeyVaultStore::new());
         let config = crate::ServerConfig {
             database_url: Some(Zeroizing::new("postgres://secret-db".to_owned())),
@@ -999,15 +999,14 @@ mod tests {
             allow_in_memory: true,
             bind_addr: "127.0.0.1:0".to_owned(),
         };
-        let state = AppState::new(store, &config).ok();
-        if let Some(state) = state {
-            let rendered = format!("{state:?}");
-            for secret in ["super-secret-token", "postgres://secret-db"] {
-                assert!(
-                    !rendered.contains(secret),
-                    "AppState Debug leaked {secret:?}: {rendered}"
-                );
-            }
+        // Fail closed: the redaction check can never be silently skipped.
+        let state = AppState::new(store, &config)?;
+        let rendered = format!("{state:?}");
+        for secret in ["super-secret-token", "postgres://secret-db"] {
+            assert!(
+                !rendered.contains(secret),
+                "AppState Debug leaked {secret:?}: {rendered}"
+            );
         }
         let rendered = format!("{config:?}");
         for secret in ["super-secret-token", "postgres://secret-db"] {
@@ -1016,6 +1015,7 @@ mod tests {
                 "ServerConfig Debug leaked {secret:?}: {rendered}"
             );
         }
+        Ok(())
     }
 
     fn check_state_rejected(store: Arc<dyn DynKeyVaultStore>, config: &crate::ServerConfig) {

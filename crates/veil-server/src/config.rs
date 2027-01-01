@@ -152,16 +152,25 @@ impl ServerConfig {
             Err(std::env::VarError::NotUnicode(_)) => return Err(config_invalid()),
             Err(std::env::VarError::NotPresent) => None,
         };
-        let allow_in_memory = std::env::var("VEIL_ALLOW_IN_MEMORY")
-            .map(|raw| raw.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let allow_in_memory = match std::env::var("VEIL_ALLOW_IN_MEMORY") {
+            Ok(raw) => raw.eq_ignore_ascii_case("true"),
+            // Fail closed on non-UTF-8 values: never silently treat a
+            // malformed opt-in as "off".
+            Err(std::env::VarError::NotUnicode(_)) => return Err(config_invalid()),
+            Err(std::env::VarError::NotPresent) => false,
+        };
         validate_in_memory_opt_in(allow_in_memory)?;
         if database_url.is_none() && !allow_in_memory {
             // Fail closed: no backend configured at all.
             return Err(config_invalid());
         }
-        let bind_addr =
-            std::env::var("VEIL_BIND_ADDR").unwrap_or_else(|_| DEFAULT_BIND_ADDR.to_owned());
+        let bind_addr = match std::env::var("VEIL_BIND_ADDR") {
+            Ok(raw) => raw,
+            // Fail closed on non-UTF-8 values: never silently fall back to the
+            // default listen address.
+            Err(std::env::VarError::NotUnicode(_)) => return Err(config_invalid()),
+            Err(std::env::VarError::NotPresent) => DEFAULT_BIND_ADDR.to_owned(),
+        };
         Ok(Self {
             database_url,
             bearer_token,

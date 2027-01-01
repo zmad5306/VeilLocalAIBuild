@@ -824,29 +824,20 @@ async fn http_invalid_utf8_path_segment_fails_closed_json() -> TestResult {
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             assert_status_and_error(status, &body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
 
-            // Authenticated -> fail-closed 4xx JSON rejection. Axum 0.8's
-            // `Path` extractor rejects invalid-UTF-8 segments with its own
-            // plaintext `PathRejection` body ("Invalid URL: Invalid UTF-8 in
-            // `id`") which bypasses the handler-level `ServerError` mapping;
-            // the invariant enforced here is that the response is a stable 4xx
-            // with zero leakage and never a 5xx or a hang.
+            // Authenticated -> fail-closed JSON 400 INVALID_INPUT. The handler
+            // takes `Result<Path<..>, PathRejection>` so Axum's rejection is
+            // mapped through `From<PathRejection> for ServerError` — the body
+            // is always the JSON `{ "error": "INVALID_INPUT" }`, never Axum's
+            // plaintext rejection.
             let req = authed_req("GET", uri, Body::empty())?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
-            check(
-                status.is_client_error(),
-                format!("expected 4xx for %FF path, got {status}"),
-            )?;
-            assert_no_leakage(&body)?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Invalid-UTF-8 path on the two-parameter route fails closed too.
             let uri2 = "/v1/workspaces/%FF/resources/%FE/commitment";
             let req = authed_req("POST", uri2, Body::from("{}"))?;
             let (status, body) = send(app(store)?, req).await?;
-            check(
-                status.is_client_error(),
-                format!("expected 4xx for %FF two-param path, got {status}"),
-            )?;
-            assert_no_leakage(&body)?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
             Ok(())
         })
     })
