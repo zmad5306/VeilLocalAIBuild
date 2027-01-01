@@ -30,8 +30,14 @@ struct MemoryState {
     resources: BTreeMap<ResourceKey, OpaqueResource>,
     /// L4: current WKEK epoch per workspace.
     wkek_epochs: BTreeMap<WorkspaceId, WkekEpoch>,
-    /// L5: wrapped key envelopes keyed by (workspace, epoch, device).
+    /// L5: workspace-scoped WKEK rotation envelopes keyed by
+    /// (workspace, epoch, device) — written exclusively by
+    /// `rotate_wkek_epoch`, completely isolated from resource DEK envelopes.
     envelopes: BTreeMap<(WorkspaceId, u64, [u8; 32]), WrappedKeyEnvelope>,
+    /// L5: resource-scoped DEK envelopes keyed by
+    /// (workspace, resource, epoch, device) — isolated from the workspace
+    /// WKEK rotation envelope namespace above.
+    resource_envelopes: BTreeMap<(WorkspaceId, ResourceId, u64, [u8; 32]), WrappedKeyEnvelope>,
     /// L4: latest verified authority statement per workspace.
     authority_statements: BTreeMap<WorkspaceId, AuthorityStatementRecord>,
     /// L4: verified WKEK epoch commitments per workspace (ascending wk_version).
@@ -269,14 +275,18 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             raw_bytes: rotation.commitment_raw_bytes.clone(),
         });
         for envelope in &rotation.envelopes {
-            state.envelopes.insert(
-                (
-                    envelope.workspace_id.clone(),
-                    envelope.epoch,
-                    envelope.device_id,
-                ),
-                envelope.clone(),
+            let key = (
+                envelope.workspace_id.clone(),
+                envelope.epoch,
+                envelope.device_id,
             );
+            // Immutable, workspace-scoped WKEK rotation namespace: a replayed
+            // (workspace, epoch, device) tuple fails closed with CONFLICT —
+            // identical rule to the PostgreSQL backend's ON CONFLICT DO NOTHING.
+            if state.envelopes.contains_key(&key) {
+                return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+            }
+            state.envelopes.insert(key, envelope.clone());
         }
         Ok(next)
     }
@@ -307,37 +317,68 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         resource_id: &ResourceId,
     ) -> Result<()> {
         let mut state = self.lock_state()?;
-        // Fail closed when the workspace has NO current epoch (never key-rotated)
-        // and reject envelopes addressed to a superseded epoch with a distinct
-        // typed error — identical rule to the PostgreSQL backend.
+        // L4 first (strict L4 -> L5 order): fail closed when the workspace has
+        // NO current epoch (never key-rotated) and reject envelopes addressed
+        // to a superseded epoch with a distinct typed error — identical rule to
+        // the PostgreSQL backend.
         crate::store::gate_workspace_epoch(
             state.wkek_epochs.get(&envelope.workspace_id).copied(),
             Some(envelope.epoch),
         )?;
-        // L5 one-way commitment ratchet: once the owning opaque resource row is
-        // committed (revision > 0 or a head blob exists), further uncommitted
-        // envelope writes are rejected with BLOB_COMMITMENT_REQUIRED. Enforced
-        // atomically under the SAME single write guard as the L4 gate above, in
-        // strict L4 -> L5 order. An unregistered resource is pre-first-commit
-        // and proceeds to the envelope insert.
-        if let Some(existing) = state
+        // L5 resource existence: the owning opaque resource row must be
+        // registered before any resource-scoped DEK envelope is stored. An
+        // unregistered resource fails closed with NOT_FOUND and NEVER mutates
+        // any other namespace. Enforced atomically under the SAME single write
+        // guard as the L4 gate above, in strict L4 -> L5 order.
+        let existing = state
             .resources
             .get(&(envelope.workspace_id.clone(), resource_id.clone()))
-        {
-            if existing.revision > 0 || existing.head_blob_sha256.is_some() {
-                return Err(crate::store::blob_commitment_required());
-            }
+            .ok_or_else(crate::store::not_found)?;
+        // L5 one-way commitment ratchet: once the owning opaque resource row is
+        // committed (revision > 0 or a head blob exists), further uncommitted
+        // envelope writes are rejected with BLOB_COMMITMENT_REQUIRED.
+        if existing.revision > 0 || existing.head_blob_sha256.is_some() {
+            return Err(crate::store::blob_commitment_required());
         }
+        // L5 immutable insert: the exact (workspace, resource, epoch, device)
+        // tuple is stored exactly once — a replay fails closed with CONFLICT
+        // (identical rule to the PostgreSQL backend's ON CONFLICT DO NOTHING).
         let key = (
             envelope.workspace_id.clone(),
+            resource_id.clone(),
             envelope.epoch,
             envelope.device_id,
         );
-        state.envelopes.insert(key, envelope.clone());
+        if state.resource_envelopes.contains_key(&key) {
+            return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+        }
+        state.resource_envelopes.insert(key, envelope.clone());
         Ok(())
     }
 
     async fn get_wrapped_key_envelope(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+        epoch: u64,
+        device_id: &[u8; 32],
+    ) -> Result<WrappedKeyEnvelope> {
+        // Fail closed on the DB column domain identically to the PostgreSQL
+        // backend (`i64_try(epoch)`): an epoch > i64::MAX can never exist in a
+        // BIGINT column, so both backends return INVALID_INPUT.
+        crate::store::i64_bound(epoch)?;
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .resource_envelopes
+            .get(&(workspace_id, resource_id, epoch, *device_id))
+            .cloned()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn get_wkek_envelope(
         &self,
         workspace_id: WorkspaceId,
         epoch: u64,

@@ -462,13 +462,15 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        // Store every WKEK(v+1) envelope (L5) in the same transaction.
+        // Store every WKEK(v+1) envelope (L5) in the same transaction. The
+        // workspace-scoped WKEK rotation namespace is immutable: a replayed
+        // (workspace, epoch, device) tuple fails closed with CONFLICT
+        // (ON CONFLICT DO NOTHING — never DO UPDATE).
         for envelope in &rotation.envelopes {
-            sqlx::query(
+            let rows_affected = sqlx::query(
                 "INSERT INTO wrapped_key_envelopes (workspace_id, epoch, device_id, envelope_bytes) \
                  VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT (workspace_id, epoch, device_id) DO UPDATE \
-                 SET envelope_bytes = EXCLUDED.envelope_bytes",
+                 ON CONFLICT (workspace_id, epoch, device_id) DO NOTHING",
             )
             .bind(envelope.workspace_id.as_str())
             .bind(i64_try(envelope.epoch)?)
@@ -478,7 +480,11 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             .bind(&envelope.envelope_bytes[..])
             .execute(&mut *tx)
             .await
-            .map_err(map_sqlx)?;
+            .map_err(map_sqlx)?
+            .rows_affected();
+            if rows_affected != 1 {
+                return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+            }
         }
         tx.commit().await.map_err(map_sqlx)?;
         Ok(WkekEpoch {
@@ -531,11 +537,10 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         // envelope targets a stale or superseded (non-current) epoch.
         let current_epoch = lock_current_epoch(&mut tx, envelope.workspace_id.as_str()).await?;
         gate_epoch(current_epoch, Some(envelope.epoch))?;
-        // L5 one-way commitment ratchet, enforced atomically inside this same
-        // transaction: lock the owning opaque resource row FOR UPDATE and reject
-        // uncommitted envelope writes once the resource is committed (revision >
-        // 0 or a head blob exists). An unregistered resource is pre-first-commit
-        // and proceeds to the envelope upsert.
+        // L5 resource existence, enforced atomically inside this same
+        // transaction: lock the owning opaque resource row FOR UPDATE and fail
+        // closed with NOT_FOUND when the resource is unregistered. An
+        // unregistered resource NEVER mutates any envelope namespace.
         let committed: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
             "SELECT revision, head_blob_sha256 FROM opaque_resources \
              WHERE workspace_id = $1 AND resource_id = $2 FOR UPDATE",
@@ -545,19 +550,25 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        if let Some((revision, head_blob)) = committed {
-            let revision = u64_try(revision)?;
-            if revision > 0 || head_blob.is_some() {
-                return Err(crate::store::blob_commitment_required());
-            }
+        let committed = committed.ok_or_else(crate::store::not_found)?;
+        // L5 one-way commitment ratchet: reject uncommitted envelope writes once
+        // the resource is committed (revision > 0 or a head blob exists).
+        let revision = u64_try(committed.0)?;
+        if revision > 0 || committed.1.is_some() {
+            return Err(crate::store::blob_commitment_required());
         }
-        sqlx::query(
-            "INSERT INTO wrapped_key_envelopes (workspace_id, epoch, device_id, envelope_bytes) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (workspace_id, epoch, device_id) DO UPDATE \
-             SET envelope_bytes = EXCLUDED.envelope_bytes",
+        // L5 immutable insert into the isolated resource-scoped DEK envelope
+        // namespace: the exact (workspace, resource, epoch, device) tuple is
+        // stored exactly once — a replay fails closed with CONFLICT
+        // (ON CONFLICT DO NOTHING — never DO UPDATE).
+        let rows_affected = sqlx::query(
+            "INSERT INTO resource_dek_envelopes \
+                 (workspace_id, resource_id, epoch, device_id, envelope_bytes) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (workspace_id, resource_id, epoch, device_id) DO NOTHING",
         )
         .bind(envelope.workspace_id.as_str())
+        .bind(resource_id.as_str())
         .bind(i64_try(envelope.epoch)?)
         // `device_id` is a TEXT column (aligned with `veil_core::DeviceId`);
         // bind the hex string, never the raw 32-byte slice.
@@ -565,12 +576,44 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .bind(&envelope.envelope_bytes[..])
         .execute(&mut *tx)
         .await
-        .map_err(map_sqlx)?;
+        .map_err(map_sqlx)?
+        .rows_affected();
+        if rows_affected != 1 {
+            return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+        }
         tx.commit().await.map_err(map_sqlx)?;
         Ok(())
     }
 
     async fn get_wrapped_key_envelope(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+        epoch: u64,
+        device_id: &[u8; 32],
+    ) -> Result<WrappedKeyEnvelope> {
+        let row: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT envelope_bytes FROM resource_dek_envelopes \
+             WHERE workspace_id = $1 AND resource_id = $2 AND epoch = $3 AND device_id = $4",
+        )
+        .bind(workspace_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(i64_try(epoch)?)
+        // TEXT column: bind the hex string, matching the write path.
+        .bind(hex::encode(device_id))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        row.map(|(bytes,)| WrappedKeyEnvelope {
+            workspace_id,
+            epoch,
+            device_id: *device_id,
+            envelope_bytes: bytes,
+        })
+        .ok_or_else(crate::store::not_found)
+    }
+
+    async fn get_wkek_envelope(
         &self,
         workspace_id: WorkspaceId,
         epoch: u64,
