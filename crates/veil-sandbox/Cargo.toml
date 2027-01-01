@@ -1,0 +1,27 @@
+# crates/veil-sandbox/Cargo.toml
+[package]
+name = "veil-sandbox"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+getrandom = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[features]
+# Test-only seam exposing `SandboxPostureManager::with_injected_executor`
+# outside `cfg(test)` builds. Never enable in production; the production
+# build (no features) compiles the injection seam out entirely.
+__test-injection = []
