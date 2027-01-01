@@ -8,7 +8,8 @@
 //! reaped, scratch lease removed, zero residual files).
 #![forbid(unsafe_code)]
 
-use std::io::Write;
+use std::io::{Read, Write};
+// (compile fixes applied: import std::io::Read for read_to_end)
 use std::path::PathBuf;
 use std::process::Stdio;
 
@@ -283,7 +284,7 @@ fn ambient_env_is_isolated_from_child() {
     let restricted = SandboxPolicy::new(["PATH".to_string()]);
     let executor = OsPipeSandboxExecutor::new();
     let mut process = executor
-        .spawn(&restricted, &[exe_str, ENV_PROBE_ARG.to_string()])
+        .spawn(&restricted, &[exe_str.clone(), ENV_PROBE_ARG.to_string()])
         .expect("spawn env probe");
 
     // SandboxedProcess does not expose raw stdout, so verify isolation with a
