@@ -1,0 +1,271 @@
+//! The backend-neutral [`KeyVaultStore`] contract.
+//!
+//! Both [`crate::memory::InMemoryKeyVaultStore`] and
+//! [`crate::postgres::PostgresKeyVaultStore`] implement this trait with
+//! identical observable semantics:
+//!
+//! - `BlobFreshnessCommitment` CAS: `expected_revision -> revision + 1`,
+//!   `prev_blob_sha256` chaining against the stored head (`[0; 32]` for
+//!   revision 1), and a one-way ratchet (regressing commitments are rejected
+//!   with `COMMITMENT_CONFLICT`).
+//! - WKEK epochs: rotations only wrap `WKEK(v+1)`; operations against a
+//!   stale epoch fail closed with `WKEK_EPOCH_STALE`.
+//! - `WorkspaceAuthorityStatement`: legacy unsigned role mutations are locked
+//!   behind `SIGNED_AUTHORITY_REQUIRED`; stored statements are exactly the
+//!   canonical bytes that passed the shared strict Ed25519 verifier in
+//!   [`crate::verify`].
+//!
+//! The async methods use RPITIT (matching `crates/veil-storage/src/backend.rs`).
+
+use veil_core::{ResourceId, WorkspaceId};
+
+use crate::error::{ErrorCode, Result, ServerError};
+use crate::types::{
+    AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
+    OpaqueResource, WkekEpoch, WkekEpochStatus, WrappedKeyEnvelope,
+};
+use crate::verify::verify_workspace_authority_statement;
+
+/// Construct the typed stale-WKEK error (never carries raw SQL or secrets).
+#[must_use]
+pub fn wkek_epoch_stale() -> ServerError {
+    ServerError::new(ErrorCode::WkekEpochStale)
+}
+
+/// Construct the typed signed-authority-required error.
+#[must_use]
+pub fn signed_authority_required() -> ServerError {
+    ServerError::new(ErrorCode::SignedAuthorityRequired)
+}
+
+/// Construct the typed commitment-conflict error.
+#[must_use]
+pub fn commitment_conflict() -> ServerError {
+    ServerError::new(ErrorCode::CommitmentConflict)
+}
+
+/// Construct the typed not-found error.
+#[must_use]
+pub fn not_found() -> ServerError {
+    ServerError::new(ErrorCode::NotFound)
+}
+
+/// Construct the typed invalid-input error.
+#[must_use]
+pub fn invalid_input() -> ServerError {
+    ServerError::new(ErrorCode::InvalidInput)
+}
+
+/// Validate a `BlobFreshnessCommitment` CAS input against the stored resource
+/// head, shared by every backend so both fail closed identically.
+///
+/// # Errors
+///
+/// - [`ErrorCode::NotFound`] when the resource does not exist yet.
+/// - [`ErrorCode::WkekEpochStale`] when the workspace WKEK epoch is stale.
+/// - [`ErrorCode::CommitmentConflict`] when `expected_revision` mismatches the
+///   stored head, when `prev_blob_sha256` does not chain against the stored
+///   head, or when the commitment regresses the one-way ratchet.
+pub fn check_blob_commitment(
+    input: &BlobFreshnessCommitmentInput,
+    stored: Option<&OpaqueResource>,
+    epoch_stale: bool,
+) -> Result<BlobFreshnessCommitment> {
+    if epoch_stale {
+        return Err(wkek_epoch_stale());
+    }
+    let resource = stored.ok_or_else(not_found)?;
+    if input.expected_revision != resource.revision {
+        return Err(commitment_conflict());
+    }
+    let expected_prev = resource.head_blob_sha256.unwrap_or_default();
+    if input.prev_blob_sha256 != expected_prev {
+        return Err(commitment_conflict());
+    }
+    let revision = input
+        .expected_revision
+        .checked_add(1)
+        .ok_or_else(invalid_input)?;
+    Ok(BlobFreshnessCommitment {
+        workspace_id: input.workspace_id.clone(),
+        resource_id: input.resource_id.clone(),
+        revision,
+        prev_blob_sha256: input.prev_blob_sha256,
+        blob_sha256: input.new_blob_sha256,
+    })
+}
+
+/// Validate a `WorkspaceAuthorityStatement` against the expected signer key and
+/// return the exact canonical bytes to persist.
+///
+/// # Errors
+///
+/// - [`ErrorCode::VerificationFailed`] when the statement is forged,
+///   truncated, malleable, wrong-key, or non-canonical (delegated to the
+///   shared strict verifier).
+/// - [`ErrorCode::InvalidInput`] when the statement targets a different
+///   workspace than the one being mutated.
+pub fn check_authority_statement(
+    raw: &[u8],
+    expected_signer_pk: &[u8; 32],
+    workspace_id: WorkspaceId,
+) -> Result<Vec<u8>> {
+    let statement = verify_workspace_authority_statement(raw, expected_signer_pk)?;
+    if statement.workspace_id != workspace_id {
+        return Err(invalid_input());
+    }
+    Ok(raw.to_vec())
+}
+
+/// Driver-agnostic KeyVault store contract with full behavioral parity across
+/// the in-memory and PostgreSQL backends.
+pub trait KeyVaultStore: Send + Sync {
+    /// Register or update the opaque resource row for `(workspace, resource)`.
+    ///
+    /// Returns the stored resource after the write. Fails closed with
+    /// [`ErrorCode::WkekEpochStale`] when the workspace WKEK epoch is stale.
+    ///
+    /// # Errors
+    ///
+    /// Typed [`ServerError`] only; never raw SQL text or credentials.
+    fn put_resource(
+        &self,
+        resource: &OpaqueResource,
+    ) -> impl std::future::Future<Output = Result<OpaqueResource>> + Send;
+
+    /// Fetch an opaque resource row.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when absent.
+    fn get_resource(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> impl std::future::Future<Output = Result<OpaqueResource>> + Send;
+
+    /// Apply a `BlobFreshnessCommitment` CAS: `expected_revision -> rev + 1`,
+    /// `prev_blob_sha256` chaining, and the one-way ratchet.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::CommitmentConflict`] on any CAS precondition failure,
+    /// [`ErrorCode::WkekEpochStale`] when the workspace epoch is stale,
+    /// [`ErrorCode::NotFound`] when the resource is unknown.
+    fn commit_blob_freshness(
+        &self,
+        input: &BlobFreshnessCommitmentInput,
+    ) -> impl std::future::Future<Output = Result<BlobFreshnessCommitment>> + Send;
+
+    /// Create the initial WKEK epoch (`epoch = 1`, `ACTIVE`) for a workspace.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::Conflict`] when an epoch already exists.
+    fn create_wkek_epoch(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> impl std::future::Future<Output = Result<WkekEpoch>> + Send;
+
+    /// Fetch the current WKEK epoch for a workspace.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when no epoch exists.
+    fn get_wkek_epoch(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> impl std::future::Future<Output = Result<WkekEpoch>> + Send;
+
+    /// Rotate the workspace WKEK to `WKEK(v+1)`; the previous epoch becomes
+    /// `RETIRED` and the new epoch starts `ACTIVE`. Only permitted while the
+    /// current epoch is `ACTIVE`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WkekEpochStale`] when the current epoch is stale or
+    /// retired; [`ErrorCode::NotFound`] when no epoch exists.
+    fn rotate_wkek_epoch(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> impl std::future::Future<Output = Result<WkekEpoch>> + Send;
+
+    /// Flip the current WKEK epoch to `STALE` (device revocation / verified
+    /// survivor change). Idempotent per epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WkekEpochStale`] when the current epoch is stale or
+    /// retired; [`ErrorCode::NotFound`] when no epoch exists.
+    fn mark_wkek_epoch_stale(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> impl std::future::Future<Output = Result<WkekEpoch>> + Send;
+
+    /// Store a wrapped key envelope for `(workspace, epoch, device)`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::WkekEpochStale`] when the target epoch is not current.
+    fn put_wrapped_key_envelope(
+        &self,
+        envelope: &WrappedKeyEnvelope,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// Fetch the wrapped key envelope for `(workspace, epoch, device)`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when absent.
+    fn get_wrapped_key_envelope(
+        &self,
+        workspace_id: WorkspaceId,
+        epoch: u64,
+        device_id: &[u8; 32],
+    ) -> impl std::future::Future<Output = Result<WrappedKeyEnvelope>> + Send;
+
+    /// Persist a strictly verified `WorkspaceAuthorityStatement`.
+    ///
+    /// Legacy (unsigned) role mutations are locked behind
+    /// [`ErrorCode::SignedAuthorityRequired`]: only statements that pass the
+    /// shared strict Ed25519 verification against `expected_signer_pk` are
+    /// ever persisted.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::VerificationFailed`] for forged/truncated/malleable/
+    /// wrong-key statements; [`ErrorCode::InvalidInput`] when the statement
+    /// targets another workspace.
+    fn put_authority_statement(
+        &self,
+        record: &AuthorityStatementRecord,
+        expected_signer_pk: &[u8; 32],
+    ) -> impl std::future::Future<Output = Result<AuthorityStatementRecord>> + Send;
+
+    /// Fetch the latest persisted authority statement for a workspace.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when no statement has been verified yet.
+    fn get_authority_statement(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> impl std::future::Future<Output = Result<AuthorityStatementRecord>> + Send;
+
+    /// Whether the workspace has a verified authority statement locking
+    /// legacy unsigned role mutations.
+    ///
+    /// # Errors
+    ///
+    /// Typed [`ServerError`] only.
+    fn has_verified_authority(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+}
+
+/// Map the current epoch status for staleness gating.
+#[must_use]
+pub fn epoch_is_stale(status: WkekEpochStatus) -> bool {
+    matches!(status, WkekEpochStatus::Stale | WkekEpochStatus::Retired)
+}

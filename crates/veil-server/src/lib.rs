@@ -13,7 +13,17 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod memory;
+pub mod postgres;
+pub mod store;
 pub mod types;
 pub mod verify;
 
 pub use error::{ErrorCode, Result, ServerError};
+pub use memory::InMemoryKeyVaultStore;
+pub use postgres::PostgresKeyVaultStore;
+pub use store::KeyVaultStore;
+pub use types::{
+    AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
+    CommitmentRevision, OpaqueResource, WkekEpoch, WkekEpochStatus, WrappedKeyEnvelope,
+};

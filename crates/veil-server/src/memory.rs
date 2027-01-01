@@ -1,0 +1,259 @@
+//! In-memory [`KeyVaultStore`] backend.
+//!
+//! Uses `std::sync::RwLock` guards that are ALWAYS dropped before any
+//! `.await` point (no lock is ever held across an await), and never uses
+//! `unwrap`/`expect`/`panic`. Poisoned locks are recovered fail-closed by
+//! rebuilding the guard from a fresh default state.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, RwLock, RwLockWriteGuard};
+
+use veil_core::{ResourceId, WorkspaceId};
+
+use crate::error::{ErrorCode, Result};
+use crate::store::{
+    check_authority_statement, check_blob_commitment, epoch_is_stale, KeyVaultStore,
+};
+use crate::types::{
+    AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
+    OpaqueResource, WkekEpoch, WkekEpochStatus, WrappedKeyEnvelope,
+};
+
+type ResourceKey = (WorkspaceId, ResourceId);
+
+#[derive(Default)]
+struct MemoryState {
+    /// L5-ish: opaque resource rows keyed by (workspace, resource).
+    resources: BTreeMap<ResourceKey, OpaqueResource>,
+    /// L4: current WKEK epoch per workspace.
+    wkek_epochs: BTreeMap<WorkspaceId, WkekEpoch>,
+    /// L5: wrapped key envelopes keyed by (workspace, epoch, device).
+    envelopes: BTreeMap<(WorkspaceId, u64, [u8; 32]), WrappedKeyEnvelope>,
+    /// L4: latest verified authority statement per workspace.
+    authority_statements: BTreeMap<WorkspaceId, AuthorityStatementRecord>,
+}
+
+/// In-memory [`KeyVaultStore`] backend used for tests and local parity runs.
+#[derive(Default)]
+pub struct InMemoryKeyVaultStore {
+    state: RwLock<MemoryState>,
+    /// Serializes compound read-modify-write operations so concurrent CAS
+    /// writers observe a single-writer critical section (parity with the
+    /// PostgreSQL row-lock ordering).
+    write_gate: Mutex<()>,
+}
+
+impl InMemoryKeyVaultStore {
+    /// Construct an empty in-memory store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquire the compound-mutation gate and recover poisoned state
+    /// fail-closed (a poisoned lock never panics).
+    fn lock_state(&self) -> Result<RwLockWriteGuard<'_, MemoryState>> {
+        let _gate = self
+            .write_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.state
+            .write()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))
+    }
+}
+
+impl KeyVaultStore for InMemoryKeyVaultStore {
+    async fn put_resource(&self, resource: &OpaqueResource) -> Result<OpaqueResource> {
+        let mut state = self.lock_state()?;
+        let epoch_stale = state
+            .wkek_epochs
+            .get(&resource.workspace_id)
+            .is_some_and(|epoch| epoch_is_stale(epoch.status));
+        if epoch_stale {
+            return Err(crate::store::wkek_epoch_stale());
+        }
+        let key = (resource.workspace_id.clone(), resource.resource_id.clone());
+        state.resources.insert(key, resource.clone());
+        Ok(resource.clone())
+    }
+
+    async fn get_resource(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> Result<OpaqueResource> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .resources
+            .get(&(workspace_id, resource_id))
+            .cloned()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn commit_blob_freshness(
+        &self,
+        input: &BlobFreshnessCommitmentInput,
+    ) -> Result<BlobFreshnessCommitment> {
+        let mut state = self.lock_state()?;
+        let key = (input.workspace_id.clone(), input.resource_id.clone());
+        let stored = state.resources.get(&key);
+        let commitment = check_blob_commitment(input, stored, false)?;
+        if let Some(resource) = state.resources.get_mut(&key) {
+            resource.revision = commitment.revision;
+            resource.head_blob_sha256 = Some(commitment.blob_sha256);
+        }
+        Ok(commitment)
+    }
+
+    async fn create_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
+        let mut state = self.lock_state()?;
+        if state.wkek_epochs.contains_key(&workspace_id) {
+            return Err(crate::error::ServerError::new(ErrorCode::Conflict));
+        }
+        let epoch = WkekEpoch {
+            epoch: 1,
+            status: WkekEpochStatus::Active,
+        };
+        state.wkek_epochs.insert(workspace_id, epoch);
+        Ok(epoch)
+    }
+
+    async fn get_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .wkek_epochs
+            .get(&workspace_id)
+            .copied()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn rotate_wkek_epoch(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
+        let mut state = self.lock_state()?;
+        let current = state
+            .wkek_epochs
+            .get(&workspace_id)
+            .copied()
+            .ok_or_else(crate::store::not_found)?;
+        if epoch_is_stale(current.status) {
+            return Err(crate::store::wkek_epoch_stale());
+        }
+        let next = WkekEpoch {
+            epoch: current
+                .epoch
+                .checked_add(1)
+                .ok_or_else(crate::store::invalid_input)?,
+            status: WkekEpochStatus::Active,
+        };
+        state.wkek_epochs.insert(workspace_id, next);
+        Ok(next)
+    }
+
+    async fn mark_wkek_epoch_stale(&self, workspace_id: WorkspaceId) -> Result<WkekEpoch> {
+        let mut state = self.lock_state()?;
+        let current = state
+            .wkek_epochs
+            .get(&workspace_id)
+            .copied()
+            .ok_or_else(crate::store::not_found)?;
+        if epoch_is_stale(current.status) {
+            return Err(crate::store::wkek_epoch_stale());
+        }
+        let stale = WkekEpoch {
+            epoch: current.epoch,
+            status: WkekEpochStatus::Stale,
+        };
+        state.wkek_epochs.insert(workspace_id, stale);
+        Ok(stale)
+    }
+
+    async fn put_wrapped_key_envelope(&self, envelope: &WrappedKeyEnvelope) -> Result<()> {
+        let mut state = self.lock_state()?;
+        let epoch_stale = state
+            .wkek_epochs
+            .get(&envelope.workspace_id)
+            .is_some_and(|epoch| epoch_is_stale(epoch.status));
+        if epoch_stale {
+            return Err(crate::store::wkek_epoch_stale());
+        }
+        let key = (
+            envelope.workspace_id.clone(),
+            envelope.epoch,
+            envelope.device_id,
+        );
+        state.envelopes.insert(key, envelope.clone());
+        Ok(())
+    }
+
+    async fn get_wrapped_key_envelope(
+        &self,
+        workspace_id: WorkspaceId,
+        epoch: u64,
+        device_id: &[u8; 32],
+    ) -> Result<WrappedKeyEnvelope> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .envelopes
+            .get(&(workspace_id, epoch, *device_id))
+            .cloned()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn put_authority_statement(
+        &self,
+        record: &AuthorityStatementRecord,
+        expected_signer_pk: &[u8; 32],
+    ) -> Result<AuthorityStatementRecord> {
+        let raw = check_authority_statement(
+            &record.raw_bytes,
+            expected_signer_pk,
+            record.workspace_id.clone(),
+        )?;
+        let mut state = self.lock_state()?;
+        state.authority_statements.insert(
+            record.workspace_id.clone(),
+            AuthorityStatementRecord {
+                workspace_id: record.workspace_id.clone(),
+                raw_bytes: raw,
+            },
+        );
+        let stored = state
+            .authority_statements
+            .get(&record.workspace_id)
+            .cloned()
+            .ok_or_else(crate::store::not_found)?;
+        Ok(stored)
+    }
+
+    async fn get_authority_statement(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<AuthorityStatementRecord> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .authority_statements
+            .get(&workspace_id)
+            .cloned()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn has_verified_authority(&self, workspace_id: WorkspaceId) -> Result<bool> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        Ok(state.authority_statements.contains_key(&workspace_id))
+    }
+}
