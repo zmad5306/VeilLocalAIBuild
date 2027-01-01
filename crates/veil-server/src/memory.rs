@@ -13,7 +13,7 @@ use veil_core::{ResourceId, WorkspaceId};
 use crate::error::{ErrorCode, Result};
 use crate::store::{
     check_authority_transition, check_blob_commitment, epoch_is_stale, validate_rotation_envelopes,
-    verify_authority_statement_input, KeyVaultStore,
+    verify_authority_statement_input, verify_blob_freshness_input, KeyVaultStore,
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
@@ -36,6 +36,9 @@ struct MemoryState {
     authority_statements: BTreeMap<WorkspaceId, AuthorityStatementRecord>,
     /// L4: verified WKEK epoch commitments per workspace (ascending wk_version).
     wkek_epoch_commitments: BTreeMap<WorkspaceId, Vec<WkekEpochCommitmentRecord>>,
+    /// L5: verified blob freshness commitments per (workspace, resource),
+    /// appended in ascending revision order.
+    blob_freshness_commitments: BTreeMap<ResourceKey, Vec<BlobFreshnessCommitment>>,
 }
 
 /// In-memory [`KeyVaultStore`] backend used for tests and local parity runs.
@@ -122,17 +125,24 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         &self,
         input: &BlobFreshnessCommitmentInput,
     ) -> Result<BlobFreshnessCommitment> {
+        // Strict Ed25519 verification, workspace/resource binding,
+        // revision == expected_revision + 1, and key_version >= 1 /
+        // authority_seq >= 1 bounds ALL run BEFORE any RwLock write guard is
+        // acquired — identical rule to the PostgreSQL backend.
+        let statement = verify_blob_freshness_input(input)?;
         let mut state = self.lock_state()?;
         // Fail closed when the workspace has no current epoch, mirroring the
         // PostgreSQL backend (no epoch row -> WKEK_EPOCH_STALE). The shared
-        // check_blob_commitment applies the same staleness gate.
-        let epoch_stale = state
+        // check_blob_commitment additionally enforces the fail-closed binding
+        // statement.key_version == current epoch.
+        let current_epoch = state
             .wkek_epochs
             .get(&input.workspace_id)
-            .is_none_or(|epoch| epoch_is_stale(epoch.status));
+            .filter(|epoch| !epoch_is_stale(epoch.status))
+            .map(|epoch| epoch.epoch);
         let key = (input.workspace_id.clone(), input.resource_id.clone());
         let stored = state.resources.get(&key);
-        let commitment = check_blob_commitment(input, stored, epoch_stale)?;
+        let commitment = check_blob_commitment(&statement, input, stored, current_epoch)?;
         // Fail closed: the CAS only updates an EXISTING resource row (the
         // shared check already returned NOT_FOUND when absent), so this
         // `if let` can never silently drop a write.
@@ -140,6 +150,15 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             resource.revision = commitment.revision;
             resource.head_blob_sha256 = Some(commitment.blob_sha256);
         }
+        // Persist the strictly verified commitment inside the SAME single
+        // RwLock write-guard critical section (mirrors the PostgreSQL
+        // backend's INSERT INTO blob_freshness_commitments in the same
+        // transaction). No lock is ever held across an `.await`.
+        state
+            .blob_freshness_commitments
+            .entry(key)
+            .or_default()
+            .push(commitment.clone());
         Ok(commitment)
     }
 
@@ -431,5 +450,21 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .unwrap_or_default();
         rows.sort_by_key(|record| decode_wkek_epoch_version(&record.raw_bytes).unwrap_or_default());
         Ok(rows)
+    }
+
+    async fn get_blob_freshness_commitments(
+        &self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> Result<Vec<BlobFreshnessCommitment>> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        Ok(state
+            .blob_freshness_commitments
+            .get(&(workspace_id, resource_id))
+            .cloned()
+            .unwrap_or_default())
     }
 }

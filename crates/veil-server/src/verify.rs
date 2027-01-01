@@ -9,7 +9,9 @@
 //! Ed25519 verification are delegated to `veil_crypto::signing` (which uses
 //! `ed25519_dalek::VerifyingKey::verify_strict` internally).
 
-use veil_crypto::signing::{SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement};
+use veil_crypto::signing::{
+    BlobFreshnessCommitment, SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement,
+};
 
 use crate::error::{ErrorCode, ServerError};
 
@@ -92,6 +94,33 @@ pub fn verify_wkek_epoch_commitment(
     expected_signer_pk: &[u8; 32],
 ) -> Result<WkekEpochCommitment, ServerError> {
     let signed: SignedStatement<WkekEpochCommitment> =
+        SignedStatement::decode(raw).map_err(|_| verification_failed())?;
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(expected_signer_pk)
+        .map_err(|_| verification_failed())?;
+    signed
+        .verify(&verifying_key)
+        .map_err(|_| verification_failed())?;
+    Ok(signed.statement)
+}
+
+/// Verify a canonical `BlobFreshnessCommitment` against the expected signer
+/// public key using strict Ed25519 verification, mirroring
+/// [`verify_workspace_authority_statement`].
+///
+/// The commitment is decoded through `veil_crypto::signing::SignedStatement`
+/// (canonical, length-exact, zero trailing bytes, rejects unexpected
+/// `pq_signature`) and the signature is checked with
+/// `ed25519_dalek::VerifyingKey::verify_strict`.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::VerificationFailed`] for malformed, truncated,
+/// trailing-byte, malleable, wrong-key, or non-canonical commitments.
+pub fn verify_blob_freshness_commitment(
+    raw: &[u8],
+    expected_signer_pk: &[u8; 32],
+) -> Result<BlobFreshnessCommitment, ServerError> {
+    let signed: SignedStatement<BlobFreshnessCommitment> =
         SignedStatement::decode(raw).map_err(|_| verification_failed())?;
     let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(expected_signer_pk)
         .map_err(|_| verification_failed())?;
@@ -307,6 +336,216 @@ mod tests {
             .err()
             .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
         assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    // ---- BlobFreshnessCommitment matrix (mirrors the above) ---------------
+
+    fn test_freshness_commitment(
+    ) -> Result<veil_crypto::signing::BlobFreshnessCommitment, ServerError> {
+        use veil_core::{DeviceId, ResourceId, UserId};
+        use veil_crypto::blob_stream::OpaqueBlobName;
+        use veil_crypto::signing::BlobFreshnessCommitment;
+        Ok(BlobFreshnessCommitment {
+            workspace_id: test_workspace_id()?,
+            resource_id: ResourceId::new("res-verify-0001")
+                .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?,
+            revision: 1,
+            key_version: 3,
+            opaque_blob_id: OpaqueBlobName::random()
+                .map_err(|_| ServerError::new(ErrorCode::Internal))?,
+            blob_sha256: [0xcc; 32],
+            prev_blob_sha256: [0x00; 32],
+            authority_seq: 2,
+            signer_user_id: UserId::new("user-owner-1")
+                .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?,
+            signer_root_generation: 1,
+            signer_roster_seq: 4,
+            signer_device_id: DeviceId::new("dev-verify-0001")
+                .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?,
+        })
+    }
+
+    fn signed_freshness_bytes(
+        signing_key: &ed25519_dalek::SigningKey,
+    ) -> Result<Vec<u8>, ServerError> {
+        use veil_crypto::signing::SignedStatement;
+        let signed = SignedStatement::sign(signing_key, test_freshness_commitment()?)
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        signed
+            .encode()
+            .map_err(|_| ServerError::new(ErrorCode::Internal))
+    }
+
+    #[test]
+    fn accepts_canonical_strictly_signed_freshness_commitment() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let raw = signed_freshness_bytes(&signing_key)?;
+        let pk = signing_key.verifying_key().to_bytes();
+        let commitment = super::verify_blob_freshness_commitment(&raw, &pk)?;
+        assert_eq!(commitment.workspace_id, test_workspace_id()?);
+        assert_eq!(commitment.revision, 1);
+        assert_eq!(commitment.key_version, 3);
+        assert_eq!(commitment.prev_blob_sha256, [0x00; 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_forged_freshness_signature_bytes() -> Result<(), ServerError> {
+        use veil_crypto::signing::{BlobFreshnessCommitment, SignedStatement};
+        let signing_key = test_signing_key();
+        let raw = signed_freshness_bytes(&signing_key)?;
+        let mut signed: SignedStatement<BlobFreshnessCommitment> =
+            SignedStatement::decode(&raw).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        signed.signature.ed25519_signature[0] ^= 0x01;
+        let forged = signed
+            .encode()
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        // Framing must still decode cleanly so we prove `verify_strict` rejected it.
+        let _: SignedStatement<BlobFreshnessCommitment> =
+            SignedStatement::decode(&forged).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        let pk = signing_key.verifying_key().to_bytes();
+        let err = super::verify_blob_freshness_commitment(&forged, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_truncated_freshness_commitment() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let raw = signed_freshness_bytes(&signing_key)?;
+        let truncated = &raw[..raw.len() - 1];
+        let pk = signing_key.verifying_key().to_bytes();
+        let err = super::verify_blob_freshness_commitment(truncated, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_freshness_commitment() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let mut raw = signed_freshness_bytes(&signing_key)?;
+        raw.push(0x00);
+        let pk = signing_key.verifying_key().to_bytes();
+        let err = super::verify_blob_freshness_commitment(&raw, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malleable_high_s_freshness_signature() -> Result<(), ServerError> {
+        use veil_crypto::signing::{BlobFreshnessCommitment, SignedStatement};
+        // Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493.
+        const ORDER_L: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xef, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
+        let signing_key = test_signing_key();
+        let raw = signed_freshness_bytes(&signing_key)?;
+        let mut signed: SignedStatement<BlobFreshnessCommitment> =
+            SignedStatement::decode(&raw).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        let mut s_malleable = [0u8; 32];
+        let mut carry = 0u16;
+        for (i, out) in s_malleable.iter_mut().enumerate() {
+            let sum = u16::from(signed.signature.ed25519_signature[32 + i])
+                + u16::from(ORDER_L[i])
+                + carry;
+            *out = sum as u8;
+            carry = sum >> 8;
+        }
+        assert_eq!(carry, 0);
+        signed.signature.ed25519_signature[32..64].copy_from_slice(&s_malleable);
+        let malleable = signed
+            .encode()
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        let _: SignedStatement<BlobFreshnessCommitment> = SignedStatement::decode(&malleable)
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        let pk = signing_key.verifying_key().to_bytes();
+        let err = super::verify_blob_freshness_commitment(&malleable, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_wrong_signer_key_freshness_commitment() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let raw = signed_freshness_bytes(&signing_key)?;
+        let err =
+            super::verify_blob_freshness_commitment(&raw, &other_key.verifying_key().to_bytes())
+                .err()
+                .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unexpected_pq_signature_slot_freshness_commitment() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let raw = signed_freshness_bytes(&signing_key)?;
+        // `SignedStatement::encode` ends with a 1-byte `pq_flag` (`0` = None).
+        // Replace it with `1` + length-prefixed PQ payload.
+        let mut with_pq = raw[..raw.len() - 1].to_vec();
+        with_pq.push(1u8);
+        with_pq.extend_from_slice(&4u32.to_be_bytes());
+        with_pq.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        let pk = signing_key.verifying_key().to_bytes();
+        let err = super::verify_blob_freshness_commitment(&with_pq, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_empty_and_malformed_freshness_input() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let pk = signing_key.verifying_key().to_bytes();
+        for raw in [vec![], vec![0u8], vec![0xff; 8]] {
+            let err = super::verify_blob_freshness_commitment(&raw, &pk)
+                .err()
+                .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+            assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_key_rejects_invalid_public_key_bytes_freshness_commitment() -> Result<(), ServerError>
+    {
+        let signing_key = test_signing_key();
+        let raw = signed_freshness_bytes(&signing_key)?;
+        let bad_pk = [0u8; 32];
+        let err = super::verify_blob_freshness_commitment(&raw, &bad_pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_canonical_transcript_round_trips_through_shared_decoder() -> Result<(), ServerError>
+    {
+        use veil_crypto::signing::{BlobFreshnessCommitment, CanonicalStatement};
+        let commitment = test_freshness_commitment()?;
+        let transcript = commitment
+            .encode_canonical_transcript()
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        let decoded = BlobFreshnessCommitment::decode_canonical_transcript(&transcript)
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(decoded.workspace_id, commitment.workspace_id);
+        assert_eq!(decoded.resource_id, commitment.resource_id);
+        assert_eq!(decoded.revision, commitment.revision);
+        assert_eq!(decoded.opaque_blob_id, commitment.opaque_blob_id);
         Ok(())
     }
 }

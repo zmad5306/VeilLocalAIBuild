@@ -185,6 +185,20 @@ pub trait DynKeyVaultStore: Send + Sync + 'static {
                 + 'a,
         >,
     >;
+
+    /// Fetch every persisted `BlobFreshnessCommitment` for a resource,
+    /// ordered by ascending revision (see [`KeyVaultStore`]).
+    fn get_blob_freshness_commitments<'a>(
+        &'a self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = crate::error::Result<Vec<BlobFreshnessCommitment>>>
+                + Send
+                + 'a,
+        >,
+    >;
 }
 
 /// Blanket object-safe adapter: every [`KeyVaultStore`] implementation is
@@ -356,6 +370,24 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
         Box::pin(KeyVaultStore::get_wkek_epoch_commitments(
             self,
             workspace_id,
+        ))
+    }
+
+    fn get_blob_freshness_commitments<'a>(
+        &'a self,
+        workspace_id: WorkspaceId,
+        resource_id: ResourceId,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = crate::error::Result<Vec<BlobFreshnessCommitment>>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(KeyVaultStore::get_blob_freshness_commitments(
+            self,
+            workspace_id,
+            resource_id,
         ))
     }
 }
@@ -802,14 +834,20 @@ async fn post_envelope(
 
 /// `POST /v1/workspaces/{id}/resources/{res}/commitment` — apply a
 /// `BlobFreshnessCommitment` CAS.
+///
+/// The request carries ONLY the CAS precondition (`expected_revision`) and the
+/// exact canonical signed statement (`statement_hex`); every commitment field
+/// (revision chaining, blob digests, key version, authority sequence, opaque
+/// blob id) comes strictly from the strictly verified signed transcript.
+/// Legacy unsigned JSON bodies (e.g. `prev_blob_sha256_hex`) are rejected
+/// with `400 INVALID_INPUT`.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CommitmentRequest {
     /// Revision the client believes is current (CAS precondition).
     expected_revision: u64,
-    /// Hex-encoded SHA-256 of the previous committed blob.
-    prev_blob_sha256_hex: String,
-    /// Hex-encoded SHA-256 of the newly committed blob.
-    new_blob_sha256_hex: String,
+    /// Hex-encoded canonical signed `BlobFreshnessCommitment` wire bytes.
+    statement_hex: String,
 }
 
 async fn post_commitment(
@@ -824,28 +862,15 @@ async fn post_commitment(
     let raw = read_bounded_body(body).await?;
     let request: CommitmentRequest =
         serde_json::from_slice(&raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
-    let prev = hex::decode(request.prev_blob_sha256_hex.trim())
-        .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
-    if prev.len() != 32 {
-        return Err(ServerError::new(ErrorCode::InvalidInput));
-    }
-    let mut prev_sha = [0u8; 32];
-    prev_sha.copy_from_slice(&prev);
-    let new = hex::decode(request.new_blob_sha256_hex.trim())
-        .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
-    if new.len() != 32 {
-        return Err(ServerError::new(ErrorCode::InvalidInput));
-    }
-    let mut new_sha = [0u8; 32];
-    new_sha.copy_from_slice(&new);
+    let statement_raw_bytes = decode_hex_body(request.statement_hex.as_bytes())?;
     let commitment = state
         .store()
         .commit_blob_freshness(&BlobFreshnessCommitmentInput {
             workspace_id: workspace_id.clone(),
             resource_id: resource_id.clone(),
             expected_revision: request.expected_revision,
-            prev_blob_sha256: prev_sha,
-            new_blob_sha256: new_sha,
+            statement_raw_bytes,
+            expected_signer_pk: *state.authority_signer_pk(),
         })
         .await?;
     Ok(Json(CommitmentResponse {
