@@ -59,33 +59,33 @@ sandbox:
     - cargo
     - npm
   # Sidecar services (PostgreSQL 16 + MinIO) for veil-server & veil-storage conformance suites.
-  # Enable once DockerWorkspaceRunner attaches `bridge` alongside the internal sidecar network
-  # (so `cargo fetch` / `npm ci` retain registry access while sidecars stay isolated):
-  # services:
-  #   postgres:
-  #     image: postgres:16-alpine
-  #     env:
-  #       POSTGRES_USER: veil
-  #       POSTGRES_PASSWORD: veil
-  #       POSTGRES_DB: veil_test
-  #     ports: [5432]
-  #     healthcheck_cmd: ["pg_isready", "-U", "veil", "-d", "veil_test"]
-  #     startup_timeout_seconds: 30
-  #     expose_env:
-  #       DATABASE_URL: postgres://veil:veil@postgres:5432/veil_test
-  #   minio:
-  #     image: minio/minio:latest
-  #     cmd: ["server", "/data"]
-  #     env:
-  #       MINIO_ROOT_USER: veilminio
-  #       MINIO_ROOT_PASSWORD: veilminiopassword
-  #     ports: [9000]
-  #     startup_timeout_seconds: 30
-  #     expose_env:
-  #       VEIL_S3_ENDPOINT: http://minio:9000
-  #       AWS_ENDPOINT_URL: http://minio:9000
-  #       AWS_ACCESS_KEY_ID: veilminio
-  #       AWS_SECRET_ACCESS_KEY: veilminiopassword
+  # Requires VibeFab dual-network sidecar support (attaches `bridge` alongside the internal
+  # sidecar network so `cargo fetch` / `npm ci` retain registry access while sidecars stay isolated).
+  services:
+    postgres:
+      image: postgres:16-alpine
+      env:
+        POSTGRES_USER: veil
+        POSTGRES_PASSWORD: veil
+        POSTGRES_DB: veil_test
+      ports: [5432]
+      healthcheck_cmd: ["pg_isready", "-U", "veil", "-d", "veil_test"]
+      startup_timeout_seconds: 30
+      expose_env:
+        DATABASE_URL: postgres://veil:veil@postgres:5432/veil_test
+    minio:
+      image: minio/minio:latest
+      cmd: ["server", "/data"]
+      env:
+        MINIO_ROOT_USER: veilminio
+        MINIO_ROOT_PASSWORD: veilminiopassword
+      ports: [9000]
+      startup_timeout_seconds: 30
+      expose_env:
+        VEIL_S3_ENDPOINT: http://minio:9000
+        AWS_ENDPOINT_URL: http://minio:9000
+        AWS_ACCESS_KEY_ID: veilminio
+        AWS_SECRET_ACCESS_KEY: veilminiopassword
 
 refinement:
   layer_order:
