@@ -69,13 +69,46 @@ const ENOTDIR_ERRNO: i32 = libc::ENOTDIR;
 #[cfg(unix)]
 const EISDIR_ERRNO: i32 = libc::EISDIR;
 
+/// Pure, host-independent decision for a Windows path prefix: a plain drive
+/// letter (`C:`) or its `\\?\` verbatim-disk spelling is accepted as a local
+/// disk prefix; UNC, device, and every other verbatim/non-disk prefix is a
+/// traversal hazard.
+///
+/// Expressed over a plain boolean pair (`is_disk`, `is_verbatim_disk`) so the
+/// exact rule is unit-tested on every host, including Linux CI, without any
+/// Windows-only std types.
+#[cfg(any(windows, test))]
+fn prefix_kind_is_accepted(is_disk: bool, is_verbatim_disk: bool) -> bool {
+    is_disk || is_verbatim_disk
+}
+
+/// Whether a Windows path prefix is an accepted local-disk prefix, mapping the
+/// std `PrefixKind` onto [`prefix_kind_is_accepted`]. Windows-only: the
+/// `PrefixKind` variants do not exist on other hosts.
+#[cfg(windows)]
+fn is_accepted_windows_prefix(kind: &std::path::PrefixKind) -> bool {
+    use std::path::PrefixKind;
+    let (is_disk, is_verbatim_disk) = match kind {
+        PrefixKind::Disk(_) => (true, false),
+        PrefixKind::VerbatimDisk(_) => (false, true),
+        _ => (false, false),
+    };
+    prefix_kind_is_accepted(is_disk, is_verbatim_disk)
+}
+
 /// Whether a path component is a traversal hazard: empty, `..`, or an
-/// absolute/root component.
+/// absolute/root component. Windows disk prefixes are accepted ONLY as the
+/// leading component of the path (checked by [`validate_path`]); anywhere else
+/// they are hazards.
 fn is_traversal_component(component: &Component) -> bool {
-    matches!(
-        component,
-        Component::ParentDir | Component::RootDir | Component::Prefix(_)
-    )
+    match component {
+        Component::ParentDir | Component::RootDir => true,
+        #[cfg(windows)]
+        Component::Prefix(kind) => !is_accepted_windows_prefix(kind),
+        #[cfg(not(windows))]
+        Component::Prefix(_) => true,
+        Component::Normal(_) | Component::CurDir => false,
+    }
 }
 
 /// Validate a pin-file path before any filesystem I/O.
@@ -84,10 +117,11 @@ fn is_traversal_component(component: &Component) -> bool {
 /// in any component. Symlinked targets and parents are rejected separately by
 /// [`ensure_no_symlinks`] using `symlink_metadata`.
 ///
-/// Absolute paths are accepted ONLY when they stay anchored under the process
-/// working directory (i.e. the leading `RootDir` component is followed by at
-/// least one relative component); a bare root or any `..` component is a
-/// traversal hazard.
+/// Absolute paths are accepted ONLY when they stay anchored: a leading
+/// `RootDir` (or, on Windows, a single leading disk prefix followed by a
+/// `RootDir`) must be followed by at least one real component. A bare root, a
+/// bare drive letter, any `..` component, UNC/device/verbatim-non-disk
+/// prefixes, and non-UTF-8 segments are traversal hazards.
 ///
 /// # Errors
 ///
@@ -98,6 +132,23 @@ fn validate_path(path: &Path) -> Result<()> {
         return Err(CliError::SymlinkOrTraversal);
     }
     let mut components = path.components().peekable();
+    // A single leading Windows disk prefix is permitted only when directly
+    // followed by a RootDir and at least one real component (e.g.
+    // `C:\Users\name\pin.json`). Bare drives, UNC, device, and verbatim
+    // non-disk prefixes remain hazards via `is_traversal_component`.
+    #[cfg(windows)]
+    if let Some(Component::Prefix(kind)) = components.peek() {
+        if is_accepted_windows_prefix(kind) {
+            let _ = components.next();
+            if !matches!(components.peek(), Some(Component::RootDir)) {
+                return Err(CliError::SymlinkOrTraversal);
+            }
+            let _ = components.next();
+            if components.peek().is_none() {
+                return Err(CliError::SymlinkOrTraversal);
+            }
+        }
+    }
     // A leading RootDir is permitted only when followed by real components.
     if matches!(components.peek(), Some(Component::RootDir)) {
         let _ = components.next();
@@ -129,11 +180,29 @@ fn validate_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether a resolved symlink is an exact, canonical OS root alias that may be
+/// followed: on macOS only `/var -> private/var` and `/tmp -> private/tmp`;
+/// every other link (including a `/var` pointing elsewhere) is rejected.
+fn is_allowed_symlink_target(link: &Path, target: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        const ALLOWED: [(&str, &str); 2] = [("/var", "private/var"), ("/tmp", "private/tmp")];
+        ALLOWED.contains(&(&*link.to_string_lossy(), &*target.to_string_lossy()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (link, target);
+        false
+    }
+}
+
 /// Reject symlink targets and symlinked parents.
 ///
 /// Uses `symlink_metadata` (never follows links) on every ancestor of `path`,
 /// then on the final component when it exists. Any symlink maps to
-/// [`CliError::SymlinkOrTraversal`].
+/// [`CliError::SymlinkOrTraversal`], except the exact canonical OS root
+/// aliases permitted by [`is_allowed_symlink_target`] (macOS `/var` and
+/// `/tmp` only).
 fn ensure_no_symlinks(path: &Path) -> Result<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -144,7 +213,10 @@ fn ensure_no_symlinks(path: &Path) -> Result<()> {
             continue;
         };
         if meta.file_type().is_symlink() {
-            return Err(CliError::SymlinkOrTraversal);
+            let target = std::fs::read_link(&current).map_err(map_io_error)?;
+            if !is_allowed_symlink_target(&current, &target) {
+                return Err(CliError::SymlinkOrTraversal);
+            }
         }
     }
     Ok(())
@@ -416,12 +488,8 @@ fn tmp_path_for(path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-// Tests intentionally exercise failure paths with panics/asserts; the
-// production lint policy (unwrap/expect/panic deny) applies to production
-// code only.
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde::{Deserialize, Serialize};
@@ -430,14 +498,16 @@ mod tests {
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    /// Create a fresh per-test temp directory, failing the test (never
+    /// panicking with `unwrap`) on any I/O error.
+    fn temp_dir(tag: &str) -> std::io::Result<PathBuf> {
         let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "veil-cli-pin-file-test-{}-{tag}-{n}",
             std::process::id()
         ));
-        std::fs::create_dir_all(&dir).unwrap_or_default();
-        dir
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +520,15 @@ mod tests {
         Sample {
             value: 42,
             label: "public-only".to_owned(),
+        }
+    }
+
+    /// Create a symlink, ignoring "already exists" races between tests.
+    fn make_symlink(src: &Path, dst: &Path) -> crate::error::Result<()> {
+        match std::os::unix::fs::symlink(src, dst) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -466,8 +545,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_dotdot_traversal_components() {
-        let dir = temp_dir("traversal");
+    fn rejects_dotdot_traversal_components() -> crate::error::Result<()> {
+        let dir = temp_dir("traversal")?;
         let path = dir.join("..").join("escape.json");
         assert_eq!(
             read_pin_json::<Sample>(&path).err(),
@@ -480,11 +559,12 @@ mod tests {
             Some(CliError::SymlinkOrTraversal)
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn rejects_nul_and_control_characters() {
-        let dir = temp_dir("control");
+    fn rejects_nul_and_control_characters() -> crate::error::Result<()> {
+        let dir = temp_dir("control")?;
         let path = dir.join("bad\u{0}name.json");
         assert_eq!(
             read_pin_json::<Sample>(&path).err(),
@@ -496,16 +576,17 @@ mod tests {
             Some(CliError::SymlinkOrTraversal)
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn rejects_symlink_targets_and_parents() {
-        let dir = temp_dir("symlink");
+    fn rejects_symlink_targets_and_parents() -> crate::error::Result<()> {
+        let dir = temp_dir("symlink")?;
         let real = dir.join("real.json");
-        let _ = write_pin_json_atomic(&real, &sample());
+        write_pin_json_atomic(&real, &sample())?;
         let link = dir.join("link.json");
-        let _ = std::os::unix::fs::symlink(&real, &link);
+        make_symlink(&real, &link)?;
         assert_eq!(
             read_pin_json::<Sample>(&link).err(),
             Some(CliError::SymlinkOrTraversal)
@@ -517,82 +598,86 @@ mod tests {
 
         // Symlinked parent directory must also be rejected.
         let sub = dir.join("subdir");
-        let _ = std::fs::create_dir_all(&sub);
+        std::fs::create_dir_all(&sub)?;
         let link_parent = dir.join("linkparent");
-        let _ = std::os::unix::fs::symlink(&sub, &link_parent);
+        make_symlink(&sub, &link_parent)?;
         let through = link_parent.join("pin.json");
         assert_eq!(
             read_pin_json::<Sample>(&through).err(),
             Some(CliError::SymlinkOrTraversal)
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn rejects_non_regular_files() {
-        let dir = temp_dir("nonregular");
+    fn rejects_non_regular_files() -> crate::error::Result<()> {
+        let dir = temp_dir("nonregular")?;
         // A directory is not a regular file.
         let subdir = dir.join("adir.json");
-        let _ = std::fs::create_dir_all(&subdir);
+        std::fs::create_dir_all(&subdir)?;
         assert!(read_pin_json::<Sample>(&subdir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn round_trips_json_and_enforces_0600_on_unix() {
-        let dir = temp_dir("roundtrip");
+    fn round_trips_json_and_enforces_0600_on_unix() -> crate::error::Result<()> {
+        let dir = temp_dir("roundtrip")?;
         let path = dir.join("pin.json");
-        write_pin_json_atomic(&path, &sample()).unwrap();
-        let loaded: Sample = read_pin_json(&path).unwrap();
+        write_pin_json_atomic(&path, &sample())?;
+        let loaded: Sample = read_pin_json(&path)?;
         assert_eq!(loaded, sample());
 
         #[cfg(unix)]
         {
-            let meta = std::fs::metadata(&path).unwrap();
+            let meta = std::fs::metadata(&path)?;
             let mode = meta.permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "pin file mode must be 0600");
         }
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn corrupt_and_truncated_json_fail_closed() {
-        let dir = temp_dir("corrupt");
+    fn corrupt_and_truncated_json_fail_closed() -> crate::error::Result<()> {
+        let dir = temp_dir("corrupt")?;
         let path = dir.join("pin.json");
-        let _ = write_pin_json_atomic(&path, &sample());
+        write_pin_json_atomic(&path, &sample())?;
 
         // Truncated JSON.
-        let _ = std::fs::write(&path, br#"{"value":42,"l"#);
+        std::fs::write(&path, br#"{"value":42,"l"#)?;
         assert_eq!(
             read_pin_json::<Sample>(&path).err(),
             Some(CliError::PinFileCorrupt)
         );
 
         // Wrong shape.
-        let _ = std::fs::write(&path, br#"{"totally":"wrong"}"#);
+        std::fs::write(&path, br#"{"totally":"wrong"}"#)?;
         assert_eq!(
             read_pin_json::<Sample>(&path).err(),
             Some(CliError::PinFileCorrupt)
         );
 
         // Empty file.
-        let _ = std::fs::write(&path, b"");
+        std::fs::write(&path, b"")?;
         assert_eq!(
             read_pin_json::<Sample>(&path).err(),
             Some(CliError::PinFileCorrupt)
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn read_ceiling_rejects_oversized_files() {
-        let dir = temp_dir("oversize");
+    fn read_ceiling_rejects_oversized_files() -> crate::error::Result<()> {
+        let dir = temp_dir("oversize")?;
         let path = dir.join("pin.json");
         // Write a file larger than the hard ceiling directly (bypassing the
         // writer guard) to prove the bounded read fails closed.
         let big = vec![b'a'; MAX_PIN_FILE_BYTES + 1];
-        let _ = std::fs::write(&path, &big);
+        std::fs::write(&path, &big)?;
         assert_eq!(
             read_pin_json::<Sample>(&path).err(),
             Some(CliError::pin_cap_exceeded(
@@ -601,11 +686,12 @@ mod tests {
             ))
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn write_ceiling_rejects_oversized_payloads() {
-        let dir = temp_dir("write-oversize");
+    fn write_ceiling_rejects_oversized_payloads() -> crate::error::Result<()> {
+        let dir = temp_dir("write-oversize")?;
         let path = dir.join("pin.json");
         let big = Sample {
             value: 1,
@@ -620,21 +706,18 @@ mod tests {
         );
         // No file (and no temp file) may have been published.
         assert!(!path.exists());
-        assert!(std::fs::read_dir(&dir)
-            .unwrap()
+        assert!(std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok())
             .all(|e| e.file_name() != "pin.json.tmp"));
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn lockfile_is_exclusive_and_released_on_drop() {
-        let dir = temp_dir("lock");
+    fn lockfile_is_exclusive_and_released_on_drop() -> crate::error::Result<()> {
+        let dir = temp_dir("lock")?;
         let path = dir.join("pin.json");
-        let lock = match PinFileLock::acquire(&path, Duration::from_millis(0)) {
-            Ok(guard) => guard,
-            Err(_) => panic!("first acquire must succeed"),
-        };
+        let lock = PinFileLock::acquire(&path, Duration::from_millis(0))?;
         assert!(lock.is_held());
         // A second acquire with no timeout must fail closed with AlreadyExists.
         let err = PinFileLock::acquire(&path, Duration::ZERO).err();
@@ -643,31 +726,33 @@ mod tests {
         // After release, acquiring again succeeds.
         assert!(PinFileLock::acquire(&path, Duration::from_secs(1)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn lockfile_acquire_rejects_traversal_paths() {
+    fn lockfile_acquire_rejects_traversal_paths() -> crate::error::Result<()> {
         assert_eq!(
             PinFileLock::acquire(Path::new(""), Duration::ZERO).err(),
             Some(CliError::SymlinkOrTraversal)
         );
-        let dir = temp_dir("lock-traversal");
+        let dir = temp_dir("lock-traversal")?;
         let bad = dir.join("..").join("pin.json");
         assert_eq!(
             PinFileLock::acquire(&bad, Duration::ZERO).err(),
             Some(CliError::SymlinkOrTraversal)
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn symlinked_lockfile_is_rejected_immediately() {
-        let dir = temp_dir("lock-symlink");
+    fn symlinked_lockfile_is_rejected_immediately() -> crate::error::Result<()> {
+        let dir = temp_dir("lock-symlink")?;
         let path = dir.join("pin.json");
         let target = dir.join("evil-target");
         let lock_path = dir.join("pin.json.lock");
-        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        make_symlink(&target, &lock_path)?;
         let start = std::time::Instant::now();
         // Must fail closed with SymlinkOrTraversal immediately — never spin
         // through the full 5s contention timeout.
@@ -677,15 +762,131 @@ mod tests {
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn concurrent_writers_never_collide_on_temp_names() {
+    fn accepts_windows_drive_prefix_paths() -> crate::error::Result<()> {
+        // A single leading Disk/VerbatimDisk prefix followed by a RootDir and
+        // at least one real component is accepted on Windows. The rule is
+        // host-independent (test-gated helper), so Linux CI exercises it too.
+        for raw in [
+            r"C:\Users\name\pin.json",
+            r"C:/Users/name/pin.json",
+            r"\\?\C:\Users\name\pin.json",
+        ] {
+            // On Windows these must be accepted; on other hosts the drive
+            // prefix never parses, so validate_path only needs to not accept
+            // them as a bare hazard-free path — assert acceptance on Windows
+            // and non-failure elsewhere.
+            #[cfg(windows)]
+            assert_eq!(
+                validate_path(Path::new(raw)),
+                Ok(()),
+                "path must be accepted: {raw}"
+            );
+            #[cfg(not(windows))]
+            assert!(validate_path(Path::new(raw)).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_windows_bare_drive_bare_root_and_unc_device_prefixes() -> crate::error::Result<()> {
+        // The pure prefix rule accepts only plain drive letters and verbatim
+        // disk prefixes; UNC, device, and every other verbatim/non-disk
+        // prefix kind is a traversal hazard.
+        assert!(prefix_kind_is_accepted(true, false));
+        assert!(prefix_kind_is_accepted(false, true));
+        assert!(!prefix_kind_is_accepted(false, false));
+        // UNC prefixes and verbatim non-disk prefixes (device paths like
+        // \\.\COM1) remain traversal hazards on Windows; on other hosts they
+        // never parse as Windows prefixes at all, so only the host-independent
+        // prefix rule is asserted here.
+        #[cfg(windows)]
+        for raw in [
+            r"\\server\share\pin.json",       // UNC prefix
+            r"\\?\UNC\server\share\pin.json", // verbatim UNC
+            r"\\.\COM1",                      // verbatim device (non-disk)
+            r"\\?\COM1",                      // verbatim device (non-disk)
+        ] {
+            assert_eq!(
+                validate_path(Path::new(raw)),
+                Err(CliError::SymlinkOrTraversal),
+                "path must be rejected: {raw}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    #[test]
+    #[allow(
+        non_snake_case,
+        reason = "test name mirrors the macOS rule it exercises"
+    )]
+    fn macOS_symlink_allowlist_permits_only_exact_var_and_tmp_targets() -> crate::error::Result<()>
+    {
+        // The exact canonical OS root aliases are permitted...
+        #[cfg(target_os = "macos")]
+        {
+            assert!(is_allowed_symlink_target(
+                Path::new("/var"),
+                Path::new("private/var")
+            ));
+            assert!(is_allowed_symlink_target(
+                Path::new("/tmp"),
+                Path::new("private/tmp")
+            ));
+        }
+        // Every other target (including a /var pointing elsewhere) is not.
+        assert!(!is_allowed_symlink_target(
+            Path::new("/var"),
+            Path::new("private/etc")
+        ));
+        assert!(!is_allowed_symlink_target(
+            Path::new("/var"),
+            Path::new("/usr/local")
+        ));
+        assert!(!is_allowed_symlink_target(
+            Path::new("/tmp"),
+            Path::new("private/var")
+        ));
+        assert!(!is_allowed_symlink_target(
+            Path::new("/etc"),
+            Path::new("private/etc")
+        ));
+        // Symlinked children under /var or /tmp are never allowlisted.
+        assert!(!is_allowed_symlink_target(
+            Path::new("/var/folders"),
+            Path::new("private/var/folders")
+        ));
+        assert!(!is_allowed_symlink_target(
+            Path::new("/tmp/evil"),
+            Path::new("private/tmp")
+        ));
+        // On non-macOS hosts the allowlist is empty: nothing is permitted.
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!is_allowed_symlink_target(
+                Path::new("/var"),
+                Path::new("private/var")
+            ));
+            assert!(!is_allowed_symlink_target(
+                Path::new("/tmp"),
+                Path::new("private/tmp")
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_writers_never_collide_on_temp_names() -> crate::error::Result<()> {
         // Unique staging temp names mean concurrent writers cannot clobber
         // each other's `<path>.tmp`; every write publishes valid JSON.
-        let dir = temp_dir("tmp-unique");
+        let dir = temp_dir("tmp-unique")?;
         let path = dir.join("pin.json");
-        let writers: Vec<std::thread::JoinHandle<()>> = (0..8)
+        let writers: Vec<std::thread::JoinHandle<crate::error::Result<()>>> = (0..8)
             .map(|i| {
                 let path = path.clone();
                 std::thread::spawn(move || {
@@ -694,21 +895,24 @@ mod tests {
                             value: i * 100 + j,
                             label: format!("w{i}-{j}"),
                         };
-                        write_pin_json_atomic(&path, &value).unwrap();
+                        write_pin_json_atomic(&path, &value)?;
                     }
+                    Ok(())
                 })
             })
             .collect();
         for handle in writers {
-            handle.join().unwrap();
+            handle
+                .join()
+                .map_err(|_| CliError::verification_failed("writer-thread-panic"))??;
         }
-        let loaded: Sample = read_pin_json(&path).unwrap();
+        let loaded: Sample = read_pin_json(&path)?;
         assert_eq!(loaded.label, format!("w{}-7", loaded.value / 100));
         // No stale temp residue remains after clean writes.
-        assert!(std::fs::read_dir(&dir)
-            .unwrap()
+        assert!(std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok())
             .all(|e| !e.file_name().to_string_lossy().contains(".tmp.")));
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

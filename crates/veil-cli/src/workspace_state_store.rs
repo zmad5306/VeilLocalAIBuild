@@ -81,7 +81,7 @@ pub struct ResourcePin {
 
 /// On-disk JSON shape of the workspace state store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct WorkspaceStateFile {
+pub(crate) struct WorkspaceStateFile {
     /// Schema version (bump on incompatible format changes).
     version: u32,
     /// Workspace-level pins keyed by validated workspace id.
@@ -528,7 +528,63 @@ impl WorkspaceStateStore {
     ) -> Result<()> {
         let _lock = PinFileLock::acquire(&self.path, self.lock_timeout)?;
         let mut file = self.load()?;
+        // Shared validation core: identical in-memory mutation logic is used by
+        // the pre-decrypt gate's two-phase Step 7 commit (see
+        // `advance_in_memory`), so both paths enforce identical semantics.
+        self.advance_in_memory(
+            &mut file,
+            workspace,
+            resource,
+            authority_seq,
+            genesis_wk_version,
+            wk_version,
+            wkek_key_commitment,
+            owner_rpk_u,
+            revision,
+            blob_sha256,
+            key_version,
+            prev_blob_sha256,
+        )?;
+        // ---- Single atomic persist: reached only when ALL validations passed ----
+        self.persist(&file)
+    }
 
+    /// Advance the workspace/resource pins for ONE open entirely IN MEMORY,
+    /// WITHOUT acquiring the OS lockfile and WITHOUT touching the disk.
+    ///
+    /// This is the shared validation core used by both
+    /// [`WorkspaceStateStore::verify_and_advance_workspace_and_resource`]
+    /// (which wraps it in a single lock + persist) and the pre-decrypt gate's
+    /// two-phase Step 7 commit (which drives the identity store and this store
+    /// under ONE fixed lock ordering, persisting each file at most once and
+    /// rolling back the first file if the second persist fails).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::PinCapExceeded`] when either hard cap is reached,
+    /// [`CliError::PinRollbackDetected`] on any monotonicity/owner-binding/
+    /// chain regression, or [`CliError::PinFileCorrupt`] for malformed hex
+    /// inside an existing pin file. No mutation occurs unless `Ok` is returned.
+    /// `#[allow(clippy::too_many_arguments)]` is scoped to this single
+    /// pub(crate) two-phase-commit helper: it mirrors the positional
+    /// parameter order of the public `verify_and_advance_workspace_and_resource`
+    /// entry point so the Step 7 call site stays symmetric and auditable.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn advance_in_memory(
+        &self,
+        file: &mut WorkspaceStateFile,
+        workspace: &WorkspaceId,
+        resource: &ResourceId,
+        authority_seq: u64,
+        genesis_wk_version: u64,
+        wk_version: u64,
+        wkek_key_commitment: &[u8; 32],
+        owner_rpk_u: Option<&[u8]>,
+        revision: u64,
+        blob_sha256: &[u8; 32],
+        key_version: u64,
+        prev_blob_sha256: Option<&[u8; 32]>,
+    ) -> Result<()> {
         // ---- Workspace validation + in-memory mutation ----
         let ws_key = workspace.as_str().to_owned();
         match file.workspaces.get(&ws_key) {
@@ -628,7 +684,7 @@ impl WorkspaceStateStore {
         let res_key = resource_key(workspace, resource);
         match file.resources.get(&res_key) {
             None => {
-                if self.resource_count(&file, workspace) >= self.max_pinned_resources {
+                if self.resource_count(file, workspace) >= self.max_pinned_resources {
                     return Err(CliError::pin_cap_exceeded(
                         PinCapKind::Count,
                         self.max_pinned_resources,
@@ -686,12 +742,11 @@ impl WorkspaceStateStore {
             }
         }
 
-        // ---- Single atomic persist: reached only when ALL validations passed ----
-        self.persist(&file)
+        Ok(())
     }
 
     /// Load and structurally validate the on-disk pin file.
-    fn load(&self) -> Result<WorkspaceStateFile> {
+    pub(crate) fn load(&self) -> Result<WorkspaceStateFile> {
         let file: WorkspaceStateFile = pin_file::read_pin_json(&self.path)?;
         if file.version != 1 {
             return Err(CliError::PinFileCorrupt);
@@ -700,8 +755,23 @@ impl WorkspaceStateStore {
     }
 
     /// Persist the pin file atomically through the hardened writer.
-    fn persist(&self, file: &WorkspaceStateFile) -> Result<()> {
+    pub(crate) fn persist(&self, file: &WorkspaceStateFile) -> Result<()> {
         pin_file::write_pin_json_atomic(&self.path, file)
+    }
+
+    /// The on-disk path of this store's pin file.
+    ///
+    /// Exposed crate-internally so the pre-decrypt gate can hold this store's
+    /// exclusive lockfile directly while it performs its two-phase commit.
+    #[must_use]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The configured exclusive lockfile contention budget.
+    #[must_use]
+    pub(crate) fn lock_timeout(&self) -> Duration {
+        self.lock_timeout
     }
 }
 
@@ -716,10 +786,6 @@ fn resource_prefix(workspace: &WorkspaceId) -> String {
 }
 
 #[cfg(test)]
-// Tests intentionally exercise failure paths with panics/asserts; the
-// production lint policy (unwrap/expect/panic deny) applies to production
-// code only.
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -739,24 +805,34 @@ mod tests {
         dir.join("workspace-state.json")
     }
 
-    fn ws(name: &str) -> WorkspaceId {
-        WorkspaceId::new(name).unwrap()
+    fn ws(name: &str) -> crate::error::Result<WorkspaceId> {
+        Ok(WorkspaceId::new(name)?)
     }
 
-    fn res(name: &str) -> ResourceId {
-        ResourceId::new(name).unwrap()
+    fn res(name: &str) -> crate::error::Result<ResourceId> {
+        Ok(ResourceId::new(name)?)
+    }
+
+    /// Unwrap an `Option<T>` into `T`, failing the test with a typed error
+    /// when absent (expect-free helper).
+    fn expect_some<T>(value: Option<T>) -> crate::error::Result<T> {
+        value.ok_or(CliError::PinFileCorrupt)
+    }
+
+    /// True when `err` is the expected zero-timeout lock contention error
+    /// (`CliError::Io` with `ErrorKind::AlreadyExists`).
+    fn is_zero_timeout_contention(err: &CliError) -> bool {
+        matches!(err, CliError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists)
     }
 
     #[test]
-    fn tofu_first_encounter_pins_workspace_state() {
+    fn tofu_first_encounter_pins_workspace_state() -> crate::error::Result<()> {
         let path = temp_path("tofu");
-        let store = WorkspaceStateStore::open(&path).unwrap();
-        assert_eq!(store.pinned_workspace_count().unwrap(), 0);
+        let store = WorkspaceStateStore::open(&path)?;
+        assert_eq!(store.pinned_workspace_count()?, 0);
 
-        store
-            .verify_and_advance_workspace(&ws("w1"), 1, 1, 1, &[3u8; 32])
-            .unwrap();
-        let pin = store.workspace_pin(&ws("w1")).unwrap().unwrap();
+        store.verify_and_advance_workspace(&ws("w1")?, 1, 1, 1, &[3u8; 32])?;
+        let pin = expect_some(store.workspace_pin(&ws("w1")?)?)?;
         assert_eq!(pin.authority_seq, 1);
         assert_eq!(pin.genesis_wk_version, 1);
         assert_eq!(pin.wk_version, 1);
@@ -764,58 +840,54 @@ mod tests {
         assert_eq!(pin.owner_rpk_u, None);
 
         // Forward progress is accepted.
-        store
-            .verify_and_advance_workspace(&ws("w1"), 2, 1, 2, &[4u8; 32])
-            .unwrap();
-        let pin = store.workspace_pin(&ws("w1")).unwrap().unwrap();
+        store.verify_and_advance_workspace(&ws("w1")?, 2, 1, 2, &[4u8; 32])?;
+        let pin = expect_some(store.workspace_pin(&ws("w1")?)?)?;
         assert_eq!(pin.authority_seq, 2);
         assert_eq!(pin.wk_version, 2);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[test]
-    fn authority_seq_and_wk_version_rollbacks_fail_closed() {
+    fn authority_seq_and_wk_version_rollbacks_fail_closed() -> crate::error::Result<()> {
         let path = temp_path("rollback");
-        let store = WorkspaceStateStore::open(&path).unwrap();
-        store
-            .verify_and_advance_workspace(&ws("w1"), 5, 2, 3, &[1u8; 32])
-            .unwrap();
+        let store = WorkspaceStateStore::open(&path)?;
+        store.verify_and_advance_workspace(&ws("w1")?, 5, 2, 3, &[1u8; 32])?;
         assert_eq!(
             store
-                .verify_and_advance_workspace(&ws("w1"), 4, 2, 3, &[1u8; 32])
+                .verify_and_advance_workspace(&ws("w1")?, 4, 2, 3, &[1u8; 32])
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
         assert_eq!(
             store
-                .verify_and_advance_workspace(&ws("w1"), 5, 2, 2, &[1u8; 32])
+                .verify_and_advance_workspace(&ws("w1")?, 5, 2, 2, &[1u8; 32])
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
         assert_eq!(
             store
-                .verify_and_advance_workspace(&ws("w1"), 5, 1, 3, &[1u8; 32])
+                .verify_and_advance_workspace(&ws("w1")?, 5, 1, 3, &[1u8; 32])
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
-        let pin = store.workspace_pin(&ws("w1")).unwrap().unwrap();
+        let pin = expect_some(store.workspace_pin(&ws("w1")?)?)?;
         assert_eq!(pin.genesis_wk_version, 2);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[test]
-    fn prev_blob_sha256_chain_break_and_reopen_enforced() {
+    fn prev_blob_sha256_chain_break_and_reopen_enforced() -> crate::error::Result<()> {
         let path = temp_path("chain-break");
-        let store = WorkspaceStateStore::open(&path).unwrap();
-        store
-            .verify_and_advance_workspace(&ws("w1"), 1, 1, 1, &[1u8; 32])
-            .unwrap();
+        let store = WorkspaceStateStore::open(&path)?;
+        store.verify_and_advance_workspace(&ws("w1")?, 1, 1, 1, &[1u8; 32])?;
         // Genesis revision 1 with non-zero prev fails closed.
         assert_eq!(
             store
                 .verify_and_advance_resource(
-                    &ws("w1"),
-                    &res("r1"),
+                    &ws("w1")?,
+                    &res("r1")?,
                     1,
                     &[2u8; 32],
                     1,
@@ -829,8 +901,8 @@ mod tests {
         assert_eq!(
             store
                 .verify_and_advance_resource(
-                    &ws("w1"),
-                    &res("r1"),
+                    &ws("w1")?,
+                    &res("r1")?,
                     5,
                     &[2u8; 32],
                     1,
@@ -841,34 +913,30 @@ mod tests {
             Some(CliError::PinRollbackDetected)
         );
         // Legitimate genesis rev 1 succeeds.
-        store
-            .verify_and_advance_resource(
-                &ws("w1"),
-                &res("r1"),
-                1,
-                &[2u8; 32],
-                1,
-                1,
-                Some(&[0u8; 32]),
-            )
-            .unwrap();
+        store.verify_and_advance_resource(
+            &ws("w1")?,
+            &res("r1")?,
+            1,
+            &[2u8; 32],
+            1,
+            1,
+            Some(&[0u8; 32]),
+        )?;
         // Re-opening rev 1 with matching digest succeeds; with substituted digest fails closed.
-        store
-            .verify_and_advance_resource(
-                &ws("w1"),
-                &res("r1"),
-                1,
-                &[2u8; 32],
-                1,
-                1,
-                Some(&[0u8; 32]),
-            )
-            .unwrap();
+        store.verify_and_advance_resource(
+            &ws("w1")?,
+            &res("r1")?,
+            1,
+            &[2u8; 32],
+            1,
+            1,
+            Some(&[0u8; 32]),
+        )?;
         assert_eq!(
             store
                 .verify_and_advance_resource(
-                    &ws("w1"),
-                    &res("r1"),
+                    &ws("w1")?,
+                    &res("r1")?,
                     1,
                     &[3u8; 32],
                     1,
@@ -882,8 +950,8 @@ mod tests {
         assert_eq!(
             store
                 .verify_and_advance_resource(
-                    &ws("w1"),
-                    &res("r1"),
+                    &ws("w1")?,
+                    &res("r1")?,
                     2,
                     &[4u8; 32],
                     1,
@@ -896,8 +964,8 @@ mod tests {
         assert_eq!(
             store
                 .verify_and_advance_resource(
-                    &ws("w1"),
-                    &res("r1"),
+                    &ws("w1")?,
+                    &res("r1")?,
                     2,
                     &[4u8; 32],
                     1,
@@ -908,156 +976,138 @@ mod tests {
             Some(CliError::PinRollbackDetected)
         );
         // Legitimate chained advance rev 1 -> rev 2 succeeds.
-        store
-            .verify_and_advance_resource(
-                &ws("w1"),
-                &res("r1"),
-                2,
-                &[4u8; 32],
-                1,
-                1,
-                Some(&[2u8; 32]),
-            )
-            .unwrap();
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        store.verify_and_advance_resource(
+            &ws("w1")?,
+            &res("r1")?,
+            2,
+            &[4u8; 32],
+            1,
+            1,
+            Some(&[2u8; 32]),
+        )?;
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[test]
-    fn workspace_pin_cap_fails_closed_without_eviction() {
+    fn workspace_pin_cap_fails_closed_without_eviction() -> crate::error::Result<()> {
         let path = temp_path("ws-cap");
-        let store = WorkspaceStateStore::with_limits(&path, 1, 8, LOCK_TIMEOUT).unwrap();
-        store
-            .verify_and_advance_workspace(&ws("w1"), 1, 1, 1, &[1u8; 32])
-            .unwrap();
+        let store = WorkspaceStateStore::with_limits(&path, 1, 8, LOCK_TIMEOUT)?;
+        store.verify_and_advance_workspace(&ws("w1")?, 1, 1, 1, &[1u8; 32])?;
         assert_eq!(
             store
-                .verify_and_advance_workspace(&ws("w2"), 1, 1, 1, &[2u8; 32])
+                .verify_and_advance_workspace(&ws("w2")?, 1, 1, 1, &[2u8; 32])
                 .err(),
             Some(CliError::pin_cap_exceeded(PinCapKind::Count, 1))
         );
-        assert_eq!(store.pinned_workspace_count().unwrap(), 1);
-        assert!(store.workspace_pin(&ws("w2")).unwrap().is_none());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        assert_eq!(store.pinned_workspace_count()?, 1);
+        assert!(store.workspace_pin(&ws("w2")?)?.is_none());
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[test]
-    fn resource_pins_track_monotonic_state_and_cap() {
+    fn resource_pins_track_monotonic_state_and_cap() -> crate::error::Result<()> {
         let path = temp_path("res-cap");
-        let store = WorkspaceStateStore::with_limits(&path, 4, 2, LOCK_TIMEOUT).unwrap();
-        store
-            .verify_and_advance_workspace(&ws("w1"), 1, 1, 1, &[1u8; 32])
-            .unwrap();
-        store
-            .verify_and_advance_resource(&ws("w1"), &res("r1"), 1, &[9u8; 32], 1, 1, None)
-            .unwrap();
-        store
-            .verify_and_advance_resource(&ws("w1"), &res("r2"), 1, &[8u8; 32], 1, 1, None)
-            .unwrap();
-        assert_eq!(store.pinned_resource_count(&ws("w1")).unwrap(), 2);
+        let store = WorkspaceStateStore::with_limits(&path, 4, 2, LOCK_TIMEOUT)?;
+        store.verify_and_advance_workspace(&ws("w1")?, 1, 1, 1, &[1u8; 32])?;
+        store.verify_and_advance_resource(&ws("w1")?, &res("r1")?, 1, &[9u8; 32], 1, 1, None)?;
+        store.verify_and_advance_resource(&ws("w1")?, &res("r2")?, 1, &[8u8; 32], 1, 1, None)?;
+        assert_eq!(store.pinned_resource_count(&ws("w1")?)?, 2);
         assert_eq!(
             store
-                .verify_and_advance_resource(&ws("w1"), &res("r3"), 1, &[7u8; 32], 1, 1, None)
+                .verify_and_advance_resource(&ws("w1")?, &res("r3")?, 1, &[7u8; 32], 1, 1, None)
                 .err(),
             Some(CliError::pin_cap_exceeded(PinCapKind::Count, 2))
         );
-        assert_eq!(store.pinned_resource_count(&ws("w1")).unwrap(), 2);
+        assert_eq!(store.pinned_resource_count(&ws("w1")?)?, 2);
 
         // Revision / key-version / authority rollbacks fail closed.
         assert_eq!(
             store
-                .verify_and_advance_resource(&ws("w1"), &res("r1"), 0, &[9u8; 32], 1, 1, None)
+                .verify_and_advance_resource(&ws("w1")?, &res("r1")?, 0, &[9u8; 32], 1, 1, None)
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
         assert_eq!(
             store
-                .verify_and_advance_resource(&ws("w1"), &res("r1"), 1, &[9u8; 32], 0, 1, None)
+                .verify_and_advance_resource(&ws("w1")?, &res("r1")?, 1, &[9u8; 32], 0, 1, None)
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
         assert_eq!(
             store
-                .verify_and_advance_resource(&ws("w1"), &res("r1"), 1, &[9u8; 32], 1, 0, None)
+                .verify_and_advance_resource(&ws("w1")?, &res("r1")?, 1, &[9u8; 32], 1, 0, None)
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
         // Forward progress updates the blob hash and key version.
-        store
-            .verify_and_advance_resource(&ws("w1"), &res("r1"), 2, &[10u8; 32], 2, 2, None)
-            .unwrap();
-        let pin = store.resource_pin(&ws("w1"), &res("r1")).unwrap().unwrap();
+        store.verify_and_advance_resource(&ws("w1")?, &res("r1")?, 2, &[10u8; 32], 2, 2, None)?;
+        let pin = expect_some(store.resource_pin(&ws("w1")?, &res("r1")?)?)?;
         assert_eq!(pin.highest_revision, 2);
         assert_eq!(pin.last_blob_sha256, hex::encode([10u8; 32]));
         assert_eq!(pin.last_key_version, 2);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[test]
-    fn resource_authority_rollback_against_workspace_pin_fails_closed() {
+    fn resource_authority_rollback_against_workspace_pin_fails_closed() -> crate::error::Result<()>
+    {
         let path = temp_path("res-auth");
-        let store = WorkspaceStateStore::open(&path).unwrap();
-        store
-            .verify_and_advance_workspace(&ws("w1"), 7, 1, 1, &[1u8; 32])
-            .unwrap();
+        let store = WorkspaceStateStore::open(&path)?;
+        store.verify_and_advance_workspace(&ws("w1")?, 7, 1, 1, &[1u8; 32])?;
         assert_eq!(
             store
-                .verify_and_advance_resource(&ws("w1"), &res("r1"), 1, &[9u8; 32], 1, 6, None)
+                .verify_and_advance_resource(&ws("w1")?, &res("r1")?, 1, &[9u8; 32], 1, 6, None)
                 .err(),
             Some(CliError::PinRollbackDetected)
         );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[test]
-    fn corrupt_pin_file_fails_closed_never_resets() {
+    fn corrupt_pin_file_fails_closed_never_resets() -> crate::error::Result<()> {
         let path = temp_path("corrupt");
-        let store = WorkspaceStateStore::open(&path).unwrap();
-        store
-            .verify_and_advance_workspace(&ws("w1"), 1, 1, 1, &[1u8; 32])
-            .unwrap();
+        let store = WorkspaceStateStore::open(&path)?;
+        store.verify_and_advance_workspace(&ws("w1")?, 1, 1, 1, &[1u8; 32])?;
         let _ = std::fs::write(&path, br#"{"version":1,"workspaces":{"w1"#);
         assert_eq!(
-            store.workspace_pin(&ws("w1")).err(),
+            store.workspace_pin(&ws("w1")?).err(),
             Some(CliError::PinFileCorrupt)
         );
         assert!(store
-            .verify_and_advance_workspace(&ws("w1"), 2, 1, 1, &[1u8; 32])
+            .verify_and_advance_workspace(&ws("w1")?, 2, 1, 1, &[1u8; 32])
             .is_err());
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn persisted_file_mode_is_0600() {
+    fn persisted_file_mode_is_0600() -> crate::error::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let path = temp_path("mode");
-        let store = WorkspaceStateStore::open(&path).unwrap();
-        store
-            .verify_and_advance_workspace(&ws("w1"), 1, 1, 1, &[1u8; 32])
-            .unwrap();
-        let meta = std::fs::metadata(&path).unwrap();
+        let store = WorkspaceStateStore::open(&path)?;
+        store.verify_and_advance_workspace(&ws("w1")?, 1, 1, 1, &[1u8; 32])?;
+        let meta = std::fs::metadata(&path)?;
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[test]
-    fn zero_knowledge_only_hashes_and_counters_persisted() {
+    fn zero_knowledge_only_hashes_and_counters_persisted() -> crate::error::Result<()> {
         let path = temp_path("zk");
-        let store = WorkspaceStateStore::open(&path).unwrap();
-        store
-            .verify_and_advance_workspace(&ws("w1"), 3, 1, 2, &[5u8; 32])
-            .unwrap();
-        store
-            .verify_and_advance_resource(&ws("w1"), &res("r1"), 4, &[6u8; 32], 2, 3, None)
-            .unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let store = WorkspaceStateStore::open(&path)?;
+        store.verify_and_advance_workspace(&ws("w1")?, 3, 1, 2, &[5u8; 32])?;
+        store.verify_and_advance_resource(&ws("w1")?, &res("r1")?, 4, &[6u8; 32], 2, 3, None)?;
+        let raw = std::fs::read_to_string(&path)?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)?;
         // Workspace pins hold only counters + a public commitment hash.
-        let ws_entry = parsed
-            .get("workspaces")
-            .and_then(|v| v.as_object())
-            .and_then(|o| o.get("w1"))
-            .unwrap();
+        let ws_entry = expect_some(parsed.get("workspaces").and_then(|v| v.as_object()))?;
+        let ws_entry = expect_some(ws_entry.get("w1"))?;
         for field in [
             "authority_seq",
             "genesis_wk_version",
@@ -1067,11 +1117,8 @@ mod tests {
             assert!(ws_entry.get(field).is_some(), "missing field {field}");
         }
         // Resource pins hold only counters + hashes.
-        let res_entry = parsed
-            .get("resources")
-            .and_then(|v| v.as_object())
-            .and_then(|o| o.values().next())
-            .unwrap();
+        let resources = expect_some(parsed.get("resources").and_then(|v| v.as_object()))?;
+        let res_entry = expect_some(resources.values().next())?;
         for field in [
             "highest_revision",
             "last_blob_sha256",
@@ -1080,32 +1127,30 @@ mod tests {
         ] {
             assert!(res_entry.get(field).is_some(), "missing field {field}");
         }
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[test]
-    fn concurrent_open_never_wipes_populated_state() {
+    fn concurrent_open_never_wipes_populated_state() -> crate::error::Result<()> {
         // Locked init: many concurrent opens of an existing store must all
         // observe the same populated pins — never a TOCTOU wipe back to empty.
         let path = temp_path("concurrent-open");
         {
-            let store = WorkspaceStateStore::open(&path).unwrap();
-            store
-                .verify_and_advance_workspace(&ws("w1"), 1, 1, 1, &[1u8; 32])
-                .unwrap();
+            let store = WorkspaceStateStore::open(&path)?;
+            store.verify_and_advance_workspace(&ws("w1")?, 1, 1, 1, &[1u8; 32])?;
         }
-        let handles: Vec<std::thread::JoinHandle<()>> = (0..8)
+        let handles: Vec<std::thread::JoinHandle<crate::error::Result<()>>> = (0..8)
             .map(|_| {
                 let path = path.clone();
-                std::thread::spawn(move || {
+                std::thread::spawn(move || -> crate::error::Result<()> {
                     // Zero timeout: contention must fail closed, never reset.
-                    let result = WorkspaceStateStore::with_limits(
+                    match WorkspaceStateStore::with_limits(
                         &path,
                         32,
                         1_024,
                         std::time::Duration::ZERO,
-                    );
-                    match result {
+                    ) {
                         Ok(store) => {
                             // Every zero-timeout read must either return the
                             // exact expected value or fail ONLY with the
@@ -1113,73 +1158,70 @@ mod tests {
                             match store.pinned_workspace_count() {
                                 Ok(count) => assert_eq!(count, 1),
                                 Err(err) => assert!(
-                                    matches!(&err, CliError::Io(e)
-                                        if e.kind() == std::io::ErrorKind::AlreadyExists),
+                                    is_zero_timeout_contention(&err),
                                     "unexpected error from zero-timeout pinned_workspace_count: {err:?}"
                                 ),
                             }
-                            match store.workspace_pin(&ws("w1")) {
+                            match store.workspace_pin(&ws("w1")?) {
                                 Ok(pin) => assert!(pin.is_some()),
                                 Err(err) => assert!(
-                                    matches!(&err, CliError::Io(e)
-                                        if e.kind() == std::io::ErrorKind::AlreadyExists),
+                                    is_zero_timeout_contention(&err),
                                     "unexpected error from zero-timeout workspace_pin: {err:?}"
                                 ),
                             }
                         }
                         Err(err) => assert!(
-                            matches!(&err, CliError::Io(e)
-                                if e.kind() == std::io::ErrorKind::AlreadyExists),
+                            is_zero_timeout_contention(&err),
                             "unexpected error from zero-timeout open: {err:?}"
                         ),
                     }
+                    Ok(())
                 })
             })
             .collect();
         for handle in handles {
-            handle.join().unwrap();
+            handle
+                .join()
+                .map_err(|_| CliError::verification_failed("worker-panic"))??;
         }
-        let store = WorkspaceStateStore::open(&path).unwrap();
-        assert_eq!(store.pinned_workspace_count().unwrap(), 1);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let store = WorkspaceStateStore::open(&path)?;
+        assert_eq!(store.pinned_workspace_count()?, 1);
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[test]
-    fn owner_rpk_u_tofu_pin_and_ct_enforcement() {
+    fn owner_rpk_u_tofu_pin_and_ct_enforcement() -> crate::error::Result<()> {
         let path = temp_path("owner-pin");
-        let store = WorkspaceStateStore::open(&path).unwrap();
+        let store = WorkspaceStateStore::open(&path)?;
         // TOFU: first verified advance pins the owner root key.
-        store
-            .verify_and_advance_workspace_with_owner(
-                &ws("w1"),
-                1,
-                1,
-                1,
-                &[3u8; 32],
-                Some(&[7u8; 32]),
-            )
-            .unwrap();
-        let pin = store.workspace_pin(&ws("w1")).unwrap().unwrap();
+        store.verify_and_advance_workspace_with_owner(
+            &ws("w1")?,
+            1,
+            1,
+            1,
+            &[3u8; 32],
+            Some(&[7u8; 32]),
+        )?;
+        let pin = expect_some(store.workspace_pin(&ws("w1")?)?)?;
         assert_eq!(
             pin.owner_rpk_u.as_deref(),
             Some(hex::encode([7u8; 32]).as_str())
         );
         // Same owner key: accepted.
-        store
-            .verify_and_advance_workspace_with_owner(
-                &ws("w1"),
-                2,
-                1,
-                2,
-                &[4u8; 32],
-                Some(&[7u8; 32]),
-            )
-            .unwrap();
+        store.verify_and_advance_workspace_with_owner(
+            &ws("w1")?,
+            2,
+            1,
+            2,
+            &[4u8; 32],
+            Some(&[7u8; 32]),
+        )?;
         // Cross-user hijack attempt: a different root key fails closed.
         assert_eq!(
             store
                 .verify_and_advance_workspace_with_owner(
-                    &ws("w1"),
+                    &ws("w1")?,
                     3,
                     1,
                     2,
@@ -1190,66 +1232,56 @@ mod tests {
             Some(CliError::PinRollbackDetected)
         );
         // Legacy 5-arg advance (no owner binding) must NOT clear an existing pin.
-        store
-            .verify_and_advance_workspace(&ws("w1"), 4, 1, 2, &[4u8; 32])
-            .unwrap();
-        let pin = store.workspace_pin(&ws("w1")).unwrap().unwrap();
+        store.verify_and_advance_workspace(&ws("w1")?, 4, 1, 2, &[4u8; 32])?;
+        let pin = expect_some(store.workspace_pin(&ws("w1")?)?)?;
         assert_eq!(
             pin.owner_rpk_u.as_deref(),
             Some(hex::encode([7u8; 32]).as_str())
         );
         // Legacy pin file without owner binding is upgraded on first owner-bound advance.
-        let raw = std::fs::read_to_string(&path).unwrap();
-        let mut parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        parsed["workspaces"]["w1"]
-            .as_object_mut()
-            .unwrap()
-            .remove("owner_rpk_u");
-        std::fs::write(&path, serde_json::to_vec(&parsed).unwrap()).unwrap();
-        store
-            .verify_and_advance_workspace_with_owner(
-                &ws("w1"),
-                5,
-                1,
-                2,
-                &[4u8; 32],
-                Some(&[9u8; 32]),
-            )
-            .unwrap();
-        let pin = store.workspace_pin(&ws("w1")).unwrap().unwrap();
+        let raw = std::fs::read_to_string(&path)?;
+        let mut parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        expect_some(parsed["workspaces"]["w1"].as_object_mut())?.remove("owner_rpk_u");
+        std::fs::write(&path, serde_json::to_vec(&parsed)?)?;
+        store.verify_and_advance_workspace_with_owner(
+            &ws("w1")?,
+            5,
+            1,
+            2,
+            &[4u8; 32],
+            Some(&[9u8; 32]),
+        )?;
+        let pin = expect_some(store.workspace_pin(&ws("w1")?)?)?;
         assert_eq!(
             pin.owner_rpk_u.as_deref(),
             Some(hex::encode([9u8; 32]).as_str())
         );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[test]
-    fn combined_advance_is_atomic_on_resource_cap_failure() {
+    fn combined_advance_is_atomic_on_resource_cap_failure() -> crate::error::Result<()> {
         let path = temp_path("combined-atomic");
-        let store = WorkspaceStateStore::with_limits(&path, 4, 1, LOCK_TIMEOUT).unwrap();
+        let store = WorkspaceStateStore::with_limits(&path, 4, 1, LOCK_TIMEOUT)?;
         // Seed: workspace pinned, resource r1 pinned (cap reached).
-        store
-            .verify_and_advance_workspace_with_owner(
-                &ws("w1"),
-                1,
-                1,
-                1,
-                &[1u8; 32],
-                Some(&[7u8; 32]),
-            )
-            .unwrap();
-        store
-            .verify_and_advance_resource(&ws("w1"), &res("r1"), 1, &[9u8; 32], 1, 1, None)
-            .unwrap();
-        let before = std::fs::read_to_string(&path).unwrap();
+        store.verify_and_advance_workspace_with_owner(
+            &ws("w1")?,
+            1,
+            1,
+            1,
+            &[1u8; 32],
+            Some(&[7u8; 32]),
+        )?;
+        store.verify_and_advance_resource(&ws("w1")?, &res("r1")?, 1, &[9u8; 32], 1, 1, None)?;
+        let before = std::fs::read_to_string(&path)?;
         // Combined advance with a NEW resource exceeds the cap: must fail with
         // zero persisted mutation (workspace + resource pins unchanged on disk).
         assert_eq!(
             store
                 .verify_and_advance_workspace_and_resource(
-                    &ws("w1"),
-                    &res("r2"),
+                    &ws("w1")?,
+                    &res("r2")?,
                     2,
                     1,
                     2,
@@ -1263,57 +1295,55 @@ mod tests {
                 .err(),
             Some(CliError::pin_cap_exceeded(PinCapKind::Count, 1))
         );
-        let after = std::fs::read_to_string(&path).unwrap();
+        let after = std::fs::read_to_string(&path)?;
         assert_eq!(before, after, "failed combined advance must not persist");
         // Combined advance with the SAME resource succeeds and persists once.
-        store
-            .verify_and_advance_workspace_and_resource(
-                &ws("w1"),
-                &res("r1"),
-                2,
-                1,
-                2,
-                &[2u8; 32],
-                Some(&[7u8; 32]),
-                2,
-                &[10u8; 32],
-                2,
-                Some(&[9u8; 32]),
-            )
-            .unwrap();
-        let pin = store.workspace_pin(&ws("w1")).unwrap().unwrap();
+        store.verify_and_advance_workspace_and_resource(
+            &ws("w1")?,
+            &res("r1")?,
+            2,
+            1,
+            2,
+            &[2u8; 32],
+            Some(&[7u8; 32]),
+            2,
+            &[10u8; 32],
+            2,
+            Some(&[9u8; 32]),
+        )?;
+        let pin = expect_some(store.workspace_pin(&ws("w1")?)?)?;
         assert_eq!(pin.authority_seq, 2);
         assert_eq!(pin.wk_version, 2);
-        let res_pin = store.resource_pin(&ws("w1"), &res("r1")).unwrap().unwrap();
+        let res_pin = expect_some(store.resource_pin(&ws("w1")?, &res("r1")?)?)?;
         assert_eq!(res_pin.highest_revision, 2);
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 
     #[test]
-    fn combined_advance_owner_mismatch_and_wkek_equivocation_fail_closed() {
+    fn combined_advance_owner_mismatch_and_wkek_equivocation_fail_closed(
+    ) -> crate::error::Result<()> {
         let path = temp_path("combined-owner-equiv");
-        let store = WorkspaceStateStore::open(&path).unwrap();
-        store
-            .verify_and_advance_workspace_and_resource(
-                &ws("w1"),
-                &res("r1"),
-                1,
-                1,
-                1,
-                &[1u8; 32],
-                Some(&[7u8; 32]),
-                1,
-                &[2u8; 32],
-                1,
-                Some(&[0u8; 32]),
-            )
-            .unwrap();
+        let store = WorkspaceStateStore::open(&path)?;
+        store.verify_and_advance_workspace_and_resource(
+            &ws("w1")?,
+            &res("r1")?,
+            1,
+            1,
+            1,
+            &[1u8; 32],
+            Some(&[7u8; 32]),
+            1,
+            &[2u8; 32],
+            1,
+            Some(&[0u8; 32]),
+        )?;
         // Owner mismatch fails closed.
         assert_eq!(
             store
                 .verify_and_advance_workspace_and_resource(
-                    &ws("w1"),
-                    &res("r1"),
+                    &ws("w1")?,
+                    &res("r1")?,
                     2,
                     1,
                     1,
@@ -1331,8 +1361,8 @@ mod tests {
         assert_eq!(
             store
                 .verify_and_advance_workspace_and_resource(
-                    &ws("w1"),
-                    &res("r1"),
+                    &ws("w1")?,
+                    &res("r1")?,
                     2,
                     1,
                     1,
@@ -1349,16 +1379,16 @@ mod tests {
         // Malformed pinned hex in the wkek commitment fails with PinFileCorrupt.
         // The equivocation check only runs when the observed wk_version equals
         // the pinned one, so this call keeps wk_version at the pinned epoch (1).
-        let raw = std::fs::read_to_string(&path).unwrap();
-        let mut parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let raw = std::fs::read_to_string(&path)?;
+        let mut parsed: serde_json::Value = serde_json::from_str(&raw)?;
         parsed["workspaces"]["w1"]["wkek_key_commitment"] =
             serde_json::Value::String("zzzz".into());
-        std::fs::write(&path, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&parsed)?)?;
         assert_eq!(
             store
                 .verify_and_advance_workspace_and_resource(
-                    &ws("w1"),
-                    &res("r1"),
+                    &ws("w1")?,
+                    &res("r1")?,
                     2,
                     1,
                     1,
@@ -1372,6 +1402,7 @@ mod tests {
                 .err(),
             Some(CliError::PinFileCorrupt)
         );
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().ok_or(CliError::PinFileCorrupt)?);
+        Ok(())
     }
 }
