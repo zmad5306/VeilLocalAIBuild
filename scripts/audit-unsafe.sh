@@ -62,6 +62,7 @@ ALLOWLIST=(
     "crates/veil-crypto/src/ffi.rs"
     "crates/veil-crypto/src/secret_buffer.rs"
     "crates/veil-crypto/src/scrub.rs"
+    "crates/veil-sandbox/src/linux/ffi.rs"
 )
 
 # ---------------------------------------------- unsafe-construct detection

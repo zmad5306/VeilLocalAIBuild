@@ -21,6 +21,9 @@ serde_json = "1"
 getrandom = "0.3"
 zeroize = { version = "1", features = ["derive"] }
 subtle = "2"
+# Direct libc bindings for the Linux namespace/seccomp backend
+# (crates/veil-sandbox/src/linux/ffi.rs — the exact-file unsafe allowlist).
+libc = "0.2"
 
 # Strict workspace-wide lint policy (docs/architecture/01-system-architecture.md §3).
 # `unsafe_code` is denied for the entire workspace; the fail-closed
