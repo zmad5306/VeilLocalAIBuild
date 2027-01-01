@@ -437,6 +437,54 @@ fn malleable_high_s_blob_commitment_bytes(raw: &[u8]) -> TestResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Extract the `statement_hex` property from a `/commitment` request body.
+fn statement_hex_of(payload: &str) -> TestResult<String> {
+    let json: Value = serde_json::from_str(payload).map_err(|_| fail("parse payload json"))?;
+    json["statement_hex"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| fail("payload missing statement_hex"))
+}
+
+/// Hex-decode the HTTP-returned `raw_bytes_hex` and strictly verify + decode
+/// the signed `BlobFreshnessCommitment` transcript inside it.
+fn decode_blob_commitment(
+    raw_bytes_hex: &str,
+) -> TestResult<veil_crypto::signing::BlobFreshnessCommitment> {
+    let raw = hex_decode(raw_bytes_hex)?;
+    SignedStatement::<veil_crypto::signing::BlobFreshnessCommitment>::decode(&raw)
+        .map_err(|_| fail("decode signed blob commitment"))
+        .map(|signed| signed.statement)
+}
+
+/// Assert every bound field of a decoded signed `BlobFreshnessCommitment`
+/// round-trips exactly through the HTTP `raw_bytes_hex` surface.
+fn check_round_trip_blob_commitment(
+    statement: &veil_crypto::signing::BlobFreshnessCommitment,
+    wid: &WorkspaceId,
+    rid: &ResourceId,
+    revision: u64,
+    key_version: u64,
+    authority_seq: u64,
+) -> TestResult {
+    check(statement.workspace_id == *wid, "round-trip workspace id")?;
+    check(statement.resource_id == *rid, "round-trip resource id")?;
+    check(statement.revision == revision, "round-trip revision")?;
+    check(
+        statement.key_version == key_version,
+        "round-trip key_version",
+    )?;
+    check(
+        statement.authority_seq == authority_seq,
+        "round-trip authority_seq",
+    )?;
+    check(
+        statement.blob_sha256 == [0x01u8; 32],
+        "round-trip blob_sha256",
+    )?;
+    Ok(())
+}
+
 /// Build a `/commitment` request body whose `expected_revision` is supplied
 /// independently of the signed statement's revision — used to probe attacker-
 /// controlled CAS preconditions such as `expected_revision == u64::MAX`
@@ -547,6 +595,32 @@ fn openapi_document() -> TestResult<Value> {
     serde_json::from_str(&raw).map_err(|e| fail(format!("parse openapi: {e}")))
 }
 
+/// Decode a lowercase-or-uppercase hex string into owned bytes, failing closed
+/// on odd length or any non-hex character.
+fn hex_decode(hex: &str) -> TestResult<Vec<u8>> {
+    check(
+        hex.len() % 2 == 0,
+        format!("hex string length {} is odd", hex.len()),
+    )?;
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = (bytes[i] as char).to_digit(16).ok_or_else(|| {
+            fail(format!(
+                "non-hex character {:?} at offset {i}",
+                bytes[i] as char
+            ))
+        })?;
+        let lo = (bytes[i + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| fail(format!("non-hex character at offset {}", i + 1)))?;
+        out.push((hi * 16 + lo) as u8);
+        i += 2;
+    }
+    Ok(out)
+}
+
 fn documented_routes(doc: &Value) -> TestResult<Vec<(String, String)>> {
     let mut routes = Vec::new();
     let paths = doc["paths"]
@@ -628,6 +702,35 @@ fn openapi_document_declares_bearer_security_scheme_and_error_codes() -> TestRes
             all_codes.len()
         ),
     )?;
+
+    // Issue #62: every signed-statement response schema must declare the exact
+    // canonical wire bytes as a required string field, mirroring each other so
+    // the OpenAPI document can never drift from `CommitmentResponse`,
+    // `AuthorityStatementResponse`, and `WkekEpochCommitmentResponse` in
+    // `veil_server::http`.
+    for schema in [
+        "CommitmentResponse",
+        "AuthorityStatementResponse",
+        "WkekEpochCommitmentResponse",
+    ] {
+        let required = doc["components"]["schemas"][schema]["required"]
+            .as_array()
+            .ok_or_else(|| fail(format!("{schema} missing required array")))?;
+        check(
+            required.iter().any(|v| v == "raw_bytes_hex"),
+            format!("OpenAPI {schema} must require raw_bytes_hex"),
+        )?;
+        let prop = &doc["components"]["schemas"][schema]["properties"]["raw_bytes_hex"];
+        check(
+            prop["type"] == "string",
+            format!("OpenAPI {schema}.raw_bytes_hex must be a string"),
+        )?;
+        check(
+            prop["description"]
+                == "Exact canonical signed-statement bytes that verified successfully.",
+            format!("OpenAPI {schema}.raw_bytes_hex description must match siblings"),
+        )?;
+    }
 
     // Every operation declares 400/401/403 responses; every
     // conflict-capable mutation (authority, wkek-commitment, wkek-epoch,
@@ -1256,6 +1359,16 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             assert_no_leakage(&body)?;
             let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
             check(json["revision"] == 1, "expected revision 1")?;
+            // Issue #62: POST echoes the exact submitted signed wire bytes.
+            let post1_hex = json["raw_bytes_hex"]
+                .as_str()
+                .ok_or_else(|| fail("missing raw_bytes_hex on POST rev 1"))?;
+            check(
+                post1_hex == hex_encode(&hex_decode(&statement_hex_of(&payload1)?)?),
+                "POST rev 1 raw_bytes_hex must equal submitted signed bytes",
+            )?;
+            let post1_statement = decode_blob_commitment(post1_hex)?;
+            check_round_trip_blob_commitment(&post1_statement, &wid, &rid, 1, 1, 1)?;
 
             // Second write with stale expected_revision -> 409 COMMITMENT_CONFLICT
             let req = authed_req("POST", &uri, Body::from(payload2.clone()))?;
@@ -1326,6 +1439,21 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             assert_no_leakage(&body)?;
             let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
             check(json["revision"] == 2, "expected revision 2")?;
+            // Issue #62: POST rev 2 echoes the exact submitted signed bytes and
+            // the decoded transcript round-trips every bound field.
+            let post2_hex = json["raw_bytes_hex"]
+                .as_str()
+                .ok_or_else(|| fail("missing raw_bytes_hex on POST rev 2"))?;
+            check(
+                post2_hex == hex_encode(&hex_decode(&statement_hex_of(&payload3)?)?),
+                "POST rev 2 raw_bytes_hex must equal submitted signed bytes",
+            )?;
+            let post2_statement = decode_blob_commitment(post2_hex)?;
+            check(
+                post2_statement.prev_blob_sha256 == [0x01u8; 32],
+                "rev 2 chains from rev 1 digest",
+            )?;
+            check(post2_statement.blob_sha256 == [0x02u8; 32], "rev 2 digest")?;
 
             // One-way commitment ratchet: re-registering an already-committed
             // resource fails closed with 409 BLOB_COMMITMENT_REQUIRED.
@@ -1434,7 +1562,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                     blob_sha256: [0x04u8; 32],
                 },
             )?;
-            let req = authed_req("POST", &uri, Body::from(payload_valid_kv2))?;
+            let req = authed_req("POST", &uri, Body::from(payload_valid_kv2.clone()))?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             check(
                 status == StatusCode::OK,
@@ -1443,6 +1571,47 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             assert_no_leakage(&body)?;
             let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
             check(json["revision"] == 3, "expected revision 3")?;
+            // Issue #62: POST rev 3 echoes the exact submitted signed bytes.
+            let post3_hex = json["raw_bytes_hex"]
+                .as_str()
+                .ok_or_else(|| fail("missing raw_bytes_hex on POST rev 3"))?;
+            check(
+                post3_hex == hex_encode(&hex_decode(&statement_hex_of(&payload_valid_kv2)?)?),
+                "POST rev 3 raw_bytes_hex must equal submitted signed bytes",
+            )?;
+
+            // Issue #62: GET lists commitments ordered by ascending revision
+            // with raw_bytes_hex identical to the POST responses.
+            let req = authed_req("GET", &uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for GET commitments, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            let list = json
+                .as_array()
+                .ok_or_else(|| fail("commitment list array"))?;
+            check(list.len() == 3, "commitment chain must hold 3 revisions")?;
+            for (idx, expected_rev) in [1u64, 2, 3].into_iter().enumerate() {
+                check(
+                    list[idx]["revision"] == expected_rev,
+                    format!("GET commitments must be ordered by ascending revision at index {idx}"),
+                )?;
+            }
+            check(
+                list[0]["raw_bytes_hex"] == post1_hex,
+                "GET rev 1 raw_bytes_hex must match POST",
+            )?;
+            check(
+                list[1]["raw_bytes_hex"] == post2_hex,
+                "GET rev 2 raw_bytes_hex must match POST",
+            )?;
+            check(
+                list[2]["raw_bytes_hex"] == post3_hex,
+                "GET rev 3 raw_bytes_hex must match POST",
+            )?;
 
             // Overflow-safety: expected_revision == u64::MAX must fail closed
             // with a typed 4xx (400/409), never panic or 500.

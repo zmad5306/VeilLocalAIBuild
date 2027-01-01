@@ -32,6 +32,12 @@ zeroize = { workspace = true }
 [dev-dependencies]
 veil-server = { path = "../veil-server", version = "0.1.0" }
 tokio = { version = "1", features = ["rt", "macros"] }
+# In-process HTTP driving for the cross-crate E2E test: the live
+# `veil_server::build_router` surface is exercised via `tower::oneshot`
+# (no network listener, no flaky ports).
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+http-body-util = "0.1"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
