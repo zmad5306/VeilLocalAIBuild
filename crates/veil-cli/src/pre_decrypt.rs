@@ -33,7 +33,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use subtle::ConstantTimeEq;
-use veil_core::{ResourceId, WorkspaceId};
+use veil_core::{ResourceId, UserId, WorkspaceId};
 use veil_crypto::signing::{
     BlobFreshnessCommitment, DeviceRosterStatement, DeviceStatus, SignedStatement,
     WkekEpochCommitment, WorkspaceAuthorityStatement,
@@ -462,8 +462,32 @@ pub struct GateInputs<'a> {
     pub rotator: SignedStatement<DeviceRosterStatement>,
     /// Ed25519 verifying key for the workspace Owner's root key (`RPK_u`).
     /// The workspace authority statement MUST be signed by this key, and the
-    /// Owner MUST appear in `authority.members` with
-    /// [`veil_crypto::signing::WorkspaceRole::Owner`].
+    /// owner identity (`owner_user_id`) MUST appear in `authority.members`
+    /// with [`veil_crypto::signing::WorkspaceRole::Owner`]. This key is
+    /// TOFU-pinned in the [`crate::identity_pin_store::IdentityPinStore`]
+    /// under `owner_user_id` and bound as the workspace's `owner_rpk_u` on
+    /// advance — it is NEVER used to verify the writer roster or freshness
+    /// statements when a distinct writer identity applies.
+    pub owner_root_key: &'a ed25519_dalek::VerifyingKey,
+    /// Identity of the workspace Owner whose root key is supplied as
+    /// [`GateInputs::owner_root_key`] (must hold `WorkspaceRole::Owner` in
+    /// `authority.members`).
+    pub owner_user_id: &'a UserId,
+    /// Identity of the document writer whose device keys sign the freshness
+    /// commitment and whose roster statement is supplied as
+    /// [`GateInputs::roster`]. In the single-owner case this equals
+    /// [`GateInputs::owner_user_id`]; for shared team documents it may be a
+    /// distinct Admin/Editor user whose root key is supplied as
+    /// [`GateInputs::signer_root_key`].
+    pub writer_user_id: &'a UserId,
+    /// Ed25519 verifying key for the document writer identity's root key
+    /// (`RPK_u` of `writer_user_id`). The device roster statement
+    /// ([`GateInputs::roster`]) MUST be signed by this key and its
+    /// `statement.user_id` MUST equal [`GateInputs::writer_user_id`]. For a
+    /// shared team document authored by the Owner itself this may be the same
+    /// key as [`GateInputs::owner_root_key`]; for a non-Owner writer it is a
+    /// distinct key, and the gate enforces cross-identity key consistency
+    /// whenever the identity user IDs coincide.
     pub signer_root_key: &'a ed25519_dalek::VerifyingKey,
     /// Ed25519 verifying key for the WKEK-epoch rotator user's root key
     /// (`RPK_u`). The rotator roster statement MUST be signed by this key.
@@ -489,15 +513,15 @@ pub struct GateInputs<'a> {
     /// - `true`: a revoked signer may be accepted IF AND ONLY IF
     ///   [`GateInputs::historical_roster`] proves a genuine pre-revocation
     ///   snapshot at `(signer_root_generation, signer_roster_seq)` — signed by
-    ///   the SAME pinned Owner `RPK_u` — showing the signer device `Active` and
+    ///   the writer's `signer_root_key` — showing the signer device `Active` and
     ///   `signer_roster_seq` strictly below the latest roster sequence. A
     ///   post-revocation signature (signer roster state at/after the revocation
     ///   sequence) ALWAYS fails closed, even with this flag set.
     pub pre_revocation_document: bool,
     /// Optional historical roster snapshot for genuine pre-revocation opens:
     /// the roster state at `(signer_root_generation, signer_roster_seq)` where
-    /// the signer device was still `Active`. Must be signed by the pinned
-    /// Owner `RPK_u`. `None` means "current open" — a revoked signer then
+    /// the signer device was still `Active`. Must be signed by the writer's
+    /// `signer_root_key`. `None` means "current open" — a revoked signer then
     /// fails closed unconditionally.
     pub historical_roster: Option<SignedStatement<DeviceRosterStatement>>,
 }
@@ -521,11 +545,56 @@ pub fn verify_before_decrypt(
     // encounter; constant-time `rpk_u` comparison against each user's ACTUAL
     // Ed25519 root public key, monotonic `root_generation`/`roster_seq`). No
     // store is mutated until every verification step (1–6) has passed.
-    let rpk_u = inputs.signer_root_key.as_bytes();
-    if rpk_u.is_empty() {
+    //
+    // The Workspace Owner identity/root key is separated from the document
+    // writer identity/root key: `owner_root_key` is verified against
+    // `owner_user_id`, `signer_root_key` against `writer_user_id`, and the
+    // rotator root key against `rotator.statement.user_id`. When any two of
+    // the three user IDs coincide, their root keys must be identical —
+    // otherwise the same identity would be pinned under conflicting keys
+    // (cross-identity key swap) and the gate fails closed.
+    let owner_rpk = inputs.owner_root_key.as_bytes();
+    let writer_rpk = inputs.signer_root_key.as_bytes();
+    let rotator_rpk = inputs.rotator_root_key.as_bytes();
+    if owner_rpk.is_empty() || writer_rpk.is_empty() {
         return Err(CliError::verification_failed("empty-rpk"));
     }
-    let prior_identity = identity_store.pin(&inputs.roster.statement.user_id)?;
+    // The roster statement's user must be exactly the declared writer identity.
+    if inputs.roster.statement.user_id != *inputs.writer_user_id {
+        return Err(CliError::verification_failed("signer-user-mismatch"));
+    }
+    // Cross-identity key consistency: whenever two of the three identities
+    // share a user id, they must share the same root key (constant-time).
+    if inputs.owner_user_id == inputs.writer_user_id
+        && (owner_rpk.len() != writer_rpk.len()
+            || !bool::from(owner_rpk.as_slice().ct_eq(writer_rpk)))
+    {
+        return Err(CliError::PinRollbackDetected);
+    }
+    if inputs.owner_user_id == &inputs.rotator.statement.user_id
+        && (owner_rpk.len() != rotator_rpk.len()
+            || !bool::from(owner_rpk.as_slice().ct_eq(rotator_rpk)))
+    {
+        return Err(CliError::PinRollbackDetected);
+    }
+    if inputs.writer_user_id == &inputs.rotator.statement.user_id
+        && (writer_rpk.len() != rotator_rpk.len()
+            || !bool::from(writer_rpk.as_slice().ct_eq(rotator_rpk)))
+    {
+        return Err(CliError::PinRollbackDetected);
+    }
+    // TOFU + constant-time pins: Owner root key against `owner_user_id`,
+    // writer root key against `writer_user_id` (monotonic roster counters),
+    // rotator root key against the rotator roster's user (monotonic counters).
+    let prior_owner_identity = identity_store.pin(inputs.owner_user_id)?;
+    if let Some(ref pin) = prior_owner_identity {
+        if pin.rpk_u.len() != owner_rpk.len() || !bool::from(pin.rpk_u.as_slice().ct_eq(owner_rpk))
+        {
+            return Err(CliError::PinRollbackDetected);
+        }
+    }
+    let rpk_u = writer_rpk;
+    let prior_identity = identity_store.pin(inputs.writer_user_id)?;
     if let Some(ref pin) = prior_identity {
         if pin.rpk_u.len() != rpk_u.len() || !bool::from(pin.rpk_u.as_slice().ct_eq(rpk_u)) {
             return Err(CliError::PinRollbackDetected);
@@ -567,9 +636,11 @@ pub fn verify_before_decrypt(
     // atomic locked transaction (single lock acquisition, single validation
     // pass, single persist), then advance the identity pins. The identity-cap
     // pre-check runs first so a cap failure can never leave a mutated
-    // workspace store behind.
+    // workspace store behind. The workspace's `owner_rpk_u` binding is the
+    // OWNER root key — never the writer's `signer_root_key`.
     identity_store.can_fit_new_users(&[
-        &inputs.roster.statement.user_id,
+        inputs.owner_user_id,
+        inputs.writer_user_id,
         &inputs.rotator.statement.user_id,
     ])?;
     workspace_store.verify_and_advance_workspace_and_resource(
@@ -579,14 +650,14 @@ pub fn verify_before_decrypt(
         approval.genesis_wk_version,
         approval.wk_version,
         &approval.wkek_key_commitment,
-        Some(inputs.signer_root_key.as_bytes()),
+        Some(inputs.owner_root_key.as_bytes()),
         approval.revision,
         &approval.blob_sha256,
         inputs.freshness.statement.key_version,
         Some(&inputs.freshness.statement.prev_blob_sha256),
     )?;
     identity_store.verify_and_advance(
-        &inputs.roster.statement.user_id,
+        inputs.writer_user_id,
         rpk_u,
         inputs.roster.statement.root_generation,
         inputs.roster.statement.roster_seq,
@@ -597,26 +668,41 @@ pub fn verify_before_decrypt(
         inputs.rotator.statement.root_generation,
         inputs.rotator.statement.roster_seq,
     )?;
+    // Pin the Owner identity TOFU-style ONLY when the Owner is a distinct
+    // identity from both the writer and the rotator; otherwise the
+    // writer/rotator pin already carries the same root key. Crucially, the
+    // Owner's IdentityPin counters are NEVER derived from the writer's roster
+    // statement: `pin_root_key_if_absent` binds the Owner's root key with
+    // zeroed counters when absent and constant-time verifies when present, so
+    // a distinct Owner can never be locked out by cross-writer sequence
+    // numbers and no partial cross-store mutation window exists.
+    if inputs.owner_user_id != inputs.writer_user_id
+        && inputs.owner_user_id != &inputs.rotator.statement.user_id
+    {
+        identity_store.pin_root_key_if_absent(inputs.owner_user_id, owner_rpk)?;
+    }
     Ok(approval)
 }
 
 /// Steps 2-6: statement signature verification, roster/revocation rules,
 /// workspace/epoch monotonicity, freshness chaining, and blob SHA-256.
 ///
-/// Key hierarchy: the roster is signed by the workspace Owner root key
-/// (`RPK_u`, supplied as `inputs.signer_root_key`); the authority statement is
-/// verified against that same pinned Owner `RPK_u` with the Owner present in
-/// `authority.members`; the freshness commitment is verified against the
-/// writer device's `ed25519_dpk` (`DPK_d`) registered in the verified roster;
-/// the WKEK epoch commitment is verified against the rotator's `DPK_d` with an
-/// `Owner|Admin` role in `authority.members`.
+/// Key hierarchy: the roster is signed by the WRITER identity's root key
+/// (`inputs.signer_root_key`, whose user is `inputs.writer_user_id`); the
+/// authority statement is verified strictly against the Owner root key
+/// (`inputs.owner_root_key`) with `inputs.owner_user_id` present in
+/// `authority.members` holding `WorkspaceRole::Owner`; the freshness
+/// commitment is verified against the writer device's `ed25519_dpk`
+/// (`DPK_d`) registered in the verified roster; the WKEK epoch commitment is
+/// verified against the rotator's `DPK_d` with an `Owner|Admin` role in
+/// `authority.members`.
 fn verify_statement_chain(
     workspace_store: &WorkspaceStateStore,
     inputs: &GateInputs<'_>,
 ) -> Result<GateApproval> {
-    // Step 2: DeviceRosterStatement — strict signature against the pinned
-    // Owner `RPK_u`; signer device present and not revoked (unless a genuine
-    // historical snapshot at the signer's roster state proves Active).
+    // Step 2: DeviceRosterStatement — strict signature against the writer
+    // identity's root key; signer device present and not revoked (unless a
+    // genuine historical snapshot at the signer's roster state proves Active).
     verify_roster_step(inputs)?;
 
     // Step 2b: rotator identity — the rotator roster is signed by the rotator
@@ -783,8 +869,8 @@ fn verify_roster_step(inputs: &GateInputs<'_>) -> Result<()> {
     // Data-derived pre/post-revocation rule: a freshness commitment whose signer
     // device is Revoked in the current verified roster fails closed UNLESS
     // `pre_revocation_document` is set AND a genuine historical roster snapshot
-    // at (signer_root_generation, signer_roster_seq) — signed by the SAME
-    // pinned Owner RPK_u with signer_roster_seq strictly below the latest —
+    // at (signer_root_generation, signer_roster_seq) — signed by the writer's
+    // signer_root_key with signer_roster_seq strictly below the latest —
     // proves the signer device was Active pre-revocation. When
     // `pre_revocation_document` is false, a revoked signer device fails closed
     // unconditionally: no historical snapshot can rescue it.
@@ -807,8 +893,8 @@ fn verify_roster_step(inputs: &GateInputs<'_>) -> Result<()> {
 ///
 /// 1. [`GateInputs::pre_revocation_document`] is `true` (a historical snapshot
 ///    can NEVER rescue a current open);
-/// 2. the snapshot signature strictly verifies against the pinned Owner `RPK_u`
-///    ([`GateInputs::signer_root_key`]);
+/// 2. the snapshot signature strictly verifies against the writer's
+///    `signer_root_key` ([`GateInputs::signer_root_key`]);
 /// 3. no duplicate `device_id` entries in the snapshot;
 /// 4. `hist.user_id == roster.user_id`,
 ///    `hist.root_generation == freshness.signer_root_generation`,
@@ -870,23 +956,21 @@ fn verify_authority_step(
     inputs: &GateInputs<'_>,
     prior_workspace: Option<&crate::workspace_state_store::WorkspacePin>,
 ) -> Result<()> {
-    verify_signature(&inputs.authority, inputs.signer_root_key)?;
+    verify_signature(&inputs.authority, inputs.owner_root_key)?;
     if inputs.authority.statement.workspace_id != *inputs.workspace_id {
         return Err(CliError::verification_failed(
             "authority-workspace-mismatch",
         ));
     }
     // The workspace Owner must be present in authority.members with the Owner
-    // role — specifically the roster's OWN user (`roster.statement.user_id`)
-    // must hold `WorkspaceRole::Owner`. An attacker cannot TOFU-pin themselves
-    // as Owner of an already-pinned workspace: the authority statement is
-    // verified against the pinned Owner `RPK_u`, and for an already-pinned
-    // workspace the signer root key must constant-time equal the persisted
-    // `owner_rpk_u` (cross-user workspace-hijack defense).
-    let owner_present = member_role(
-        &inputs.authority.statement,
-        inputs.roster.statement.user_id.as_str(),
-    ) == Some(veil_crypto::signing::WorkspaceRole::Owner);
+    // role — specifically the dedicated workspace Owner identity
+    // (`inputs.owner_user_id`) must hold `WorkspaceRole::Owner`. An attacker
+    // cannot TOFU-pin themselves as Owner of an already-pinned workspace: the
+    // authority statement is verified against the pinned Owner `RPK_u`, and
+    // for an already-pinned workspace the owner root key must constant-time
+    // equal the persisted `owner_rpk_u` (cross-user workspace-hijack defense).
+    let owner_present = member_role(&inputs.authority.statement, inputs.owner_user_id.as_str())
+        == Some(veil_crypto::signing::WorkspaceRole::Owner);
     if !owner_present {
         return Err(CliError::verification_failed("owner-absent"));
     }
@@ -894,9 +978,9 @@ fn verify_authority_step(
         if let Some(pinned_owner_hex) = ws_pin.owner_rpk_u.as_deref() {
             let pinned_owner =
                 hex::decode(pinned_owner_hex.as_bytes()).map_err(|_| CliError::PinFileCorrupt)?;
-            let signer_root = inputs.signer_root_key.as_bytes();
-            if pinned_owner.len() != signer_root.len()
-                || !bool::from(pinned_owner.as_slice().ct_eq(signer_root))
+            let owner_root = inputs.owner_root_key.as_bytes();
+            if pinned_owner.len() != owner_root.len()
+                || !bool::from(pinned_owner.as_slice().ct_eq(owner_root))
             {
                 return Err(CliError::PinRollbackDetected);
             }
@@ -1187,6 +1271,8 @@ mod tests {
         workspace_store: WorkspaceStateStore,
         signer: SigningKey,
         signer_root_key: VerifyingKey,
+        owner_user_id: UserId,
+        writer_user_id: UserId,
         workspace_id: WorkspaceId,
         resource_id: ResourceId,
         signer_device: DeviceId,
@@ -1238,6 +1324,8 @@ mod tests {
             workspace_store,
             signer,
             signer_root_key,
+            owner_user_id: user("alice"),
+            writer_user_id: user("alice"),
             workspace_id,
             resource_id,
             signer_device,
@@ -1339,6 +1427,9 @@ mod tests {
             resource_id: &fx.resource_id,
             roster: roster(fx, DeviceStatus::Active),
             rotator: roster(fx, DeviceStatus::Active),
+            owner_root_key: &fx.signer_root_key,
+            owner_user_id: &fx.owner_user_id,
+            writer_user_id: &fx.writer_user_id,
             signer_root_key: &fx.signer_root_key,
             rotator_root_key: &fx.signer_root_key,
             authority: authority(fx),
