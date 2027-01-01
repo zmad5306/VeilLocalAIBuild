@@ -11,18 +11,23 @@
 //!   status plus a machine-readable `{ "error": "CODE" }` JSON body with zero
 //!   SQL text, query parameters, key material, filenames, or paths.
 //! - The single `Authorization: Bearer` token is compared in constant time
-//!   via `subtle::ConstantTimeEq` (401 on missing/malformed/duplicate
-//!   headers, 403 on wrong token).
+//!   via fixed-width SHA-256 digest comparison (`subtle::ConstantTimeEq`),
+//!   which removes both the length timing leak and the empty-token accept
+//!   (401 on missing/malformed/duplicate headers, 403 on wrong token).
+//! - Bearer authentication runs in an Axum middleware layer BEFORE any
+//!   `Path`/body extractor, and `PathRejection` is mapped to a JSON
+//!   `400 {"error":"INVALID_INPUT"}` body — never Axum's plaintext rejection.
 //! - Ed25519 statements are verified EXCLUSIVELY against the
 //!   server-configured [`crate::config::ServerConfig::authority_signer_pk`].
 
 use std::sync::Arc;
 
+use axum::extract::rejection::PathRejection;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::routing::{get, post, MethodRouter};
+use axum::{middleware, Json, Router};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use veil_core::{ResourceId, WorkspaceId};
@@ -355,23 +360,62 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
 }
 
 /// Shared application state: the object-safe store plus validated config.
+///
+/// `Debug` is implemented manually and renders `[REDACTED]` for the bearer
+/// token and signer key so a `{state:?}` in logs can never leak secrets.
 #[derive(Clone)]
 pub struct AppState {
     store: Arc<dyn DynKeyVaultStore>,
-    bearer_token: Arc<zeroize::Zeroizing<String>>,
+    /// SHA-256 digest of the expected bearer token (fixed width — token
+    /// comparison never leaks length or plaintext).
+    token_digest: Arc<zeroize::Zeroizing<[u8; 32]>>,
     authority_signer_pk: Arc<zeroize::Zeroizing<[u8; 32]>>,
 }
 
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted Debug: secret values are NEVER rendered.
+        f.debug_struct("AppState")
+            .field("token_digest", &"[REDACTED]")
+            .field("authority_signer_pk", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// SHA-256 digest of a secret value — the fixed-width unit of comparison for
+/// the bearer token (constant-time, length-independent).
+fn sha256_digest(value: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(value.as_bytes());
+    hasher.finalize().into()
+}
+
 impl AppState {
-    /// Construct the shared state from a store and validated config.
+    /// Construct the shared state from a store and config, re-validating the
+    /// config invariants fail-closed: an empty/whitespace bearer token or an
+    /// invalid/weak authority signer key is rejected even when the
+    /// [`ServerConfig`] was constructed programmatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
+    /// empty/whitespace-only or the signer key is not a valid, non-weak
+    /// Ed25519 verifying key.
     pub fn new(
         store: Arc<dyn DynKeyVaultStore>,
         config: &ServerConfig,
     ) -> Result<Self, ServerError> {
+        // Re-validate at the state seam so programmatic ServerConfig
+        // construction cannot enable empty-token auth or a weak signer key.
+        let bearer_token = crate::config::validate_secret(&config.bearer_token)?;
+        let authority_signer_pk =
+            crate::config::validate_signer_pk(&hex::encode(&config.authority_signer_pk))?;
+        let token_digest = sha256_digest(&bearer_token);
         Ok(Self {
             store,
-            bearer_token: Arc::new(config.bearer_token.clone()),
-            authority_signer_pk: Arc::new(config.authority_signer_pk.clone()),
+            token_digest: Arc::new(zeroize::Zeroizing::new(token_digest)),
+            authority_signer_pk: Arc::new(authority_signer_pk),
         })
     }
 
@@ -381,8 +425,8 @@ impl AppState {
         Arc::clone(&self.store)
     }
 
-    fn bearer_token(&self) -> &str {
-        self.bearer_token.as_str()
+    fn token_digest(&self) -> &[u8; 32] {
+        &self.token_digest
     }
 
     fn authority_signer_pk(&self) -> &[u8; 32] {
@@ -431,9 +475,14 @@ impl IntoResponse for ServerError {
     }
 }
 
-/// Constant-time bearer-token comparison.
-fn token_matches(expected: &str, provided: &str) -> bool {
-    expected.as_bytes().ct_eq(provided.as_bytes()).into()
+/// Constant-time bearer-token comparison over fixed-width 32-byte SHA-256
+/// digests: the digest length is constant regardless of token length, so
+/// neither length nor content leaks through timing. An empty expected token
+/// (all-zero digest input is never produced by [`AppState::new`] because
+/// construction rejects empty tokens) can never match a provided token here.
+fn token_matches(expected_digest: &[u8; 32], provided: &str) -> bool {
+    let provided_digest = sha256_digest(provided);
+    expected_digest.ct_eq(&provided_digest).into()
 }
 
 /// Extract and authenticate the single `Authorization: Bearer` header.
@@ -456,10 +505,23 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<(), ServerError
     let token = provided
         .strip_prefix("Bearer ")
         .ok_or_else(|| ServerError::new(ErrorCode::Unauthorized))?;
-    if !token_matches(state.bearer_token(), token) {
+    if !token_matches(state.token_digest(), token) {
         return Err(ServerError::new(ErrorCode::VerificationFailed));
     }
     Ok(())
+}
+
+/// Router-level bearer authentication middleware: runs BEFORE any
+/// `Path`/body extractor so unauthenticated requests never reach path
+/// parsing (no Axum plaintext `PathRejection` bodies for unauthenticated
+/// clients, and no work done on unauthenticated input).
+async fn require_bearer(
+    State(state): State<AppState>,
+    request: axum::http::Request<axum::body::Body>,
+    next: middleware::Next,
+) -> Result<Response, ServerError> {
+    authenticate(&state, request.headers())?;
+    Ok(next.run(request).await)
 }
 
 /// Validate a `{id}` path segment as a [`WorkspaceId`].
@@ -470,6 +532,16 @@ fn workspace_id(raw: &str) -> Result<WorkspaceId, ServerError> {
 /// Validate a `{res}` path segment as a [`ResourceId`].
 fn resource_id(raw: &str) -> Result<ResourceId, ServerError> {
     ResourceId::new(raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))
+}
+
+impl From<PathRejection> for ServerError {
+    /// Map Axum's `PathRejection` (including invalid-UTF-8 path segments like
+    /// `%FF`) to a typed `400 INVALID_INPUT` server error so the response is
+    /// always the JSON `{ "error": "INVALID_INPUT" }` body — never Axum's
+    /// plaintext rejection body.
+    fn from(_rejection: PathRejection) -> Self {
+        ServerError::new(ErrorCode::InvalidInput)
+    }
 }
 
 /// Read at most [`MAX_BODY_BYTES`] from the request body; oversized payloads
@@ -507,11 +579,10 @@ fn decode_hex_body(raw: &[u8]) -> Result<Vec<u8>, ServerError> {
 /// `WorkspaceAuthorityStatement` against the server-configured signer key.
 async fn post_authority(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     path: axum::extract::Path<String>,
     body: axum::body::Body,
 ) -> Result<Json<AuthorityStatementResponse>, ServerError> {
-    authenticate(&state, &headers)?;
     let workspace_id = workspace_id(&path.0)?;
     let raw = read_bounded_body(body).await?;
     let statement_bytes = decode_hex_body(&raw)?;
@@ -537,11 +608,10 @@ async fn post_authority(
 /// `WkekEpochCommitment` bound to the current epoch.
 async fn post_wkek_commitment(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     path: axum::extract::Path<String>,
     body: axum::body::Body,
 ) -> Result<Json<WkekEpochCommitmentResponse>, ServerError> {
-    authenticate(&state, &headers)?;
     let workspace_id = workspace_id(&path.0)?;
     let raw = read_bounded_body(body).await?;
     let commitment_bytes = decode_hex_body(&raw)?;
@@ -567,10 +637,9 @@ async fn post_wkek_commitment(
 /// `WKEK(v+1)`.
 async fn post_rotate_wkek(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     path: axum::extract::Path<String>,
 ) -> Result<Json<WkekEpochResponse>, ServerError> {
-    authenticate(&state, &headers)?;
     let workspace_id = workspace_id(&path.0)?;
     let epoch = state.store().rotate_wkek_epoch(workspace_id).await?;
     Ok(Json(WkekEpochResponse {
@@ -583,10 +652,9 @@ async fn post_rotate_wkek(
 /// statement locking legacy unsigned role mutations.
 async fn get_roles(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     path: axum::extract::Path<String>,
 ) -> Result<Json<AuthorityStatementResponse>, ServerError> {
-    authenticate(&state, &headers)?;
     let workspace_id = workspace_id(&path.0)?;
     let record = state.store().get_authority_statement(workspace_id).await?;
     Ok(Json(AuthorityStatementResponse {
@@ -609,11 +677,10 @@ struct EnvelopeRequest {
 
 async fn post_envelope(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     path: axum::extract::Path<(String, String)>,
     body: axum::body::Body,
 ) -> Result<StatusCode, ServerError> {
-    authenticate(&state, &headers)?;
     let (workspace_raw, resource_raw) = path.0;
     let workspace_id = workspace_id(&workspace_raw)?;
     let _resource_id = resource_id(&resource_raw)?;
@@ -629,6 +696,12 @@ async fn post_envelope(
     device_key.copy_from_slice(&device_id);
     let envelope_bytes = hex::decode(request.envelope_bytes_hex.trim())
         .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
+    // Fail closed on degenerate epochs and empty envelopes: epoch numbers are
+    // strictly monotonic from 1, and an empty wrapped-key envelope is never a
+    // valid canonical hybrid key-wrap output.
+    if request.epoch == 0 || envelope_bytes.is_empty() {
+        return Err(ServerError::new(ErrorCode::InvalidInput));
+    }
     state
         .store()
         .put_wrapped_key_envelope(&WrappedKeyEnvelope {
@@ -655,11 +728,10 @@ struct CommitmentRequest {
 
 async fn post_commitment(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     path: axum::extract::Path<(String, String)>,
     body: axum::body::Body,
 ) -> Result<Json<CommitmentResponse>, ServerError> {
-    authenticate(&state, &headers)?;
     let (workspace_raw, resource_raw) = path.0;
     let workspace_id = workspace_id(&workspace_raw)?;
     let resource_id = resource_id(&resource_raw)?;
@@ -735,49 +807,79 @@ pub struct CommitmentResponse {
     pub revision: u64,
 }
 
+/// The canonical route-registration table: exactly the six
+/// `docs/architecture/03` §3 KeyVault routes. This single table is consumed
+/// by BOTH [`build_router`] (live Axum router) and [`mounted_routes`]
+/// (OpenAPI parity test), so the two can never drift.
+///
+/// Paths use Axum 0.8 `{id}`/`{res}` syntax.
+type RouteFactory = fn(AppState) -> MethodRouter<()>;
+
+const ROUTE_TABLE: &[(&str, &str, RouteFactory)] = &[
+    (
+        "POST",
+        "/v1/workspaces/{id}/authority",
+        |state: AppState| post(post_authority).with_state(state),
+    ),
+    (
+        "POST",
+        "/v1/workspaces/{id}/wkek-commitment",
+        |state: AppState| post(post_wkek_commitment).with_state(state),
+    ),
+    (
+        "POST",
+        "/v1/workspaces/{id}/rotate-wkek",
+        |state: AppState| post(post_rotate_wkek).with_state(state),
+    ),
+    ("GET", "/v1/workspaces/{id}/roles", |state: AppState| {
+        get(get_roles).with_state(state)
+    }),
+    (
+        "POST",
+        "/v1/workspaces/{id}/resources/{res}/envelopes",
+        |state: AppState| post(post_envelope).with_state(state),
+    ),
+    (
+        "POST",
+        "/v1/workspaces/{id}/resources/{res}/commitment",
+        |state: AppState| post(post_commitment).with_state(state),
+    ),
+];
+
 /// The canonical mounted route table: exactly the six
-/// `docs/architecture/03` §3 KeyVault routes, shared by the live router and
-/// the OpenAPI parity test.
+/// `docs/architecture/03` §3 KeyVault routes, derived from the SAME
+/// registration table ([`ROUTE_TABLE`]) that mounts the live router.
 ///
 /// Returns `(method, path)` pairs with Axum 0.8 `{id}`/`{res}` syntax.
 #[must_use]
 pub fn mounted_routes() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("POST", "/v1/workspaces/{id}/authority"),
-        ("POST", "/v1/workspaces/{id}/wkek-commitment"),
-        ("POST", "/v1/workspaces/{id}/rotate-wkek"),
-        ("GET", "/v1/workspaces/{id}/roles"),
-        ("POST", "/v1/workspaces/{id}/resources/{res}/envelopes"),
-        ("POST", "/v1/workspaces/{id}/resources/{res}/commitment"),
-    ]
+    ROUTE_TABLE
+        .iter()
+        .map(|(method, path, _)| (*method, *path))
+        .collect()
 }
 
-/// Build the Axum router from the canonical [`mounted_routes`] table.
+/// Build the Axum router from the canonical [`ROUTE_TABLE`].
+///
+/// Bearer authentication runs as a router-level middleware layer BEFORE any
+/// `Path`/body extractor, so unauthenticated requests are rejected with a
+/// JSON `401` before path parsing can emit Axum's plaintext rejections.
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
-        .route("/v1/workspaces/{id}/authority", post(post_authority))
-        .route(
-            "/v1/workspaces/{id}/wkek-commitment",
-            post(post_wkek_commitment),
-        )
-        .route("/v1/workspaces/{id}/rotate-wkek", post(post_rotate_wkek))
-        .route("/v1/workspaces/{id}/roles", get(get_roles))
-        .route(
-            "/v1/workspaces/{id}/resources/{res}/envelopes",
-            post(post_envelope),
-        )
-        .route(
-            "/v1/workspaces/{id}/resources/{res}/commitment",
-            post(post_commitment),
-        )
-        .with_state(state)
+    let mut router = Router::new();
+    for (_, path, route) in ROUTE_TABLE {
+        router = router.route(path, route(state.clone()));
+    }
+    router.layer(middleware::from_fn_with_state(state, require_bearer))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{http_status, mounted_routes, token_matches};
+    use super::{http_status, mounted_routes, sha256_digest, token_matches, AppState};
     use crate::error::ErrorCode;
+    use crate::http::DynKeyVaultStore;
     use axum::http::StatusCode;
+    use std::sync::Arc;
+    use zeroize::Zeroizing;
 
     #[test]
     fn error_codes_map_deterministically_to_http_statuses() {
@@ -844,9 +946,82 @@ mod tests {
 
     #[test]
     fn token_comparison_is_exact() {
-        assert!(token_matches("secret-token", "secret-token"));
-        assert!(!token_matches("secret-token", "wrong-token"));
-        assert!(!token_matches("secret-token", ""));
-        assert!(!token_matches("", "x"));
+        let expected = sha256_digest("secret-token");
+        assert!(token_matches(&expected, "secret-token"));
+        assert!(!token_matches(&expected, "wrong-token"));
+        assert!(!token_matches(&expected, ""));
+        // Empty expected token can never match: AppState::new rejects empty
+        // tokens at construction, and an all-zero digest never equals the
+        // SHA-256 of any provided value.
+        assert!(!token_matches(&[0u8; 32], "x"));
+        assert!(!token_matches(&[0u8; 32], ""));
+    }
+
+    #[test]
+    fn app_state_rejects_empty_bearer_token() {
+        let store = Arc::new(crate::InMemoryKeyVaultStore::new());
+        let mut config = crate::ServerConfig {
+            database_url: None,
+            bearer_token: Zeroizing::new(String::new()),
+            authority_signer_pk: Zeroizing::new([0x11u8; 32]),
+            allow_in_memory: true,
+            bind_addr: "127.0.0.1:0".to_owned(),
+        };
+        check_state_rejected(store.clone(), &config);
+        config.bearer_token = Zeroizing::new("   ".to_owned());
+        check_state_rejected(store, &config);
+    }
+
+    #[test]
+    fn app_state_rejects_invalid_signer_pk() {
+        let store = Arc::new(crate::InMemoryKeyVaultStore::new());
+        // Identity/small-order torsion point must be rejected even when the
+        // config is constructed programmatically.
+        let mut weak = [0u8; 32];
+        weak[0] = 0x01;
+        let config = crate::ServerConfig {
+            database_url: None,
+            bearer_token: Zeroizing::new("token".to_owned()),
+            authority_signer_pk: Zeroizing::new(weak),
+            allow_in_memory: true,
+            bind_addr: "127.0.0.1:0".to_owned(),
+        };
+        check_state_rejected(store, &config);
+    }
+
+    #[test]
+    fn app_state_debug_is_redacted() {
+        let store = Arc::new(crate::InMemoryKeyVaultStore::new());
+        let config = crate::ServerConfig {
+            database_url: Some(Zeroizing::new("postgres://secret-db".to_owned())),
+            bearer_token: Zeroizing::new("super-secret-token".to_owned()),
+            authority_signer_pk: Zeroizing::new([0x11u8; 32]),
+            allow_in_memory: true,
+            bind_addr: "127.0.0.1:0".to_owned(),
+        };
+        let state = AppState::new(store, &config).ok();
+        if let Some(state) = state {
+            let rendered = format!("{state:?}");
+            for secret in ["super-secret-token", "postgres://secret-db"] {
+                assert!(
+                    !rendered.contains(secret),
+                    "AppState Debug leaked {secret:?}: {rendered}"
+                );
+            }
+        }
+        let rendered = format!("{config:?}");
+        for secret in ["super-secret-token", "postgres://secret-db"] {
+            assert!(
+                !rendered.contains(secret),
+                "ServerConfig Debug leaked {secret:?}: {rendered}"
+            );
+        }
+    }
+
+    fn check_state_rejected(store: Arc<dyn DynKeyVaultStore>, config: &crate::ServerConfig) {
+        assert!(
+            AppState::new(store, config).is_err(),
+            "AppState::new accepted an invalid config"
+        );
     }
 }

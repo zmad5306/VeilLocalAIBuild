@@ -17,6 +17,8 @@
 //! No error produced here ever carries a secret value, connection string, or
 //! file path — only stable typed [`crate::error::ErrorCode`] values.
 
+use std::fmt;
+
 use zeroize::Zeroizing;
 
 use crate::error::{ErrorCode, Result, ServerError};
@@ -44,13 +46,15 @@ pub fn validate_secret(raw: &str) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(raw.to_owned()))
 }
 
-/// Validate a hex-encoded 32-byte authority signer public key: reject
-/// malformed hex, wrong lengths, and all-zero keys fail-closed.
+/// Validate a hex-encoded 32-byte authority signer public key fail-closed:
+/// reject malformed hex, wrong lengths, non-canonical Ed25519 curve points
+/// (including the identity/small-order torsion point `[0x01, 0, ...]`), and
+/// weak keys flagged by `ed25519_dalek::VerifyingKey::is_weak`.
 ///
 /// # Errors
 ///
-/// Returns [`ErrorCode::InvalidInput`] for malformed hex, wrong length, or
-/// all-zero key material.
+/// Returns [`ErrorCode::InvalidInput`] for malformed hex, wrong length,
+/// invalid curve points, or weak/small-order key material.
 pub fn validate_signer_pk(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
     let bytes = hex::decode(raw.trim()).map_err(|_| config_invalid())?;
     if bytes.len() != 32 {
@@ -58,8 +62,12 @@ pub fn validate_signer_pk(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
     }
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes);
-    if key == [0u8; 32] {
-        // All-zero signer keys are degenerate and must never run in production.
+    // Fail closed unless the bytes decode to a valid, non-weak Ed25519
+    // verifying key (rejects the identity point, small-order torsion points,
+    // and any non-canonical encoding).
+    let verifying_key =
+        ed25519_dalek::VerifyingKey::from_bytes(&key).map_err(|_| config_invalid())?;
+    if verifying_key.is_weak() {
         return Err(config_invalid());
     }
     Ok(Zeroizing::new(key))
@@ -81,6 +89,10 @@ pub fn validate_in_memory_opt_in(requested: bool) -> Result<()> {
 }
 
 /// Validated, fail-closed server configuration.
+///
+/// `Debug` is implemented manually and renders `[REDACTED]` for every secret
+/// value (`bearer_token`, `database_url`, `authority_signer_pk`) so a
+/// `{cfg:?}` in logs can never leak secrets.
 #[derive(Clone)]
 pub struct ServerConfig {
     /// PostgreSQL connection string (zeroized); `None` only when the explicit
@@ -95,6 +107,22 @@ pub struct ServerConfig {
     pub allow_in_memory: bool,
     /// Listen address for the Axum server.
     pub bind_addr: String,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Redacted Debug: secret values are NEVER rendered.
+        f.debug_struct("ServerConfig")
+            .field(
+                "database_url",
+                &self.database_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("bearer_token", &"[REDACTED]")
+            .field("authority_signer_pk", &"[REDACTED]")
+            .field("allow_in_memory", &self.allow_in_memory)
+            .field("bind_addr", &self.bind_addr)
+            .finish()
+    }
 }
 
 impl ServerConfig {
@@ -119,7 +147,10 @@ impl ServerConfig {
                 let raw = Zeroizing::new(raw);
                 Some(validate_secret(&raw)?)
             }
-            Err(_) => None,
+            // Fail closed on non-UTF-8 values: never silently fall back to
+            // `None` (which could enable the in-memory backend by accident).
+            Err(std::env::VarError::NotUnicode(_)) => return Err(config_invalid()),
+            Err(std::env::VarError::NotPresent) => None,
         };
         let allow_in_memory = std::env::var("VEIL_ALLOW_IN_MEMORY")
             .map(|raw| raw.eq_ignore_ascii_case("true"))
@@ -172,6 +203,19 @@ mod tests {
         }
         // A valid non-zero key is accepted.
         assert!(validate_signer_pk(&"11".repeat(32)).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_curve_point_and_weak_signer_keys() {
+        // Identity point [0x01, 0, ...] and other small-order/torsion points
+        // must be rejected as weak keys even though they are valid hex.
+        let mut identity = [0u8; 32];
+        identity[0] = 0x01;
+        assert!(validate_signer_pk(&hex::encode(identity)).is_err());
+        // A real Ed25519 signing key's public key is accepted.
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let pk = signing_key.verifying_key();
+        assert!(validate_signer_pk(&hex::encode(pk.to_bytes())).is_ok());
     }
 
     #[test]

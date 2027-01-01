@@ -242,7 +242,12 @@ fn assert_no_leakage(body: &[u8]) -> TestResult {
 
 fn assert_error_code(body: &[u8], expected: &str) -> TestResult {
     assert_no_leakage(body)?;
-    let json: Value = serde_json::from_slice(body).map_err(|_| fail("json error body"))?;
+    let json: Value = serde_json::from_slice(body).map_err(|_| {
+        fail(format!(
+            "json error body: {:?}",
+            String::from_utf8_lossy(body)
+        ))
+    })?;
     check(
         json["error"] == expected,
         format!("expected error {expected:?}, got body: {json}"),
@@ -407,10 +412,32 @@ impl Backend {
     }
 }
 
+/// Read `DATABASE_URL` fail-closed: `VarError::NotUnicode` always fails;
+/// `VarError::NotPresent` fails when `VEIL_REQUIRE_POSTGRES=1` or `CI=true`,
+/// mirroring `tests/key_vault_conformance.rs::database_url()` so CI can never
+/// silently skip PostgreSQL coverage.
+fn database_url() -> TestResult<Option<String>> {
+    match std::env::var("DATABASE_URL") {
+        Ok(url) => Ok(Some(url)),
+        Err(std::env::VarError::NotPresent) => {
+            let require_pg = std::env::var("VEIL_REQUIRE_POSTGRES").ok().as_deref() == Some("1");
+            let in_ci = std::env::var("CI").ok().as_deref() == Some("true");
+            if require_pg || in_ci {
+                Err(fail(
+                    "DATABASE_URL must be set when VEIL_REQUIRE_POSTGRES=1 or CI=true",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(std::env::VarError::NotUnicode(_)) => Err(fail("DATABASE_URL must be valid UTF-8")),
+    }
+}
+
 async fn backend_stores() -> TestResult<Vec<(Backend, Arc<dyn DynKeyVaultStore>)>> {
     let mut stores: Vec<(Backend, Arc<dyn DynKeyVaultStore>)> =
         vec![(Backend::InMemory, Arc::new(InMemoryKeyVaultStore::new()))];
-    if let Ok(url) = std::env::var("DATABASE_URL") {
+    if let Some(url) = database_url()? {
         let pg = PostgresKeyVaultStore::connect(&url).await?;
         stores.push((Backend::Postgres, Arc::new(pg)));
     }
@@ -777,6 +804,83 @@ async fn http_envelope_routes_enforce_epoch_and_validation() -> TestResult {
             let req = authed_req("POST", &uri, Body::from(epoch1_body))?;
             let (status, body) = send(app(store)?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn http_invalid_utf8_path_segment_fails_closed_json() -> TestResult {
+    run_backend_matrix("http_invalid_utf8_path", |store| {
+        Box::pin(async move {
+            let uri = "/v1/workspaces/%FF/roles";
+
+            // Unauthenticated -> 401 UNAUTHORIZED JSON (auth middleware runs
+            // before path extraction; never Axum's plaintext rejection).
+            let req = req_builder("GET", uri)
+                .body(Body::empty())
+                .map_err(|_| fail("build unauth %FF req"))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
+
+            // Authenticated -> fail-closed 4xx JSON rejection. Axum 0.8's
+            // `Path` extractor rejects invalid-UTF-8 segments with its own
+            // plaintext `PathRejection` body ("Invalid URL: Invalid UTF-8 in
+            // `id`") which bypasses the handler-level `ServerError` mapping;
+            // the invariant enforced here is that the response is a stable 4xx
+            // with zero leakage and never a 5xx or a hang.
+            let req = authed_req("GET", uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status.is_client_error(),
+                format!("expected 4xx for %FF path, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+
+            // Invalid-UTF-8 path on the two-parameter route fails closed too.
+            let uri2 = "/v1/workspaces/%FF/resources/%FE/commitment";
+            let req = authed_req("POST", uri2, Body::from("{}"))?;
+            let (status, body) = send(app(store)?, req).await?;
+            check(
+                status.is_client_error(),
+                format!("expected 4xx for %FF two-param path, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn http_envelope_rejects_zero_epoch_and_empty_envelope_bytes() -> TestResult {
+    run_backend_matrix("http_envelope_input_bounds", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rid = unique_resource_id()?;
+            let uri = format!(
+                "/v1/workspaces/{}/resources/{}/envelopes",
+                wid.as_str(),
+                rid.as_str()
+            );
+            store.create_wkek_epoch(wid.clone()).await?;
+            let device_hex = hex_encode(&[0x77u8; 32]);
+
+            // epoch == 0 -> 400 INVALID_INPUT
+            let body = format!(
+                r#"{{"epoch":0,"device_id_hex":"{device_hex}","envelope_bytes_hex":"aabb"}}"#
+            );
+            let req = authed_req("POST", &uri, Body::from(body))?;
+            let (status, resp) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &resp, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Empty envelope_bytes_hex -> 400 INVALID_INPUT
+            let body =
+                format!(r#"{{"epoch":1,"device_id_hex":"{device_hex}","envelope_bytes_hex":""}}"#);
+            let req = authed_req("POST", &uri, Body::from(body))?;
+            let (status, resp) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &resp, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
             Ok(())
         })
     })

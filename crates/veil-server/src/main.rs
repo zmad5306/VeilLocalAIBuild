@@ -30,6 +30,11 @@ async fn main() -> std::process::ExitCode {
 
 async fn run() -> veil_server::error::Result<()> {
     let config = ServerConfig::from_env()?;
+    // Extract only the non-secret listen address; the config (which owns the
+    // bearer token, connection string, and signer key) is dropped immediately
+    // after the store/state are constructed so no secret value survives across
+    // `TcpListener::bind` / `axum::serve`.
+    let bind_addr = config.bind_addr.clone();
     let state = if let Some(database_url) = config.database_url.as_deref() {
         let store = PostgresKeyVaultStore::connect(database_url).await?;
         AppState::new(Arc::new(store), &config)?
@@ -42,8 +47,9 @@ async fn run() -> veil_server::error::Result<()> {
             veil_server::error::ErrorCode::InvalidInput,
         ));
     };
+    drop(config);
     let app = build_router(state);
-    let listener = tokio::net::TcpListener::bind(config.bind_addr.as_str())
+    let listener = tokio::net::TcpListener::bind(bind_addr.as_str())
         .await
         .map_err(|_| {
             veil_server::error::ServerError::new(veil_server::error::ErrorCode::Internal)
