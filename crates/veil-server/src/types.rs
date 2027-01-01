@@ -111,17 +111,44 @@ pub struct AuthorityStatementRecord {
     pub raw_bytes: Vec<u8>,
 }
 
-/// A persisted `WkekEpochCommitment` row bound to a workspace WKEK epoch.
-///
-/// `raw_bytes` holds the exact canonical signed-statement bytes that verified
-/// successfully under strict Ed25519; both backends only ever persist bytes
-/// that passed the shared strict verifier in [`crate::verify`].
+/// A `WkekEpochCommitment` row bound to a workspace WKEK epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WkekEpochCommitmentRecord {
     /// Workspace the commitment governs.
     pub workspace_id: WorkspaceId,
     /// Exact canonical signed-statement bytes (verified strict Ed25519).
     pub raw_bytes: Vec<u8>,
+}
+
+/// A mandatory WKEK rotation payload: the signed `WkekEpochCommitment` for
+/// `WKEK(v+1)` plus the non-empty set of unique-device wrapped key envelopes
+/// for every verified surviving device.
+///
+/// Rotation is NEVER unconditional: the store contract requires this payload so
+/// a rotation atomically retires epoch `v` (`STALE`), activates epoch `v+1`,
+/// persists the verified commitment, and stores every envelope in ONE critical
+/// section. Both backends strictly Ed25519-verify `commitment_raw_bytes`
+/// against the workspace authority signer key BEFORE any lock is acquired.
+#[derive(Debug, Clone)]
+pub struct WkekEpochRotation {
+    /// Workspace whose WKEK rotates to `WKEK(v+1)`.
+    pub workspace_id: WorkspaceId,
+    /// Exact canonical signed `WkekEpochCommitment` bytes (verified strict
+    /// Ed25519 against the workspace authority signer key). Its decoded
+    /// `wk_version` must equal `current_epoch + 1` and its `workspace_id`
+    /// must bind to `workspace_id`.
+    pub commitment_raw_bytes: Vec<u8>,
+    /// The server-configured authority signer public key (32 bytes) the
+    /// commitment MUST verify against. Both backends run the strict Ed25519
+    /// verification BEFORE acquiring any lock/transaction, mirroring
+    /// `KeyVaultStore::put_authority_statement`'s explicit `expected_signer_pk`
+    /// contract — the store never trusts a caller-supplied key implicitly.
+    pub expected_signer_pk: [u8; 32],
+    /// WKEK(`v+1`) wrapped key envelopes — one per verified surviving device.
+    /// Must be non-empty with unique `device_id`s, every envelope bound to
+    /// `workspace_id` and epoch `current_epoch + 1`, with non-empty
+    /// `envelope_bytes`.
+    pub envelopes: Vec<WrappedKeyEnvelope>,
 }
 
 #[cfg(test)]

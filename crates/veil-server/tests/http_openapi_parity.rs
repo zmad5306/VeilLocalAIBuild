@@ -26,11 +26,11 @@ use veil_crypto::signing::{
     SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement, WorkspaceMember,
     WorkspaceRole,
 };
-use veil_server::error::ServerError;
+use veil_server::error::{ErrorCode, ServerError};
 use veil_server::http::{build_router, mounted_routes, AppState, DynKeyVaultStore, MAX_BODY_BYTES};
 use veil_server::types::{
     AuthorityStatementRecord, BlobFreshnessCommitmentInput, OpaqueResource,
-    WkekEpochCommitmentRecord, WrappedKeyEnvelope,
+    WkekEpochCommitmentRecord, WkekEpochRotation, WrappedKeyEnvelope,
 };
 use veil_server::{InMemoryKeyVaultStore, PostgresKeyVaultStore, ServerConfig};
 use zeroize::Zeroizing;
@@ -168,6 +168,52 @@ fn malleable_high_s_authority_bytes(workspace: &str, seq: u64) -> TestResult<Vec
     let _: SignedStatement<WorkspaceAuthorityStatement> =
         SignedStatement::decode(&malleable).map_err(|_| fail("malleable framing decode"))?;
     Ok(malleable)
+}
+
+/// Build a mandatory, fully-bound [`WkekEpochRotation`] payload for a valid
+/// rotation of `workspace` from `current_epoch` to `current_epoch + 1`: a
+/// strict-Ed25519-signed `WkekEpochCommitment` whose decoded `wk_version`
+/// equals `current_epoch + 1`, plus `device_count` unique-device WKEK(v+1)
+/// wrapped key envelopes.
+fn rotation_payload(
+    workspace: &WorkspaceId,
+    current_epoch: u64,
+    device_count: usize,
+) -> TestResult<WkekEpochRotation> {
+    let next_epoch = current_epoch + 1;
+    let commitment_raw_bytes = signed_wkek_commitment_bytes(workspace.as_str(), next_epoch)?;
+    let envelopes = (0..device_count as u8)
+        .map(|i| WrappedKeyEnvelope {
+            workspace_id: workspace.clone(),
+            epoch: next_epoch,
+            device_id: [i.wrapping_add(1); 32],
+            envelope_bytes: vec![i.wrapping_add(1); 8],
+        })
+        .collect();
+    Ok(WkekEpochRotation {
+        workspace_id: workspace.clone(),
+        commitment_raw_bytes,
+        expected_signer_pk: signer_pk(),
+        envelopes,
+    })
+}
+
+fn rotate_json_body(commitment_bytes: &[u8], envelopes: &[(u64, [u8; 32], &[u8])]) -> String {
+    let items: Vec<String> = envelopes
+        .iter()
+        .map(|(epoch, device_id, bytes)| {
+            format!(
+                r#"{{"epoch":{epoch},"device_id_hex":"{}","envelope_bytes_hex":"{}"}}"#,
+                hex_encode(device_id),
+                hex_encode(bytes),
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"commitment_hex":"{}","envelopes":[{}]}}"#,
+        hex_encode(commitment_bytes),
+        items.join(",")
+    )
 }
 
 fn signed_wkek_commitment_bytes(workspace: &str, wk_version: u64) -> TestResult<Vec<u8>> {
@@ -326,21 +372,77 @@ fn openapi_document_declares_bearer_security_scheme_and_error_codes() -> TestRes
     let codes = doc["components"]["schemas"]["ErrorBody"]["properties"]["error"]["enum"]
         .as_array()
         .ok_or_else(|| fail("missing ErrorBody error enum"))?;
-    for required in [
-        "COMMITMENT_CONFLICT",
-        "BLOB_COMMITMENT_REQUIRED",
-        "WKEK_EPOCH_STALE",
-        "SIGNED_AUTHORITY_REQUIRED",
-        "INVALID_INPUT",
-        "NOT_FOUND",
-        "UNAUTHORIZED",
-        "VERIFICATION_FAILED",
-        "UNAVAILABLE",
-    ] {
+
+    // Every ErrorCode enum entry (via its canonical `as_str()` wire code) must
+    // be declared in the OpenAPI ErrorBody enum — exactly, in both directions.
+    let all_codes = [
+        ErrorCode::Conflict,
+        ErrorCode::CommitmentConflict,
+        ErrorCode::SerializationFailure,
+        ErrorCode::DeadlockDetected,
+        ErrorCode::ForeignKeyViolation,
+        ErrorCode::Unavailable,
+        ErrorCode::WkekEpochStale,
+        ErrorCode::SignedAuthorityRequired,
+        ErrorCode::NotFound,
+        ErrorCode::BlobCommitmentRequired,
+        ErrorCode::Unauthorized,
+        ErrorCode::VerificationFailed,
+        ErrorCode::InvalidInput,
+        ErrorCode::Internal,
+    ];
+    check(
+        all_codes.len() == 14,
+        "expected exactly 14 ErrorCode enum entries",
+    )?;
+    for code in all_codes {
+        let required = code.as_str();
         check(
             codes.iter().any(|v| v == required),
             format!("OpenAPI ErrorBody enum missing {required}"),
         )?;
+    }
+    check(
+        codes.len() == all_codes.len(),
+        format!(
+            "OpenAPI ErrorBody enum has {} entries, expected exactly {}",
+            codes.len(),
+            all_codes.len()
+        ),
+    )?;
+
+    // Every operation declares 400/401/403 responses; authority,
+    // wkek-commitment, envelopes, and commitment additionally declare 409.
+    let paths = doc["paths"]
+        .as_object()
+        .ok_or_else(|| fail("openapi paths object"))?;
+    for (path, ops) in paths {
+        let ops_obj = ops
+            .as_object()
+            .ok_or_else(|| fail("openapi path methods object"))?;
+        for (method, op) in ops_obj {
+            let responses = op["responses"]
+                .as_object()
+                .ok_or_else(|| fail(format!("openapi responses for {method} {path}")))?;
+            for status in ["400", "401", "403"] {
+                check(
+                    responses.contains_key(status),
+                    format!("openapi {method} {path} missing {status} response"),
+                )?;
+            }
+            let needs_conflict = path.contains("/authority")
+                || path.contains("/wkek-commitment")
+                || path.contains("/rotate-wkek")
+                || (path.contains("/roles") && method.eq_ignore_ascii_case("put"))
+                || path.contains("/envelopes")
+                || path.contains("/commitment");
+            if needs_conflict {
+                check(
+                    responses.contains_key("409"),
+                    format!("openapi {method} {path} missing 409 response"),
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -597,6 +699,12 @@ async fn http_authority_statement_verification_and_monotonicity() -> TestResult 
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
+            // Pre-authority PUT /roles -> 404 NOT_FOUND (legacy unsigned
+            // mutation surface unavailable before authority bootstrap).
+            let req = authed_req("PUT", &roles_uri, Body::from("{}"))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+
             // Valid statement persists and round-trips through GET /roles
             let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&valid)))?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
@@ -624,6 +732,17 @@ async fn http_authority_statement_verification_and_monotonicity() -> TestResult 
                 "roles body mismatch",
             )?;
 
+            // Post-authority PUT /roles -> 409 SIGNED_AUTHORITY_REQUIRED
+            // (legacy unsigned role mutations are permanently locked).
+            let req = authed_req("PUT", &roles_uri, Body::from("{}"))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(
+                status,
+                &body,
+                StatusCode::CONFLICT,
+                "SIGNED_AUTHORITY_REQUIRED",
+            )?;
+
             // Duplicate authority sequence -> 409 CONFLICT
             let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&valid)))?;
             let (status, body) = send(app(store)?, req).await?;
@@ -642,13 +761,40 @@ async fn http_wkek_commitment_and_rotate_routes() -> TestResult {
             let rotate_uri = format!("/v1/workspaces/{}/rotate-wkek", wid.as_str());
             let commit_uri = format!("/v1/workspaces/{}/wkek-commitment", wid.as_str());
 
-            // Unknown workspace rotation -> 404 NOT_FOUND
+            // Empty rotation body -> 400 INVALID_INPUT (no unconditional rotate).
             let req = authed_req("POST", &rotate_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Unknown workspace with valid rotation payload -> 404 NOT_FOUND
+            let raw2 = signed_wkek_commitment_bytes(wid.as_str(), 2)?;
+            let dev1 = [0x11u8; 32];
+            let valid_rotate_body =
+                rotate_json_body(&raw2, &[(2, dev1, &[0xde, 0xad, 0xbe, 0xef])]);
+            let req = authed_req("POST", &rotate_uri, Body::from(valid_rotate_body.clone()))?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
 
             // Seed epoch 1 (ACTIVE)
             store.create_wkek_epoch(wid.clone()).await?;
+
+            // Empty envelopes list -> 400 INVALID_INPUT
+            let empty_envs_body = rotate_json_body(&raw2, &[]);
+            let req = authed_req("POST", &rotate_uri, Body::from(empty_envs_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Duplicate device_id -> 400 INVALID_INPUT
+            let dup_dev_body = rotate_json_body(&raw2, &[(2, dev1, &[0x01]), (2, dev1, &[0x02])]);
+            let req = authed_req("POST", &rotate_uri, Body::from(dup_dev_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // Forged commitment in rotation -> 403 VERIFICATION_FAILED
+            let forged_rotate_body = rotate_json_body(&[0xbb; 64], &[(2, dev1, &[0x01])]);
+            let req = authed_req("POST", &rotate_uri, Body::from(forged_rotate_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Forged wkek-commitment -> 403 VERIFICATION_FAILED
             let req = authed_req("POST", &commit_uri, Body::from(hex_encode(&[0xaa; 64])))?;
@@ -677,14 +823,28 @@ async fn http_wkek_commitment_and_rotate_routes() -> TestResult {
 
             // Mark stale -> wkek-commitment fails with 409 WKEK_EPOCH_STALE
             store.mark_wkek_epoch_stale(wid.clone()).await?;
-            let raw2 = signed_wkek_commitment_bytes(wid.as_str(), 2)?;
             let req = authed_req("POST", &commit_uri, Body::from(hex_encode(&raw2)))?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
 
-            // Recovery rotation from STALE -> 200 epoch 2 ACTIVE
-            let req = authed_req("POST", &rotate_uri, Body::empty())?;
-            let (status, body) = send(app(store)?, req).await?;
+            // Recovery rotation with wrong envelope epoch -> 400 INVALID_INPUT
+            // and epoch remains STALE at 1.
+            let wrong_epoch_env_body =
+                rotate_json_body(&raw2, &[(1, dev1, &[0xde, 0xad, 0xbe, 0xef])]);
+            let req = authed_req("POST", &rotate_uri, Body::from(wrong_epoch_env_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+            let still_stale = store.get_wkek_epoch(wid.clone()).await?;
+            check(
+                still_stale.epoch == 1
+                    && still_stale.status == veil_server::types::WkekEpochStatus::Stale,
+                "rejected rotation must not advance epoch",
+            )?;
+
+            // Recovery rotation from STALE with valid commitment + envelope ->
+            // 200 epoch 2 ACTIVE, atomically persists commitment and envelope.
+            let req = authed_req("POST", &rotate_uri, Body::from(valid_rotate_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200, got {status}"),
@@ -693,6 +853,18 @@ async fn http_wkek_commitment_and_rotate_routes() -> TestResult {
             let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
             check(json["epoch"] == 2, "expected epoch 2")?;
             check(json["status"] == "ACTIVE", "expected ACTIVE status")?;
+            let persisted_env = store
+                .get_wrapped_key_envelope(wid.clone(), 2, &dev1)
+                .await?;
+            check(
+                persisted_env.envelope_bytes == vec![0xde, 0xad, 0xbe, 0xef],
+                "rotation must atomically persist the WKEK(v+1) envelope",
+            )?;
+            let persisted_commitments = store.get_wkek_epoch_commitments(wid).await?;
+            check(
+                persisted_commitments.len() == 2 && persisted_commitments[1].raw_bytes == raw2,
+                "rotation must atomically persist the signed WkekEpochCommitment",
+            )?;
             Ok(())
         })
     })
@@ -719,6 +891,15 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             let payload2 = format!(
                 r#"{{"expected_revision":0,"prev_blob_sha256_hex":"{zero_hex}","new_blob_sha256_hex":"{sha2_hex}"}}"#
             );
+            // Valid chain continuation: revision 2 must chain from revision 1's
+            // new_blob_sha256_hex (prev_blob_sha256 chaining enforcement).
+            let payload3 = format!(
+                r#"{{"expected_revision":1,"prev_blob_sha256_hex":"{sha1_hex}","new_blob_sha256_hex":"{sha2_hex}"}}"#
+            );
+            // Broken chain: revision 2 claiming a mismatched prev hash.
+            let payload_broken_chain = format!(
+                r#"{{"expected_revision":1,"prev_blob_sha256_hex":"{zero_hex}","new_blob_sha256_hex":"{sha2_hex}"}}"#
+            );
 
             // Seed epoch + initial resource row
             store.create_wkek_epoch(wid.clone()).await?;
@@ -738,14 +919,14 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             store
                 .put_resource(&OpaqueResource {
                     workspace_id: wid.clone(),
-                    resource_id: rid,
+                    resource_id: rid.clone(),
                     head_blob_sha256: None,
                     revision: 0,
                 })
                 .await?;
 
             // First write wins: 0 -> 1
-            let req = authed_req("POST", &uri, Body::from(payload1))?;
+            let req = authed_req("POST", &uri, Body::from(payload1.clone()))?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             check(status == StatusCode::OK, format!("expected 200, got {status}"))?;
             assert_no_leakage(&body)?;
@@ -757,11 +938,155 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
 
+            // Revision 1 must chain from [0; 32]: a non-zero prev_blob_sha256_hex
+            // on a fresh resource fails closed with 409 COMMITMENT_CONFLICT.
+            let fresh_rid = unique_resource_id()?;
+            store
+                .put_resource(&OpaqueResource {
+                    workspace_id: wid.clone(),
+                    resource_id: fresh_rid.clone(),
+                    head_blob_sha256: None,
+                    revision: 0,
+                })
+                .await?;
+            let fresh_uri = format!(
+                "/v1/workspaces/{}/resources/{}/commitment",
+                wid.as_str(),
+                fresh_rid.as_str()
+            );
+            let payload_nonzero_prev = format!(
+                r#"{{"expected_revision":0,"prev_blob_sha256_hex":"{sha1_hex}","new_blob_sha256_hex":"{sha2_hex}"}}"#
+            );
+            let req = authed_req("POST", &fresh_uri, Body::from(payload_nonzero_prev))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
+
+            // Mismatched prev_blob_sha256_hex WHILE STILL at revision 1 ->
+            // 409 COMMITMENT_CONFLICT (exercises hash chaining, not revision
+            // mismatch).
+            let req = authed_req("POST", &uri, Body::from(payload_broken_chain.clone()))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
+
+            // Valid chain: revision 1 -> 2 succeeds when revision 2 passes
+            // revision 1's new_blob_sha256_hex as prev_blob_sha256_hex.
+            let req = authed_req("POST", &uri, Body::from(payload3.clone()))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for valid chain rev 2, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["revision"] == 2, "expected revision 2")?;
+
+            // One-way commitment ratchet: re-registering an already-committed
+            // resource fails closed with 409 BLOB_COMMITMENT_REQUIRED.
+            let ratchet = store
+                .put_resource(&OpaqueResource {
+                    workspace_id: wid.clone(),
+                    resource_id: rid,
+                    head_blob_sha256: None,
+                    revision: 0,
+                })
+                .await;
+            check(
+                ratchet.err().map(ServerError::code) == Some(ErrorCode::BlobCommitmentRequired),
+                "re-registering a committed resource must fail with BLOB_COMMITMENT_REQUIRED",
+            )?;
+
+            // Regression attempt: expected_revision below the current revision
+            // fails closed with 409 COMMITMENT_CONFLICT (one-way ratchet).
+            let req = authed_req("POST", &uri, Body::from(payload1))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
+            let req = authed_req("POST", &uri, Body::from(payload3))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
+
             // Mark WKEK epoch stale -> 409 WKEK_EPOCH_STALE
             store.mark_wkek_epoch_stale(wid).await?;
-            let req = authed_req("POST", &uri, Body::from(payload2))?;
+            let req = authed_req("POST", &fresh_uri, Body::from(payload2))?;
             let (status, body) = send(app(store)?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn http_concurrent_commitment_cas_contention_single_winner() -> TestResult {
+    run_backend_matrix("http_concurrent_cas", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rid = unique_resource_id()?;
+            let uri = format!(
+                "/v1/workspaces/{}/resources/{}/commitment",
+                wid.as_str(),
+                rid.as_str()
+            );
+            store.create_wkek_epoch(wid.clone()).await?;
+            store
+                .put_resource(&OpaqueResource {
+                    workspace_id: wid.clone(),
+                    resource_id: rid.clone(),
+                    head_blob_sha256: None,
+                    revision: 0,
+                })
+                .await?;
+
+            // 8 concurrent CAS writers all targeting expected_revision: 0.
+            const WRITERS: usize = 8;
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..WRITERS {
+                let router = app(Arc::clone(&store))?;
+                let uri = uri.clone();
+                let zero_hex = hex_encode(&[0u8; 32]);
+                let candidate_sha = [u8::try_from(i + 1).unwrap_or(1); 32];
+                let new_hex = hex_encode(&candidate_sha);
+                set.spawn(async move {
+                    let body = format!(
+                        r#"{{"expected_revision":0,"prev_blob_sha256_hex":"{zero_hex}","new_blob_sha256_hex":"{new_hex}"}}"#
+                    );
+                    let req = authed_req("POST", &uri, Body::from(body))?;
+                    let (status, body) = send(router, req).await?;
+                    Ok::<_, TestFailure>((candidate_sha, status, body))
+                });
+            }
+
+            let mut winners = 0usize;
+            let mut winning_sha: Option<[u8; 32]> = None;
+            while let Some(joined) = set.join_next().await {
+                let (candidate_sha, status, body) =
+                    joined.map_err(|_| fail("concurrent CAS task panicked"))??;
+                assert_no_leakage(&body)?;
+                if status == StatusCode::OK {
+                    winners += 1;
+                    winning_sha = Some(candidate_sha);
+                    let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+                    check(
+                        json["revision"] == 1,
+                        format!("winner must observe revision 1, got {json}"),
+                    )?;
+                } else {
+                    assert_status_and_error(
+                        status,
+                        &body,
+                        StatusCode::CONFLICT,
+                        "COMMITMENT_CONFLICT",
+                    )?;
+                }
+            }
+            check(
+                winners == 1,
+                format!("expected exactly 1 CAS winner, got {winners}"),
+            )?;
+            let persisted = store.get_resource(wid, rid).await?;
+            check(
+                persisted.revision == 1 && persisted.head_blob_sha256 == winning_sha,
+                "read-back after CAS contention must match the single winner's revision and hash",
+            )?;
             Ok(())
         })
     })
@@ -800,7 +1125,9 @@ async fn http_envelope_routes_enforce_epoch_and_validation() -> TestResult {
             )?;
 
             // Rotate to epoch 2 -> epoch 1 envelope is superseded (409 WKEK_EPOCH_STALE)
-            store.rotate_wkek_epoch(wid).await?;
+            store
+                .rotate_wkek_epoch(&rotation_payload(&wid, 1, 1)?)
+                .await?;
             let req = authed_req("POST", &uri, Body::from(epoch1_body))?;
             let (status, body) = send(app(store)?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
@@ -964,7 +1291,9 @@ async fn backend_matrix_wkek_epoch_rotation() -> TestResult {
             let wid = unique_workspace_id()?;
             let epoch = store.create_wkek_epoch(wid.clone()).await?;
             check(epoch.epoch == 1, "expected initial epoch 1")?;
-            let rotated = store.rotate_wkek_epoch(wid.clone()).await?;
+            let rotated = store
+                .rotate_wkek_epoch(&rotation_payload(&wid, 1, 1)?)
+                .await?;
             check(rotated.epoch == 2, "expected rotated epoch 2")?;
             let current = store.get_wkek_epoch(wid).await?;
             check(current.epoch == 2, "expected current epoch 2")?;

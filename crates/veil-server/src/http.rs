@@ -26,7 +26,7 @@ use axum::extract::rejection::PathRejection;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, MethodRouter};
+use axum::routing::{get, post, put, MethodRouter};
 use axum::{middleware, Json, Router};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -37,7 +37,7 @@ use crate::error::{ErrorCode, ServerError};
 use crate::store::KeyVaultStore;
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WrappedKeyEnvelope,
+    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WrappedKeyEnvelope,
 };
 
 /// Hard cap on a single request body (bytes). Oversized payloads are rejected
@@ -94,10 +94,11 @@ pub trait DynKeyVaultStore: Send + Sync + 'static {
         Box<dyn std::future::Future<Output = crate::error::Result<WkekEpoch>> + Send + 'a>,
     >;
 
-    /// Rotate the workspace WKEK to `WKEK(v+1)` (see [`KeyVaultStore`]).
+    /// Rotate the workspace WKEK to `WKEK(v+1)` with the mandatory
+    /// [`WkekEpochRotation`] payload (see [`KeyVaultStore`]).
     fn rotate_wkek_epoch<'a>(
         &'a self,
-        workspace_id: WorkspaceId,
+        rotation: &'a WkekEpochRotation,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = crate::error::Result<WkekEpoch>> + Send + 'a>,
     >;
@@ -245,11 +246,11 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
 
     fn rotate_wkek_epoch<'a>(
         &'a self,
-        workspace_id: WorkspaceId,
+        rotation: &'a WkekEpochRotation,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = crate::error::Result<WkekEpoch>> + Send + 'a>,
     > {
-        Box::pin(KeyVaultStore::rotate_wkek_epoch(self, workspace_id))
+        Box::pin(KeyVaultStore::rotate_wkek_epoch(self, rotation))
     }
 
     fn mark_wkek_epoch_stale<'a>(
@@ -634,14 +635,81 @@ async fn post_wkek_commitment(
 }
 
 /// `POST /v1/workspaces/{id}/rotate-wkek` — rotate the workspace WKEK to
-/// `WKEK(v+1)`.
+/// `WKEK(v+1)`. Rotation REQUIRES a strict JSON body: the hex-encoded signed
+/// `WkekEpochCommitment` plus a non-empty list of unique-device
+/// `WKEK(v+1)` wrapped key envelopes. Empty/malformed bodies are rejected
+/// with `400 INVALID_INPUT` before the store is touched; the store then
+/// verifies the commitment (strict Ed25519) BEFORE any lock and commits the
+/// epoch retirement, new epoch, commitment, and all envelopes atomically.
+#[derive(Deserialize)]
+struct RotateWkekRequest {
+    /// Hex-encoded canonical signed `WkekEpochCommitment` bytes.
+    commitment_hex: String,
+    /// Non-empty list of unique-device `WKEK(v+1)` wrapped key envelopes.
+    envelopes: Vec<RotateWkekEnvelopeRequest>,
+}
+
+/// One `WKEK(v+1)` wrapped key envelope inside a rotation payload.
+#[derive(Deserialize)]
+struct RotateWkekEnvelopeRequest {
+    /// Target WKEK epoch (`current_epoch + 1`).
+    epoch: u64,
+    /// Hex-encoded 32-byte device public key.
+    device_id_hex: String,
+    /// Hex-encoded canonical hybrid key-wrap envelope bytes (non-empty).
+    envelope_bytes_hex: String,
+}
+
 async fn post_rotate_wkek(
     State(state): State<AppState>,
     path: std::result::Result<axum::extract::Path<String>, PathRejection>,
+    body: axum::body::Body,
 ) -> Result<Json<WkekEpochResponse>, ServerError> {
     let path = path?;
     let workspace_id = workspace_id(&path.0)?;
-    let epoch = state.store().rotate_wkek_epoch(workspace_id).await?;
+    let raw = read_bounded_body(body).await?;
+    let request: RotateWkekRequest =
+        serde_json::from_slice(&raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
+    let commitment_raw_bytes = decode_hex_body(request.commitment_hex.as_bytes())?;
+    if request.envelopes.is_empty() {
+        return Err(ServerError::new(ErrorCode::InvalidInput));
+    }
+    let mut envelopes = Vec::with_capacity(request.envelopes.len());
+    for envelope in &request.envelopes {
+        if envelope.epoch == 0 {
+            return Err(ServerError::new(ErrorCode::InvalidInput));
+        }
+        let device_id = hex::decode(envelope.device_id_hex.trim())
+            .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
+        if device_id.len() != 32 {
+            return Err(ServerError::new(ErrorCode::InvalidInput));
+        }
+        let mut device_key = [0u8; 32];
+        device_key.copy_from_slice(&device_id);
+        let envelope_bytes = hex::decode(envelope.envelope_bytes_hex.trim())
+            .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
+        if envelope_bytes.is_empty() {
+            return Err(ServerError::new(ErrorCode::InvalidInput));
+        }
+        envelopes.push(WrappedKeyEnvelope {
+            workspace_id: workspace_id.clone(),
+            epoch: envelope.epoch,
+            device_id: device_key,
+            envelope_bytes,
+        });
+    }
+    // Epoch binding, strict Ed25519 commitment verification, atomic epoch
+    // retirement + activation, commitment persistence, and envelope inserts
+    // all happen inside the store's single critical section.
+    let epoch = state
+        .store()
+        .rotate_wkek_epoch(&WkekEpochRotation {
+            workspace_id,
+            commitment_raw_bytes,
+            expected_signer_pk: *state.authority_signer_pk(),
+            envelopes,
+        })
+        .await?;
     Ok(Json(WkekEpochResponse {
         epoch: epoch.epoch,
         status: epoch.status,
@@ -661,6 +729,24 @@ async fn get_roles(
         workspace_id: record.workspace_id,
         raw_bytes_hex: hex::encode(record.raw_bytes),
     }))
+}
+
+/// `PUT /v1/workspaces/{id}/roles` — legacy unsigned role mutation surface.
+/// Once a verified `WorkspaceAuthorityStatement` exists for the workspace,
+/// unsigned role mutations are locked with `409 SIGNED_AUTHORITY_REQUIRED`
+/// (fail closed). Before authority bootstrap the legacy mutation surface is
+/// unavailable with `404 NOT_FOUND` — the full signed role store is a sibling
+/// task, so this route never accepts an unsigned mutation.
+async fn put_roles(
+    State(state): State<AppState>,
+    path: std::result::Result<axum::extract::Path<String>, PathRejection>,
+) -> Result<StatusCode, ServerError> {
+    let path = path?;
+    let workspace_id = workspace_id(&path.0)?;
+    if state.store().has_verified_authority(workspace_id).await? {
+        return Err(crate::store::signed_authority_required());
+    }
+    Err(crate::store::not_found())
 }
 
 /// `POST /v1/workspaces/{id}/resources/{res}/envelopes` — store a wrapped
@@ -807,7 +893,7 @@ pub struct CommitmentResponse {
     pub revision: u64,
 }
 
-/// The canonical route-registration table: exactly the six
+/// The canonical route-registration table: exactly the seven
 /// `docs/architecture/03` §3 KeyVault routes. This single table is consumed
 /// by BOTH [`build_router`] (live Axum router) and [`mounted_routes`]
 /// (OpenAPI parity test), so the two can never drift.
@@ -834,6 +920,9 @@ const ROUTE_TABLE: &[(&str, &str, RouteFactory)] = &[
     ("GET", "/v1/workspaces/{id}/roles", |state: AppState| {
         get(get_roles).with_state(state)
     }),
+    ("PUT", "/v1/workspaces/{id}/roles", |state: AppState| {
+        put(put_roles).with_state(state)
+    }),
     (
         "POST",
         "/v1/workspaces/{id}/resources/{res}/envelopes",
@@ -846,7 +935,7 @@ const ROUTE_TABLE: &[(&str, &str, RouteFactory)] = &[
     ),
 ];
 
-/// The canonical mounted route table: exactly the six
+/// The canonical mounted route table: exactly the seven
 /// `docs/architecture/03` §3 KeyVault routes, derived from the SAME
 /// registration table ([`ROUTE_TABLE`]) that mounts the live router.
 ///
@@ -935,11 +1024,12 @@ mod tests {
     #[test]
     fn mounted_routes_match_the_documented_key_vault_surface() {
         let routes = mounted_routes();
-        assert_eq!(routes.len(), 6);
+        assert_eq!(routes.len(), 7);
         assert!(routes.contains(&("POST", "/v1/workspaces/{id}/authority")));
         assert!(routes.contains(&("POST", "/v1/workspaces/{id}/wkek-commitment")));
         assert!(routes.contains(&("POST", "/v1/workspaces/{id}/rotate-wkek")));
         assert!(routes.contains(&("GET", "/v1/workspaces/{id}/roles")));
+        assert!(routes.contains(&("PUT", "/v1/workspaces/{id}/roles")));
         assert!(routes.contains(&("POST", "/v1/workspaces/{id}/resources/{res}/envelopes")));
         assert!(routes.contains(&("POST", "/v1/workspaces/{id}/resources/{res}/commitment")));
     }

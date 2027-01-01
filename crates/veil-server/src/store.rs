@@ -24,7 +24,8 @@ use veil_crypto::signing::{SignedStatement, WorkspaceAuthorityStatement};
 use crate::error::{ErrorCode, Result, ServerError};
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochStatus, WrappedKeyEnvelope,
+    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus,
+    WrappedKeyEnvelope,
 };
 use crate::verify::verify_workspace_authority_statement;
 
@@ -279,17 +280,27 @@ pub trait KeyVaultStore: Send + Sync {
         workspace_id: WorkspaceId,
     ) -> impl std::future::Future<Output = Result<WkekEpoch>> + Send;
 
-    /// Rotate the workspace WKEK to `WKEK(v+1)`; the previous epoch becomes
-    /// `STALE` and the new epoch starts `ACTIVE`. A `STALE` current epoch is
+    /// Rotate the workspace WKEK to `WKEK(v+1)` — rotation REQUIRES a
+    /// [`WkekEpochRotation`] payload: the strict Ed25519-verified
+    /// `WkekEpochCommitment` whose decoded `wk_version` equals
+    /// `current_epoch + 1`, plus a non-empty set of unique-device
+    /// `WKEK(v+1)` wrapped key envelopes. The commitment is verified BEFORE
+    /// any lock/transaction is acquired; the epoch-v retirement (`STALE`),
+    /// epoch-`v+1` activation, commitment persistence, and every envelope
+    /// insert commit atomically in one critical section (single lock guard /
+    /// single SQLx transaction, `L4 -> L5` order). A `STALE` current epoch is
     /// accepted (recovery rotation) and never bricks the workspace.
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::NotFound`] when no epoch exists;
-    /// [`ErrorCode::InvalidInput`] on epoch overflow.
+    /// [`ErrorCode::VerificationFailed`] for forged/truncated/malleable/
+    /// wrong-key commitment bytes; [`ErrorCode::InvalidInput`] on an empty
+    /// envelope list, duplicate device ids, wrong-workspace/wrong-epoch
+    /// bindings, empty envelope bytes, or epoch overflow;
+    /// [`ErrorCode::NotFound`] when no epoch exists.
     fn rotate_wkek_epoch(
         &self,
-        workspace_id: WorkspaceId,
+        rotation: &WkekEpochRotation,
     ) -> impl std::future::Future<Output = Result<WkekEpoch>> + Send;
 
     /// Flip the current WKEK epoch to `STALE` (device revocation / verified
@@ -397,6 +408,37 @@ pub trait KeyVaultStore: Send + Sync {
         &self,
         workspace_id: WorkspaceId,
     ) -> impl std::future::Future<Output = Result<Vec<WkekEpochCommitmentRecord>>> + Send;
+}
+
+/// Validate the mandatory [`WkekEpochRotation`] envelope set: non-empty,
+/// unique device ids, every envelope bound to the rotating workspace and the
+/// new epoch, with non-empty envelope bytes. Enforced identically on every
+/// backend BEFORE any state mutation, so a rejected rotation never advances
+/// the epoch.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] on any violation documented above.
+pub fn validate_rotation_envelopes(rotation: &WkekEpochRotation, next_epoch: u64) -> Result<()> {
+    if rotation.envelopes.is_empty() {
+        return Err(invalid_input());
+    }
+    let mut seen: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
+    for envelope in &rotation.envelopes {
+        if envelope.workspace_id != rotation.workspace_id {
+            return Err(invalid_input());
+        }
+        if envelope.epoch != next_epoch {
+            return Err(invalid_input());
+        }
+        if envelope.envelope_bytes.is_empty() {
+            return Err(invalid_input());
+        }
+        if !seen.insert(envelope.device_id) {
+            return Err(invalid_input());
+        }
+    }
+    Ok(())
 }
 
 /// Map the current epoch status for staleness gating.
