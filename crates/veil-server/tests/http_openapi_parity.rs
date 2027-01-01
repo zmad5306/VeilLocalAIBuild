@@ -217,6 +217,32 @@ fn rotate_json_body(commitment_bytes: &[u8], envelopes: &[(u64, [u8; 32], &[u8])
     )
 }
 
+/// Build a `POST /v1/keys/rotate` request body. Unlike the recovery route
+/// `POST /v1/workspaces/{id}/rotate-wkek` (workspace id in the path), this
+/// route carries the workspace id INSIDE the `deny_unknown_fields` JSON body.
+fn keys_rotate_json_body(
+    workspace: &WorkspaceId,
+    commitment_bytes: &[u8],
+    envelopes: &[(u64, [u8; 32], &[u8])],
+) -> String {
+    let items: Vec<String> = envelopes
+        .iter()
+        .map(|(epoch, device_id, bytes)| {
+            format!(
+                r#"{{"epoch":{epoch},"device_id_hex":"{}","envelope_bytes_hex":"{}"}}"#,
+                hex_encode(device_id),
+                hex_encode(bytes),
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"workspace_id":"{}","commitment_hex":"{}","envelopes":[{}]}}"#,
+        workspace.as_str(),
+        hex_encode(commitment_bytes),
+        items.join(",")
+    )
+}
+
 fn signed_wkek_commitment_bytes(workspace: &str, wk_version: u64) -> TestResult<Vec<u8>> {
     let commitment = WkekEpochCommitment {
         workspace_id: WorkspaceId::new(workspace).map_err(|_| fail("valid workspace id"))?,
@@ -564,8 +590,10 @@ fn openapi_document_declares_bearer_security_scheme_and_error_codes() -> TestRes
         ),
     )?;
 
-    // Every operation declares 400/401/403 responses; authority,
-    // wkek-commitment, envelopes, and commitment additionally declare 409.
+    // Every operation declares 400/401/403 responses; every
+    // conflict-capable mutation (authority, wkek-commitment, wkek-epoch,
+    // rotate-wkek, keys/rotate, PUT roles, envelopes, commitment) additionally
+    // declares 409.
     let paths = doc["paths"]
         .as_object()
         .ok_or_else(|| fail("openapi paths object"))?;
@@ -583,21 +611,78 @@ fn openapi_document_declares_bearer_security_scheme_and_error_codes() -> TestRes
                     format!("openapi {method} {path} missing {status} response"),
                 )?;
             }
-            let needs_conflict = path.contains("/authority")
-                || path.contains("/wkek-commitment")
-                || path.contains("/rotate-wkek")
-                || (path.contains("/roles") && method.eq_ignore_ascii_case("put"))
-                || path.contains("/envelopes")
-                || path.contains("/commitment");
-            if needs_conflict {
+            // Exact per-(method, path) contract: the documented response set
+            // must match `expected_response_statuses` in BOTH directions, so
+            // the OpenAPI document can never drift from handler behaviour.
+            let expected = expected_response_statuses(method, path);
+            check(
+                !expected.is_empty(),
+                format!("undocumented route contract for {method} {path}"),
+            )?;
+            let documented_set: Vec<&str> = responses.keys().map(String::as_str).collect();
+            for status in expected {
                 check(
-                    responses.contains_key("409"),
-                    format!("openapi {method} {path} missing 409 response"),
+                    documented_set.contains(status),
+                    format!("openapi {method} {path} missing {status} response"),
                 )?;
             }
+            check(
+                documented_set.len() == expected.len(),
+                format!(
+                    "openapi {method} {path} declares {documented_set:?}, expected exactly {expected:?}"
+                ),
+            )?;
         }
     }
+    // Every mounted route must have an exact contract in the table above.
+    for (method, path) in mounted_routes() {
+        check(
+            !expected_response_statuses(method, path).is_empty(),
+            format!("mounted route {method} {path} has no expected response contract"),
+        )?;
+    }
     Ok(())
+}
+
+/// The EXACT documented HTTP response status set for every mounted
+/// `(method, path)` route, derived from the handler contracts in
+/// `veil_server::http` (not from substring heuristics). An empty slice means
+/// the route is not pinned by the table — tests must fail closed on that.
+/// Lookup is case-insensitive on the HTTP method because `mounted_routes()`
+/// returns lowercase method names.
+fn expected_response_statuses(method: &str, path: &str) -> &'static [&'static str] {
+    match (method.to_ascii_uppercase().as_str(), path) {
+        ("POST", "/v1/keys/rotate") => &["200", "400", "401", "403", "409"],
+        ("POST", "/v1/workspaces/{id}/authority") => &["200", "400", "401", "403", "409"],
+        ("POST", "/v1/workspaces/{id}/wkek-commitment") => &["200", "400", "401", "403", "409"],
+        ("GET", "/v1/workspaces/{id}/wkek-commitment") => &["200", "400", "401", "403", "404"],
+        ("POST", "/v1/workspaces/{id}/rotate-wkek") => &["200", "400", "401", "403", "404", "409"],
+        ("POST", "/v1/workspaces/{id}/wkek-epoch") => &["200", "400", "401", "403", "409"],
+        ("GET", "/v1/workspaces/{id}/wkek-epoch") => &["200", "400", "401", "403", "404"],
+        // Idempotent recovery mutation: 404 when the workspace has no epoch,
+        // 200 otherwise — never 409 (verified over HTTP by
+        // `http_keys_rotate_and_resource_lifecycle_end_to_end`).
+        ("POST", "/v1/workspaces/{id}/wkek-epoch/stale") => &["200", "400", "401", "403", "404"],
+        ("GET", "/v1/workspaces/{id}/roles") => &["200", "400", "401", "403", "404"],
+        ("PUT", "/v1/workspaces/{id}/roles") => &["400", "401", "403", "404", "409"],
+        ("PUT", "/v1/workspaces/{id}/resources/{res}") => {
+            &["200", "201", "400", "401", "403", "409"]
+        }
+        ("GET", "/v1/workspaces/{id}/resources/{res}") => &["200", "400", "401", "403", "404"],
+        ("POST", "/v1/workspaces/{id}/resources/{res}/envelopes") => {
+            &["204", "400", "401", "403", "404", "409"]
+        }
+        ("GET", "/v1/workspaces/{id}/resources/{res}/envelopes/{epoch}/{device_id}") => {
+            &["200", "400", "401", "403", "404"]
+        }
+        ("POST", "/v1/workspaces/{id}/resources/{res}/commitment") => {
+            &["200", "400", "401", "403", "404", "409"]
+        }
+        ("GET", "/v1/workspaces/{id}/resources/{res}/commitment") => {
+            &["200", "400", "401", "403", "404"]
+        }
+        _ => &[],
+    }
 }
 
 #[tokio::test]
@@ -606,7 +691,9 @@ async fn live_router_mounts_every_route_in_mounted_routes() -> TestResult {
     for (method, template) in mounted_routes() {
         let uri = template
             .replace("{id}", "ws-probe")
-            .replace("{res}", "res-probe");
+            .replace("{res}", "res-probe")
+            .replace("{epoch}", "1")
+            .replace("{device_id}", &hex_encode(&[0x77u8; 32]));
         let req = req_builder(method, &uri)
             .body(Body::empty())
             .map_err(|_| fail("build probe request"))?;
@@ -1935,6 +2022,460 @@ async fn backend_matrix_wkek_epoch_commitment_flow() -> TestResult {
                 commitments[0].raw_bytes == bytes,
                 "wkek commitment bytes mismatch",
             )?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// HTTP-only KeyVault lifecycle coverage (zero direct store calls in the
+// request flows below: every state transition travels through a mounted route,
+// so path binding, the L4 staleness gate, and the L5 commitment ratchet are
+// exercised exactly as an external client would see them, on BOTH the
+// InMemory and PostgreSQL backends via `run_backend_matrix`).
+// ---------------------------------------------------------------------------
+
+/// Complete KeyVault lifecycle over HTTP only:
+/// `POST /wkek-epoch` -> `POST /authority` -> `POST /wkek-commitment` ->
+/// `PUT /resources/{res}` -> `POST /envelopes` -> `POST /commitment` ->
+/// GET read-backs -> `POST /wkek-epoch/stale` -> `POST /rotate-wkek`.
+#[tokio::test]
+async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
+    run_backend_matrix("http_keyvault_lifecycle", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rid = unique_resource_id()?;
+            let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
+            let authority_uri = format!("/v1/workspaces/{}/authority", wid.as_str());
+            let wkek_commit_uri = format!("/v1/workspaces/{}/wkek-commitment", wid.as_str());
+            let resource_uri =
+                format!("/v1/workspaces/{}/resources/{}", wid.as_str(), rid.as_str());
+            let envelope_uri = format!("{resource_uri}/envelopes");
+            let commitment_uri = format!("{resource_uri}/commitment");
+
+            // Epoch reads fail closed with 404 before bootstrap.
+            let req = authed_req("GET", &epoch_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+
+            // Bootstrap epoch 1 (ACTIVE) over HTTP.
+            let req = authed_req("POST", &epoch_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for wkek-epoch bootstrap, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["epoch"] == 1, "expected epoch 1")?;
+            check(json["status"] == "ACTIVE", "expected ACTIVE status")?;
+
+            // GET reads the bootstrapped epoch back.
+            let req = authed_req("GET", &epoch_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for GET wkek-epoch, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json["epoch"] == 1 && json["status"] == "ACTIVE",
+                "epoch read-back",
+            )?;
+
+            // Authority statement + WKEK epoch commitment land over HTTP.
+            let authority_bytes = signed_authority_bytes(wid.as_str(), 1)?;
+            let req = authed_req(
+                "POST",
+                &authority_uri,
+                Body::from(hex_encode(&authority_bytes)),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for authority, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+
+            let wkek_commitment = signed_wkek_commitment_bytes(wid.as_str(), 1)?;
+            let req = authed_req(
+                "POST",
+                &wkek_commit_uri,
+                Body::from(hex_encode(&wkek_commitment)),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for wkek-commitment, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json["raw_bytes_hex"] == hex_encode(&wkek_commitment),
+                "wkek commitment read-back mismatch",
+            )?;
+            let req = authed_req("GET", &wkek_commit_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for GET wkek-commitment, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json.is_array() && json.as_array().is_some_and(|a| a.len() == 1),
+                "1 commitment",
+            )?;
+            check(
+                json[0]["raw_bytes_hex"] == hex_encode(&wkek_commitment),
+                "GET wkek-commitment list mismatch",
+            )?;
+
+            // Resource registration: first PUT -> 201, idempotent re-PUT of an
+            // already-registered resource -> 409 BLOB_COMMITMENT_REQUIRED (the
+            // store's one-way ratchet admits each opaque resource row exactly
+            // once), GET reads it back.
+            let req = authed_req("PUT", &resource_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for first resource registration, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["revision"] == 0, "initial revision 0")?;
+            check(
+                json["head_blob_sha256_hex"] == "",
+                "no head blob before first commitment",
+            )?;
+            let req = authed_req("PUT", &resource_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(
+                status,
+                &body,
+                StatusCode::CONFLICT,
+                "BLOB_COMMITMENT_REQUIRED",
+            )?;
+            let req = authed_req("GET", &resource_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for GET resource, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["revision"] == 0, "resource read-back revision 0")?;
+
+            // Envelope commit over HTTP, then read back through the new GET
+            // envelope route (epoch 1, 32-byte hex device id).
+            let device = [0x77u8; 32];
+            let envelope_body = format!(
+                r#"{{"epoch":1,"device_id_hex":"{}","envelope_bytes_hex":"deadbeef"}}"#,
+                hex_encode(&device)
+            );
+            let req = authed_req("POST", &envelope_uri, Body::from(envelope_body))?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::NO_CONTENT,
+                format!("expected 204 for envelope commit, got {status}"),
+            )?;
+            let envelope_get_uri = format!("{}/envelopes/1/{}", resource_uri, hex_encode(&device));
+            let req = authed_req("GET", &envelope_get_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for GET envelope, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["epoch"] == 1, "envelope read-back epoch")?;
+            check(
+                json["device_id_hex"] == hex_encode(&device),
+                "envelope read-back device id",
+            )?;
+            check(
+                json["envelope_bytes_hex"] == "deadbeef",
+                "envelope read-back bytes",
+            )?;
+
+            // Blob freshness commitment CAS over HTTP: revision 0 -> 1.
+            let payload1 = signed_blob_commitment_json(
+                &authority_signer(),
+                &wid,
+                &rid,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [0x01u8; 32],
+                },
+            )?;
+            let req = authed_req("POST", &commitment_uri, Body::from(payload1))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for first commitment, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["revision"] == 1, "commitment advanced to revision 1")?;
+
+            // The resource now carries a head blob over HTTP.
+            let req = authed_req("GET", &resource_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for GET committed resource, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["revision"] == 1, "committed revision 1")?;
+            check(
+                json["head_blob_sha256_hex"] == hex_encode(&[0x01u8; 32]),
+                "committed head blob digest",
+            )?;
+
+            // The commitment chain lists exactly one entry over HTTP.
+            let req = authed_req("GET", &commitment_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for GET commitments, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json.is_array() && json.as_array().is_some_and(|a| a.len() == 1),
+                "1 blob freshness commitment",
+            )?;
+            check(json[0]["revision"] == 1, "commitment chain revision")?;
+
+            // Mark stale over HTTP (idempotent: a second call also returns 200).
+            let stale_uri = format!("{epoch_uri}/stale");
+            let req = authed_req("POST", &stale_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for mark-stale, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["status"] == "STALE", "epoch flipped to STALE")?;
+            let req = authed_req("POST", &stale_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for idempotent mark-stale, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+
+            // Recovery rotation over the dedicated route succeeds even with a
+            // STALE epoch and advances to epoch 2 (ACTIVE).
+            let rotate_uri = format!("/v1/workspaces/{}/rotate-wkek", wid.as_str());
+            let raw2 = signed_wkek_commitment_bytes(wid.as_str(), 2)?;
+            let rotate_body = rotate_json_body(&raw2, &[(2, [0x11u8; 32], &[0xde, 0xad])]);
+            let req = authed_req("POST", &rotate_uri, Body::from(rotate_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for rotate-wkek recovery, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["epoch"] == 2, "rotation advanced to epoch 2")?;
+            check(json["status"] == "ACTIVE", "rotation restored ACTIVE")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// The one-way commitment ratchet is reachable and enforced strictly over HTTP:
+/// once a resource carries a committed revision, BOTH `PUT /resources/{res}`
+/// and `POST /resources/{res}/envelopes` fail closed with
+/// `409 BLOB_COMMITMENT_REQUIRED`. No direct store seeding is used.
+#[tokio::test]
+async fn backend_matrix_http_blob_commitment_required_ratchet() -> TestResult {
+    run_backend_matrix("http_blob_commitment_required_ratchet", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let rid = unique_resource_id()?;
+            let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
+            let resource_uri =
+                format!("/v1/workspaces/{}/resources/{}", wid.as_str(), rid.as_str());
+            let envelope_uri = format!("{resource_uri}/envelopes");
+            let commitment_uri = format!("{resource_uri}/commitment");
+
+            // Bootstrap epoch and register the resource purely over HTTP.
+            let req = authed_req("POST", &epoch_uri, Body::empty())?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for epoch bootstrap, got {status}"),
+            )?;
+            let req = authed_req("PUT", &resource_uri, Body::empty())?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for resource registration, got {status}"),
+            )?;
+
+            // Commit revision 1 over HTTP so the resource is one-way locked.
+            let payload1 = signed_blob_commitment_json(
+                &authority_signer(),
+                &wid,
+                &rid,
+                BlobCommitmentMeta {
+                    revision: 1,
+                    key_version: 1,
+                    authority_seq: 1,
+                    prev_blob_sha256: [0u8; 32],
+                    blob_sha256: [0x01u8; 32],
+                },
+            )?;
+            let req = authed_req("POST", &commitment_uri, Body::from(payload1))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for first commitment, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+
+            // Ratchet via PUT /resources/{res}: 409 BLOB_COMMITMENT_REQUIRED.
+            let req = authed_req("PUT", &resource_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(
+                status,
+                &body,
+                StatusCode::CONFLICT,
+                "BLOB_COMMITMENT_REQUIRED",
+            )?;
+
+            // Ratchet via POST /envelopes: 409 BLOB_COMMITMENT_REQUIRED.
+            let envelope_body = format!(
+                r#"{{"epoch":1,"device_id_hex":"{}","envelope_bytes_hex":"deadbeef"}}"#,
+                hex_encode(&[0x55u8; 32])
+            );
+            let req = authed_req("POST", &envelope_uri, Body::from(envelope_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(
+                status,
+                &body,
+                StatusCode::CONFLICT,
+                "BLOB_COMMITMENT_REQUIRED",
+            )?;
+
+            // The ratchet persists: reads still work, and a second PUT stays
+            // locked with the same typed code.
+            let req = authed_req("GET", &resource_uri, Body::empty())?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for GET committed resource, got {status}"),
+            )?;
+            let req = authed_req("PUT", &resource_uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(
+                status,
+                &body,
+                StatusCode::CONFLICT,
+                "BLOB_COMMITMENT_REQUIRED",
+            )?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// `POST /v1/keys/rotate` staleness enforcement, strictly over HTTP: absent and
+/// STALE workspaces fail closed with `409 WKEK_EPOCH_STALE` (never a 404),
+/// while a live epoch rotates successfully; a malleable high-S Ed25519
+/// commitment is rejected with `403 VERIFICATION_FAILED`.
+#[tokio::test]
+async fn backend_matrix_http_keys_rotate_staleness_enforcement() -> TestResult {
+    run_backend_matrix("http_keys_rotate_staleness", |store| {
+        Box::pin(async move {
+            let wid = unique_workspace_id()?;
+            let keys_rotate_uri = "/v1/keys/rotate";
+
+            // Absent epoch: fail closed with 409 WKEK_EPOCH_STALE (never 404).
+            let raw2 = signed_wkek_commitment_bytes(wid.as_str(), 2)?;
+            let rotate_body =
+                keys_rotate_json_body(&wid, &raw2, &[(2, [0x11u8; 32], &[0xde, 0xad])]);
+            let req = authed_req("POST", keys_rotate_uri, Body::from(rotate_body.clone()))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+
+            // Bootstrap epoch 1 over HTTP, then a VALID rotation succeeds.
+            let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
+            let req = authed_req("POST", &epoch_uri, Body::empty())?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::CREATED,
+                format!("expected 201 for epoch bootstrap, got {status}"),
+            )?;
+            let req = authed_req("POST", keys_rotate_uri, Body::from(rotate_body.clone()))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for keys/rotate on live epoch, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["epoch"] == 2, "keys/rotate advanced to epoch 2")?;
+            check(json["status"] == "ACTIVE", "keys/rotate restored ACTIVE")?;
+
+            // Mark the epoch stale over HTTP: keys/rotate fails closed again
+            // with the SAME typed 409 WKEK_EPOCH_STALE (unlike the recovery
+            // route POST /rotate-wkek, which accepts STALE epochs).
+            let stale_uri = format!("{epoch_uri}/stale");
+            let req = authed_req("POST", &stale_uri, Body::empty())?;
+            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for mark-stale, got {status}"),
+            )?;
+            let raw3 = signed_wkek_commitment_bytes(wid.as_str(), 3)?;
+            let stale_rotate_body =
+                keys_rotate_json_body(&wid, &raw3, &[(3, [0x22u8; 32], &[0xbe, 0xef])]);
+            let req = authed_req(
+                "POST",
+                keys_rotate_uri,
+                Body::from(stale_rotate_body.clone()),
+            )?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
+
+            // The recovery route still accepts the STALE epoch (documented
+            // behavioural asymmetry between the two rotation entry points).
+            let rotate_uri = format!("/v1/workspaces/{}/rotate-wkek", wid.as_str());
+            let recovery_body = rotate_json_body(&raw3, &[(3, [0x22u8; 32], &[0xbe, 0xef])]);
+            let req = authed_req("POST", &rotate_uri, Body::from(recovery_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for rotate-wkek recovery, got {status}"),
+            )?;
+            assert_no_leakage(&body)?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(json["epoch"] == 3, "recovery rotation advanced to epoch 3")?;
+
+            // Malleable high-S Ed25519 commitment on a live epoch ->
+            // 403 VERIFICATION_FAILED (strict Ed25519 verification).
+            let malleable = malleable_high_s_authority_bytes(wid.as_str(), 9)?;
+            let malleable_body =
+                keys_rotate_json_body(&wid, &malleable, &[(4, [0x33u8; 32], &[0x01])]);
+            let req = authed_req("POST", keys_rotate_uri, Body::from(malleable_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Corrupted-signature commitment on a live epoch ->
+            // 403 VERIFICATION_FAILED as well.
+            let valid_raw = signed_wkek_commitment_bytes(wid.as_str(), 4)?;
+            let corrupted = corrupted_signature_bytes::<WkekEpochCommitment>(&valid_raw)?;
+            let corrupted_body =
+                keys_rotate_json_body(&wid, &corrupted, &[(4, [0x44u8; 32], &[0x02])]);
+            let req = authed_req("POST", keys_rotate_uri, Body::from(corrupted_body))?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
             Ok(())
         })
     })

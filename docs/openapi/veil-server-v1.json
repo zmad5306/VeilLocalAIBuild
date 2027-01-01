@@ -3,7 +3,7 @@
   "info": {
     "title": "Veil Server API",
     "version": "1.0.0",
-    "description": "Zero-knowledge orchestration server KeyVault surface (docs/architecture/03 §3). Every mounted (method, path) pair is asserted for 100% bidirectional parity by crates/veil-server/tests/http_openapi_parity.rs. Error responses are machine-readable { \"error\": \"CODE\" } bodies that never carry SQL text, query parameters, key material, filenames, or paths."
+    "description": "Zero-knowledge orchestration server KeyVault surface (docs/architecture/03 \u00a73). Every mounted (method, path) pair is asserted for 100% bidirectional parity by crates/veil-server/tests/http_openapi_parity.rs. Error responses are machine-readable { \"error\": \"CODE\" } bodies that never carry SQL text, query parameters, key material, filenames, or paths."
   },
   "servers": [
     {
@@ -107,6 +107,40 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          }
+        }
+      },
+      "get": {
+        "summary": "List verified WKEK epoch commitments",
+        "description": "Returns every persisted, strictly verified WkekEpochCommitment for the workspace.",
+        "operationId": "getWorkspaceWkekCommitments",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "200": {
+            "description": "Verified commitments, ordered by epoch.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WkekEpochCommitmentList"
+                }
+              }
+            }
           }
         }
       }
@@ -318,6 +352,338 @@
             "$ref": "#/components/responses/Conflict"
           }
         }
+      },
+      "get": {
+        "summary": "List blob freshness commitments",
+        "description": "Returns the persisted BlobFreshnessCommitment chain for one resource, ordered by revision.",
+        "operationId": "getWorkspaceResourceCommitments",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          },
+          {
+            "$ref": "#/components/parameters/ResourceId"
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "200": {
+            "description": "Commitment chain.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommitmentList"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/keys/rotate": {
+      "post": {
+        "summary": "Rotate the workspace WKEK (staleness enforced)",
+        "description": "Body-addressed rotation entry point. Fails closed with 409 WKEK_EPOCH_STALE when the workspace has no current WKEK epoch or the current epoch is STALE (unlike the recovery route POST /v1/workspaces/{id}/rotate-wkek, which accepts STALE epochs). Otherwise wraps WKEK(v+1) for every verified surviving device and returns the new epoch.",
+        "operationId": "postKeysRotate",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "description": "KeysRotateRequest JSON object {workspace_id, commitment_hex, envelopes} (deny_unknown_fields).",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeysRotateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "200": {
+            "description": "Rotation applied; the new WKEK epoch is ACTIVE.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WkekEpochResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/wkek-epoch": {
+      "post": {
+        "summary": "Bootstrap the initial WKEK epoch",
+        "description": "Creates the workspace WKEK epoch (epoch 1, status ACTIVE) if it does not exist yet.",
+        "operationId": "postWorkspaceWkekEpoch",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "200": {
+            "description": "201 Created with the current WKEK epoch.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WkekEpochResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "Read the current WKEK epoch",
+        "description": "Returns the workspace current WKEK epoch and its status (ACTIVE or STALE).",
+        "operationId": "getWorkspaceWkekEpoch",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "200": {
+            "description": "Current WKEK epoch.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WkekEpochResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/wkek-epoch/stale": {
+      "post": {
+        "summary": "Mark the current WKEK epoch STALE",
+        "description": "Flips the workspace current WKEK epoch to STALE (device revocation / surviving-device change). Idempotent: a workspace that is already STALE returns the same STALE epoch with 200.",
+        "operationId": "postWorkspaceWkekEpochStale",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "200": {
+            "description": "Epoch is now STALE.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WkekEpochResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/resources/{res}": {
+      "put": {
+        "summary": "Register or refresh an opaque resource",
+        "description": "Registers (or refreshes) the opaque resource row. Fails closed with 409 WKEK_EPOCH_STALE when the workspace has no current epoch or the epoch is STALE, and with 409 BLOB_COMMITMENT_REQUIRED once the resource already carries a committed revision or head blob (one-way commitment ratchet).",
+        "operationId": "putWorkspaceResource",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          },
+          {
+            "$ref": "#/components/parameters/ResourceId"
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "201": {
+            "description": "201 Created: the FIRST registration of the resource (revision 0 before the first commitment).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "200 OK: idempotent re-registration of an already-existing, still-uncommitted resource (revision 0, no head blob).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "Read an opaque resource",
+        "description": "Returns the opaque resource row: committed revision and head blob SHA-256.",
+        "operationId": "getWorkspaceResource",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          },
+          {
+            "$ref": "#/components/parameters/ResourceId"
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "200": {
+            "description": "Resource row.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/resources/{res}/envelopes/{epoch}/{device_id}": {
+      "get": {
+        "summary": "Read one wrapped key envelope",
+        "description": "Returns one persisted WKEK wrapped key envelope by epoch and 32-byte device key. The epoch must be >= 1 and the device key must be 64 hex characters, otherwise 400 INVALID_INPUT.",
+        "operationId": "getWorkspaceResourceEnvelope",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceId"
+          },
+          {
+            "$ref": "#/components/parameters/ResourceId"
+          },
+          {
+            "name": "epoch",
+            "in": "path",
+            "required": true,
+            "description": "WKEK epoch number (>= 1).",
+            "schema": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "device_id",
+            "in": "path",
+            "required": true,
+            "description": "Hex-encoded 32-byte (64-character) device public key.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "200": {
+            "description": "Wrapped key envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvelopeResponse"
+                }
+              }
+            }
+          }
+        }
       }
     }
   },
@@ -349,6 +715,27 @@
           "type": "string",
           "pattern": "^[A-Za-z0-9._:@-]{1,128}$"
         }
+      },
+      "Epoch": {
+        "name": "epoch",
+        "in": "path",
+        "required": true,
+        "description": "WKEK epoch number (>= 1).",
+        "schema": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        }
+      },
+      "DeviceId": {
+        "name": "device_id",
+        "in": "path",
+        "required": true,
+        "description": "Hex-encoded 32-byte (64-character) device public key.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$"
+        }
       }
     },
     "schemas": {
@@ -359,7 +746,10 @@
       },
       "AuthorityStatementResponse": {
         "type": "object",
-        "required": ["workspace_id", "raw_bytes_hex"],
+        "required": [
+          "workspace_id",
+          "raw_bytes_hex"
+        ],
         "properties": {
           "workspace_id": {
             "type": "string"
@@ -372,7 +762,10 @@
       },
       "WkekEpochCommitmentResponse": {
         "type": "object",
-        "required": ["workspace_id", "raw_bytes_hex"],
+        "required": [
+          "workspace_id",
+          "raw_bytes_hex"
+        ],
         "properties": {
           "workspace_id": {
             "type": "string"
@@ -385,22 +778,30 @@
       },
       "WkekEpochResponse": {
         "type": "object",
-        "required": ["epoch", "status"],
+        "required": [
+          "epoch",
+          "status"
+        ],
         "properties": {
           "epoch": {
             "type": "integer",
-            "format": "uint64",
-            "minimum": 1
+            "format": "uint64"
           },
           "status": {
             "type": "string",
-            "enum": ["ACTIVE", "STALE"]
+            "enum": [
+              "ACTIVE",
+              "STALE"
+            ]
           }
         }
       },
       "RotateWkekRequest": {
         "type": "object",
-        "required": ["commitment_hex", "envelopes"],
+        "required": [
+          "commitment_hex",
+          "envelopes"
+        ],
         "properties": {
           "commitment_hex": {
             "type": "string",
@@ -419,7 +820,11 @@
       },
       "EnvelopeRequest": {
         "type": "object",
-        "required": ["epoch", "device_id_hex", "envelope_bytes_hex"],
+        "required": [
+          "epoch",
+          "device_id_hex",
+          "envelope_bytes_hex"
+        ],
         "properties": {
           "epoch": {
             "type": "integer",
@@ -438,7 +843,10 @@
       },
       "CommitmentRequest": {
         "type": "object",
-        "required": ["expected_revision", "statement_hex"],
+        "required": [
+          "expected_revision",
+          "statement_hex"
+        ],
         "additionalProperties": false,
         "properties": {
           "expected_revision": {
@@ -455,7 +863,11 @@
       },
       "CommitmentResponse": {
         "type": "object",
-        "required": ["workspace_id", "resource_id", "revision"],
+        "required": [
+          "workspace_id",
+          "resource_id",
+          "revision"
+        ],
         "properties": {
           "workspace_id": {
             "type": "string"
@@ -471,7 +883,9 @@
       },
       "ErrorBody": {
         "type": "object",
-        "required": ["error"],
+        "required": [
+          "error"
+        ],
         "properties": {
           "error": {
             "type": "string",
@@ -492,6 +906,116 @@
               "INTERNAL"
             ],
             "description": "Stable machine-readable error code; never SQL text, query parameters, key material, filenames, or paths."
+          }
+        }
+      },
+      "WkekEpochCommitmentList": {
+        "type": "array",
+        "items": {
+          "$ref": "#/components/schemas/WkekEpochCommitmentResponse"
+        }
+      },
+      "CommitmentList": {
+        "type": "array",
+        "items": {
+          "$ref": "#/components/schemas/CommitmentResponse"
+        }
+      },
+      "ResourceResponse": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "resource_id",
+          "revision",
+          "head_blob_sha256_hex"
+        ],
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "resource_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "head_blob_sha256_hex": {
+            "type": "string",
+            "description": "Hex-encoded SHA-256 of the current committed blob; empty before the first BlobFreshnessCommitment lands."
+          }
+        }
+      },
+      "EnvelopeResponse": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "epoch",
+          "device_id_hex",
+          "envelope_bytes_hex"
+        ],
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "device_id_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$"
+          },
+          "envelope_bytes_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]*$"
+          }
+        }
+      },
+      "KeysRotateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "workspace_id",
+          "commitment_hex",
+          "envelopes"
+        ],
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "commitment_hex": {
+            "$ref": "#/components/schemas/HexStatement"
+          },
+          "envelopes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/RotateWkekEnvelopeRequest"
+            }
+          }
+        }
+      },
+      "RotateWkekEnvelopeRequest": {
+        "type": "object",
+        "required": [
+          "epoch",
+          "device_id_hex",
+          "envelope_bytes_hex"
+        ],
+        "properties": {
+          "epoch": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 1
+          },
+          "device_id_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$"
+          },
+          "envelope_bytes_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]*$"
           }
         }
       }
