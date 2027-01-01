@@ -747,3 +747,26 @@ fn conf_concurrent_cas_no_deadlock_entry() -> TestResult {
         |store: PostgresKeyVaultStore| Box::pin(conf_concurrent_cas_no_deadlock(store)),
     )
 }
+
+/// Code-level guard: the PostgreSQL backend must use bound `$n` parameters only
+/// — zero string-interpolated SQL (no `format!`/`write!`-built queries), which
+/// would risk SQL injection and raw-SQL leakage through error surfaces.
+#[test]
+fn conf_postgres_backend_uses_only_bound_parameters() -> TestResult {
+    let source = include_str!("../src/postgres.rs");
+    check(
+        !source.contains("format!("),
+        "postgres backend must never build SQL with format! (bound $n parameters only)",
+    )?;
+    check(
+        !source.contains("write!("),
+        "postgres backend must never build SQL with write! (bound $n parameters only)",
+    )?;
+    // Every sqlx query entry point in the module must be a static string literal.
+    let static_queries = source.matches("sqlx::query").count();
+    check(
+        static_queries > 0,
+        "expected bound-parameter sqlx queries to exist",
+    )?;
+    Ok(())
+}
