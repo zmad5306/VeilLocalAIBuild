@@ -230,11 +230,18 @@ impl ManifestDecryptor for RealManifestDecryptor {
         approval: &GateApproval,
     ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         // The context is gate-verified: it must describe the approved
-        // workspace and WKEK epoch version.
+        // workspace, WKEK epoch version, and manifest revision.
         if self.ctx.workspace_id != approval.workspace_id
             || self.ctx.wk_version != approval.wk_version
+            || self.ctx.manifest_revision != approval.revision
         {
             return Err(CliError::verification_failed("manifest-context-mismatch"));
+        }
+        // The WKEK held by this decryptor must constant-time equal the
+        // gate-approved `wkek_key_commitment` (a mismatched WKEK never
+        // decrypts, even if the AEAD tag would somehow pass).
+        if veil_crypto::signing::wkek_key_commitment(&self.wkek) != approval.wkek_key_commitment {
+            return Err(CliError::verification_failed("wkek-commitment-mismatch"));
         }
         // `open_manifest` strictly validates the manifest and returns the
         // decoded structure; re-encode it into the canonical plaintext byte
@@ -243,8 +250,7 @@ impl ManifestDecryptor for RealManifestDecryptor {
         let manifest =
             veil_crypto::workspace_manifest::open_manifest(&self.wkek, &self.ctx, sealed)
                 .map_err(|err| CliError::verification_failed(map_crypto_err(err).reason_code()))?;
-        let bytes = encode_manifest_canonical(&manifest)?;
-        Ok(zeroize::Zeroizing::new(bytes))
+        encode_manifest_canonical(&manifest)
     }
 }
 
@@ -344,12 +350,12 @@ impl ManifestDecryptor for FailOnCallDecryptor {
 /// strictly decodable via `veil_crypto::workspace_manifest::decode_manifest_bounded`.
 fn encode_manifest_canonical(
     manifest: &veil_crypto::workspace_manifest::WorkspaceManifest,
-) -> Result<Vec<u8>> {
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     manifest
         .validate()
         .map_err(|err| CliError::verification_failed(map_crypto_err(err).reason_code()))?;
 
-    fn write_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    fn write_len_prefixed(out: &mut zeroize::Zeroizing<Vec<u8>>, bytes: &[u8]) -> Result<()> {
         let len = u32::try_from(bytes.len())
             .map_err(|_| CliError::verification_failed("manifest-cap-exceeded"))?;
         out.extend_from_slice(&len.to_be_bytes());
@@ -357,7 +363,9 @@ fn encode_manifest_canonical(
         Ok(())
     }
 
-    let mut out = Vec::new();
+    // Allocate the plaintext buffer zeroized from the start: plaintext
+    // filenames/paths never reside in an unzeroized heap buffer.
+    let mut out = zeroize::Zeroizing::<Vec<u8>>::new(Vec::new());
     let folder_count = u32::try_from(manifest.folders.len())
         .map_err(|_| CliError::verification_failed("manifest-cap-exceeded"))?;
     out.extend_from_slice(&folder_count.to_be_bytes());
@@ -440,6 +448,14 @@ pub struct GateInputs<'a> {
     pub resource_id: &'a ResourceId,
     /// Signed device roster statement served for the signer user.
     pub roster: SignedStatement<DeviceRosterStatement>,
+    /// Signed device roster statement of the WKEK-epoch ROTATOR user, signed
+    /// by that user's root key (`RSK_u`) and verified against its own
+    /// [`IdentityPinStore`] pin (TOFU on first verified encounter, constant-time
+    /// comparison afterwards). The rotator user must hold an `Owner|Admin` role
+    /// in `authority.members`, and the [`GateInputs::wkek_epoch`] commitment
+    /// must verify against one of the rotator's `Active` device keys
+    /// (`DPK_d`) registered in this roster.
+    pub rotator: SignedStatement<DeviceRosterStatement>,
     /// Ed25519 verifying key for the workspace Owner's root key (`RPK_u`).
     /// The workspace authority statement MUST be signed by this key, and the
     /// Owner MUST appear in `authority.members` with
@@ -455,14 +471,17 @@ pub struct GateInputs<'a> {
     pub freshness: SignedStatement<BlobFreshnessCommitment>,
     /// Raw sealed blob bytes downloaded from storage.
     pub sealed_blob: &'a [u8],
-    /// Advisory hint for genuine historical opens only: when set, a freshness
-    /// commitment whose signer device was revoked at `signer_roster_seq` may
-    /// be accepted IF AND ONLY IF a historical roster snapshot at
-    /// `(signer_root_generation, signer_roster_seq)` — signed by the SAME
-    /// pinned Owner `RPK_u` — shows the signer device `Active` and
-    /// `signer_roster_seq < latest roster.roster_seq`. A post-revocation
-    /// signature (signer roster state at/after the revocation sequence) ALWAYS
-    /// fails closed, even with this hint set.
+    /// Revocation semantics switch for genuine historical opens:
+    /// - `false` (default): a freshness commitment whose signer device is
+    ///   `Revoked` in the verified roster fails closed UNCONDITIONALLY — no
+    ///   historical roster snapshot can rescue it.
+    /// - `true`: a revoked signer may be accepted IF AND ONLY IF
+    ///   [`GateInputs::historical_roster`] proves a genuine pre-revocation
+    ///   snapshot at `(signer_root_generation, signer_roster_seq)` — signed by
+    ///   the SAME pinned Owner `RPK_u` — showing the signer device `Active` and
+    ///   `signer_roster_seq` strictly below the latest roster sequence. A
+    ///   post-revocation signature (signer roster state at/after the revocation
+    ///   sequence) ALWAYS fails closed, even with this flag set.
     pub pre_revocation_document: bool,
     /// Optional historical roster snapshot for genuine pre-revocation opens:
     /// the roster state at `(signer_root_generation, signer_roster_seq)` where
@@ -487,10 +506,10 @@ pub fn verify_before_decrypt(
     workspace_store: &WorkspaceStateStore,
     inputs: &GateInputs<'_>,
 ) -> Result<GateApproval> {
-    // Step 1 (read-only): identity root pin (TOFU on first verified encounter;
-    // constant-time `rpk_u` comparison against the user's ACTUAL Ed25519 root
-    // public key, monotonic `root_generation`/`roster_seq`). No store is
-    // mutated until every verification step (1–6) has passed.
+    // Step 1 (read-only): identity root pins (TOFU on first verified
+    // encounter; constant-time `rpk_u` comparison against each user's ACTUAL
+    // Ed25519 root public key, monotonic `root_generation`/`roster_seq`). No
+    // store is mutated until every verification step (1–6) has passed.
     let rpk_u = inputs.signer_root_key.as_bytes();
     if rpk_u.is_empty() {
         return Err(CliError::verification_failed("empty-rpk"));
@@ -508,34 +527,60 @@ pub fn verify_before_decrypt(
         }
     }
 
+    // The rotator's identity is verified against its OWN pin (TOFU + ct_eq).
+    // The rotator roster statement is signed by the rotator user's root key
+    // (`RSK_u`); the signature itself is checked against the pinned rotator
+    // `RPK_u` inside `verify_rotator_identity_step`.
+    let prior_rotator_identity = identity_store.pin(&inputs.rotator.statement.user_id)?;
+    if let Some(ref pin) = prior_rotator_identity {
+        let rotator_rpk = rotator_root_key(inputs)?;
+        let rotator_rpk_bytes = rotator_rpk.as_bytes();
+        if pin.rpk_u.len() != rotator_rpk_bytes.len()
+            || !bool::from(pin.rpk_u.as_slice().ct_eq(rotator_rpk_bytes))
+        {
+            return Err(CliError::PinRollbackDetected);
+        }
+        if inputs.rotator.statement.root_generation < pin.root_generation {
+            return Err(CliError::PinRollbackDetected);
+        }
+        if inputs.rotator.statement.roster_seq < pin.highest_roster_seq {
+            return Err(CliError::PinRollbackDetected);
+        }
+    }
+
     // Steps 2-6: statement signature verification, roster/revocation rules,
     // workspace/epoch monotonicity, freshness chaining, and blob SHA-256.
     let approval = verify_statement_chain(workspace_store, inputs)?;
 
-    // Step 7 (post-verification): advance and persist identity, workspace, and
-    // resource pins in ONE atomic locked transaction so a failed gate never
-    // leaves partial mutations behind.
+    // Step 7 (post-verification): advance and persist workspace + resource pins
+    // in ONE atomic locked transaction (single lock acquisition, single
+    // validation pass, single persist), then advance the identity pins. The
+    // identity cap is pre-checked above so a cap failure can never leave a
+    // mutated workspace store behind.
+    workspace_store.verify_and_advance_workspace_and_resource(
+        inputs.workspace_id,
+        inputs.resource_id,
+        approval.authority_seq,
+        approval.genesis_wk_version,
+        approval.wk_version,
+        &approval.wkek_key_commitment,
+        Some(inputs.signer_root_key.as_bytes()),
+        approval.revision,
+        &approval.blob_sha256,
+        inputs.freshness.statement.key_version,
+        Some(&inputs.freshness.statement.prev_blob_sha256),
+    )?;
     identity_store.verify_and_advance(
         &inputs.roster.statement.user_id,
         rpk_u,
         inputs.roster.statement.root_generation,
         inputs.roster.statement.roster_seq,
     )?;
-    workspace_store.verify_and_advance_workspace(
-        inputs.workspace_id,
-        approval.authority_seq,
-        approval.genesis_wk_version,
-        approval.wk_version,
-        &approval.wkek_key_commitment,
-    )?;
-    workspace_store.verify_and_advance_resource(
-        inputs.workspace_id,
-        inputs.resource_id,
-        approval.revision,
-        &approval.blob_sha256,
-        inputs.freshness.statement.key_version,
-        approval.authority_seq,
-        Some(&inputs.freshness.statement.prev_blob_sha256),
+    identity_store.verify_and_advance(
+        &inputs.rotator.statement.user_id,
+        rotator_root_key(inputs)?.as_bytes(),
+        inputs.rotator.statement.root_generation,
+        inputs.rotator.statement.roster_seq,
     )?;
     Ok(approval)
 }
@@ -559,8 +604,18 @@ fn verify_statement_chain(
     // historical snapshot at the signer's roster state proves Active).
     verify_roster_step(inputs)?;
 
+    // Step 2b: rotator identity — the rotator roster is signed by the rotator
+    // user's root key, verified against its own IdentityPinStore pin (TOFU +
+    // ct_eq) and required to hold an `Owner|Admin` role in the authority.
+    verify_rotator_identity_step(inputs)?;
+
     // Resolve the freshness writer device's DPK_d from the verified roster.
     let writer_dpk = writer_device_dpk(inputs)?;
+    // The freshness signer's user must be the roster's own user (the writer is
+    // the roster signer); a foreign signer fails closed.
+    if inputs.freshness.statement.signer_user_id != inputs.roster.statement.user_id {
+        return Err(CliError::verification_failed("freshness-signer-mismatch"));
+    }
 
     let prior_workspace = workspace_store.workspace_pin(inputs.workspace_id)?;
 
@@ -707,19 +762,20 @@ fn verify_roster_step(inputs: &GateInputs<'_>) -> Result<()> {
     {
         return Err(CliError::verification_failed("signer-roster-mismatch"));
     }
-    // Data-derived pre/post-revocation rule: a freshness commitment claiming a
-    // signer roster state at/after the revocation sequence (the current
-    // roster's `roster_seq`) fails closed whenever the signer device is
-    // Revoked — even on TOFU and even when `pre_revocation_document == true`.
-    // A genuine historical open claims a strictly older `roster_seq` (at the
-    // same root generation), proven by the historical roster snapshot verified
-    // below.
+    // Data-derived pre/post-revocation rule: a freshness commitment whose signer
+    // device is Revoked in the current verified roster fails closed UNLESS
+    // `pre_revocation_document` is set AND a genuine historical roster snapshot
+    // at (signer_root_generation, signer_roster_seq) — signed by the SAME
+    // pinned Owner RPK_u with signer_roster_seq strictly below the latest —
+    // proves the signer device was Active pre-revocation. When
+    // `pre_revocation_document` is false, a revoked signer device fails closed
+    // unconditionally: no historical snapshot can rescue it.
     let signer_revoked = roster
         .devices
         .iter()
         .any(|d| d.device_id == freshness.signer_device_id && d.status == DeviceStatus::Revoked);
     if signer_revoked {
-        if freshness.signer_roster_seq >= roster.roster_seq {
+        if !inputs.pre_revocation_document {
             return Err(CliError::verification_failed("revoked-signer"));
         }
         // Genuine historical open: require a historical roster snapshot at
@@ -767,18 +823,33 @@ fn verify_authority_step(
         ));
     }
     // The workspace Owner must be present in authority.members with the Owner
-    // role — an unpinned or non-member authority fails closed (no TOFU
-    // hijack of an already-pinned workspace).
-    let owner_present = inputs
-        .authority
-        .statement
-        .members
-        .iter()
-        .any(|m| m.role == veil_crypto::signing::WorkspaceRole::Owner);
+    // role — specifically the roster's OWN user (`roster.statement.user_id`)
+    // must hold `WorkspaceRole::Owner`. An attacker cannot TOFU-pin themselves
+    // as Owner of an already-pinned workspace: the authority statement is
+    // verified against the pinned Owner `RPK_u`, and for an already-pinned
+    // workspace the signer root key must constant-time equal the persisted
+    // `owner_rpk_u` (cross-user workspace-hijack defense).
+    let owner_present = member_role(
+        &inputs.authority.statement,
+        inputs.roster.statement.user_id.as_str(),
+    ) == Some(veil_crypto::signing::WorkspaceRole::Owner);
     if !owner_present {
         return Err(CliError::verification_failed("owner-absent"));
     }
     if let Some(ws_pin) = prior_workspace {
+        if let Some(pinned_owner_hex) = ws_pin.owner_rpk_u.as_deref() {
+            let pinned_owner =
+                hex::decode(pinned_owner_hex.as_bytes()).map_err(|_| CliError::PinFileCorrupt)?;
+            let signer_root = inputs.signer_root_key.as_bytes();
+            if pinned_owner.len() != signer_root.len()
+                || !bool::from(pinned_owner.as_slice().ct_eq(signer_root))
+            {
+                return Err(CliError::PinRollbackDetected);
+            }
+        } else {
+            // A legacy pre-owner-binding pin file is upgraded on the first
+            // verified advance (TOFU); the store binds it there.
+        }
         if inputs.authority.statement.authority_seq < ws_pin.authority_seq {
             return Err(CliError::PinRollbackDetected);
         }
@@ -809,26 +880,11 @@ fn verify_wkek_epoch_step(
     if epoch.wk_version < inputs.authority.statement.genesis_wk_version {
         return Err(CliError::verification_failed("stale-wkek-epoch"));
     }
-    // The WKEK epoch commitment signature is verified against the rotator's
-    // DPK_d resolved from the verified roster (see below); the epoch's own
-    // `wk_version` monotonicity is enforced against the pinned workspace state.
-    // The rotator must be a write-capable role (Owner|Admin) in the verified
-    // authority membership. The epoch commitment itself is verified against the
-    // rotator's DPK_d resolved from the verified roster.
-    let rotator_role = member_role(
-        &inputs.authority.statement,
-        inputs.freshness.statement.signer_user_id.as_str(),
-    )
-    .ok_or_else(|| CliError::verification_failed("rotator-absent"))?;
-    if !matches!(
-        rotator_role,
-        veil_crypto::signing::WorkspaceRole::Owner | veil_crypto::signing::WorkspaceRole::Admin
-    ) {
-        return Err(CliError::verification_failed("rotator-role-forbidden"));
-    }
-    // The epoch commitment must verify against a device key registered in the
-    // verified roster (the rotator's DPK_d).
-    let rotator_dpk = device_dpk_for_user(inputs)?;
+    // The WKEK epoch commitment is verified against the rotator's own
+    // `DPK_d`: exactly one of the rotator roster's `Active` devices must
+    // strictly verify the epoch signature (fail closed if none does). The
+    // rotator's `Owner|Admin` role is enforced by `verify_rotator_identity_step`.
+    let rotator_dpk = rotator_epoch_dpk(inputs)?;
     verify_signature(&inputs.wkek_epoch, &rotator_dpk)?;
     if let Some(ws_pin) = prior_workspace {
         if epoch.wk_version < ws_pin.wk_version {
@@ -837,34 +893,86 @@ fn verify_wkek_epoch_step(
     }
     Ok(())
 }
-/// Resolve the rotator's `DPK_d` from the verified roster: the rotator's
-/// membership role (`Owner|Admin`) is enforced by the caller against the
-/// authority statement; the roster itself does not carry per-device user
-/// bindings, so the rotator key is the first `Active` device's `ed25519_dpk`.
-/// Returns the strict `VerifyingKey` for that device's `ed25519_dpk`.
-fn device_dpk_for_user(inputs: &GateInputs<'_>) -> Result<ed25519_dalek::VerifyingKey> {
-    let device = inputs
-        .roster
-        .statement
-        .devices
-        .iter()
-        .find(|d| d.status == DeviceStatus::Active)
-        .or_else(|| {
-            // A genuine historical (pre-revocation) open may arrive with a
-            // roster whose signer device is already Revoked; the rotator key
-            // is then resolved from the historical roster snapshot (whose
-            // signature and Active status are enforced by `verify_roster_step`).
-            inputs
-                .historical_roster
-                .as_ref()?
-                .statement
-                .devices
-                .iter()
-                .find(|d| d.status == DeviceStatus::Active)
-        })
-        .ok_or_else(|| CliError::verification_failed("signer-device-absent"))?;
-    ed25519_dalek::VerifyingKey::from_bytes(&device.ed25519_dpk)
-        .map_err(|_| CliError::verification_failed("invalid-device-dpk"))
+/// Step 2b verification: the WKEK-epoch rotator user's identity.
+///
+/// The rotator roster statement is signed by the rotator user's root key
+/// (`RSK_u`). The signature is verified against the rotator user's pinned
+/// `RPK_u` from the [`IdentityPinStore`] (TOFU on first verified encounter;
+/// constant-time comparison against the pin is enforced by the caller in
+/// Step 1 and by [`IdentityPinStore::verify_and_advance`] at persist time).
+/// The rotator user must hold an `Owner|Admin` role in the authority
+/// statement; the WKEK epoch commitment itself is verified against one of the
+/// rotator's `Active` device keys in `verify_wkek_epoch_step`.
+fn verify_rotator_identity_step(inputs: &GateInputs<'_>) -> Result<()> {
+    let rotator_rpk = rotator_root_key(inputs)?;
+    verify_signature(&inputs.rotator, &rotator_rpk)?;
+    let rotator_role = member_role(
+        &inputs.authority.statement,
+        inputs.rotator.statement.user_id.as_str(),
+    )
+    .ok_or_else(|| CliError::verification_failed("rotator-absent"))?;
+    if !matches!(
+        rotator_role,
+        veil_crypto::signing::WorkspaceRole::Owner | veil_crypto::signing::WorkspaceRole::Admin
+    ) {
+        return Err(CliError::verification_failed("rotator-role-forbidden"));
+    }
+    // A rotator roster may not list duplicate devices (same tampering signal as
+    // the primary roster).
+    let mut seen_devices: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for device in &inputs.rotator.statement.devices {
+        if !seen_devices.insert(device.device_id.as_str()) {
+            return Err(CliError::verification_failed("duplicate-roster-device"));
+        }
+    }
+    Ok(())
+}
+
+/// Recover the rotator user's root verifying key (`RPK_u`) from the signed
+/// rotator roster statement.
+///
+/// The canonical transcript does not embed the signer's public key, so the
+/// rotator `RPK_u` is recovered by testing each roster device's `ed25519_dpk`
+/// against the statement's strict signature (Ed25519 keys are not self-binding;
+/// the roster statement itself carries no root-key field). The recovered key is
+/// TOFU-pinned on first verified encounter and bound constant-time against the
+/// [`IdentityPinStore`] pin on every subsequent encounter (Step 1 read path),
+/// so a silent root-key swap fails closed.
+fn rotator_root_key(inputs: &GateInputs<'_>) -> Result<ed25519_dalek::VerifyingKey> {
+    for device in &inputs.rotator.statement.devices {
+        if let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&device.ed25519_dpk) {
+            if verify_signature(&inputs.rotator, &vk).is_ok() {
+                return Ok(vk);
+            }
+        }
+    }
+    Err(CliError::verification_failed("rotator-root-absent"))
+}
+
+/// Resolve the WKEK-epoch signing key: the rotator's `DPK_d` — the unique
+/// `Active` device in the rotator roster whose `ed25519_dpk` strictly verifies
+/// the epoch commitment signature. Fails closed when no `Active` rotator device
+/// verifies (including the case where every rotator device is `Revoked`).
+fn rotator_epoch_dpk(inputs: &GateInputs<'_>) -> Result<ed25519_dalek::VerifyingKey> {
+    let mut verified: Option<ed25519_dalek::VerifyingKey> = None;
+    for device in &inputs.rotator.statement.devices {
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&device.ed25519_dpk)
+            .map_err(|_| CliError::verification_failed("invalid-device-dpk"))?;
+        // Strict verification: a tampered epoch signature (e.g. malleable
+        // high-S or small-order R) must never match ANY rotator device key.
+        if verify_signature(&inputs.wkek_epoch, &vk).is_ok() {
+            if device.status != DeviceStatus::Active {
+                // The epoch may only be signed by an ACTIVE rotator device.
+                return Err(CliError::verification_failed("rotator-device-absent"));
+            }
+            if verified.is_some() {
+                // Ambiguous rotator key: fail closed rather than guess.
+                return Err(CliError::verification_failed("rotator-dpk-ambiguous"));
+            }
+            verified = Some(vk);
+        }
+    }
+    verified.ok_or_else(|| CliError::verification_failed("rotator-device-absent"))
 }
 
 /// Step 5 verification: freshness commitment signature against the writer
@@ -1195,6 +1303,7 @@ mod tests {
             workspace_id: &fx.workspace_id,
             resource_id: &fx.resource_id,
             roster: roster(fx, DeviceStatus::Active),
+            rotator: roster(fx, DeviceStatus::Active),
             signer_root_key: &fx.signer_root_key,
             authority: authority(fx),
             wkek_epoch: epoch(fx),

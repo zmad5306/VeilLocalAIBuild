@@ -56,6 +56,14 @@ pub struct WorkspacePin {
     pub wk_version: u64,
     /// WKEK key commitment (public hash of the WKEK; never the WKEK itself).
     pub wkek_key_commitment: Hex32,
+    /// Hex of the workspace Owner's Ed25519 public key (`RPK_u`). Every
+    /// subsequent authority statement for this workspace must be signed by
+    /// this key (constant-time comparison) — a silent root-key swap or
+    /// cross-user workspace hijack fails closed. `None` only for legacy
+    /// pre-owner-binding pin files, which are upgraded on first verified
+    /// advance.
+    #[serde(default)]
+    pub owner_rpk_u: Option<Hex32>,
 }
 
 /// Persisted monotonic freshness pins for one resource (document).
@@ -181,6 +189,36 @@ impl WorkspaceStateStore {
         wk_version: u64,
         wkek_key_commitment: &[u8; 32],
     ) -> Result<()> {
+        self.verify_and_advance_workspace_with_owner(
+            workspace,
+            authority_seq,
+            genesis_wk_version,
+            wk_version,
+            wkek_key_commitment,
+            None,
+        )
+    }
+
+    /// Advance the workspace pin with an explicit Owner root-key binding.
+    ///
+    /// When `owner_rpk_u` is `Some`, the workspace's Owner public key is
+    /// TOFU-pinned on first insert and enforced with constant-time equality on
+    /// every subsequent advance: a different root key fails closed with
+    /// [`CliError::PinRollbackDetected`] (cross-user workspace hijack).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::verify_and_advance_workspace`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_advance_workspace_with_owner(
+        &self,
+        workspace: &WorkspaceId,
+        authority_seq: u64,
+        genesis_wk_version: u64,
+        wk_version: u64,
+        wkek_key_commitment: &[u8; 32],
+        owner_rpk_u: Option<&[u8]>,
+    ) -> Result<()> {
         let _lock = PinFileLock::acquire(&self.path, self.lock_timeout)?;
         let mut file = self.load()?;
         let key = workspace.as_str().to_owned();
@@ -199,20 +237,58 @@ impl WorkspaceStateStore {
                         genesis_wk_version,
                         wk_version,
                         wkek_key_commitment: hex::encode(wkek_key_commitment),
+                        owner_rpk_u: owner_rpk_u.map(hex::encode),
                     },
                 );
             }
             Some(pin) => {
-                if authority_seq < pin.authority_seq {
+                // Copy the pinned scalars out up front so the immutable borrow
+                // of the map entry ends here and later `get_mut` calls are free.
+                let (pinned_owner_hex, pinned_wkek_hex) =
+                    (pin.owner_rpk_u.clone(), pin.wkek_key_commitment.clone());
+                let owner_mismatch = if let Some(owner) = owner_rpk_u {
+                    match pinned_owner_hex.as_deref() {
+                        Some(pinned_hex) => {
+                            let pinned: Vec<u8> =
+                                hex::decode(pinned_hex).map_err(|_| CliError::PinFileCorrupt)?;
+                            pinned.len() != owner.len()
+                                || !bool::from(pinned.as_slice().ct_eq(owner))
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if owner_mismatch {
                     return Err(CliError::PinRollbackDetected);
                 }
-                if wk_version < pin.wk_version {
+                let owner_upgrade = owner_rpk_u.is_some() && pinned_owner_hex.is_none();
+                if owner_upgrade {
+                    if let Some(owner) = owner_rpk_u {
+                        let entry = file
+                            .workspaces
+                            .get_mut(&key)
+                            .ok_or(CliError::PinRollbackDetected)?;
+                        entry.owner_rpk_u = Some(hex::encode(owner));
+                    }
+                }
+                let (pinned_authority_seq, pinned_wk_version, pinned_genesis_wk_version) = {
+                    let p = file
+                        .workspaces
+                        .get(&key)
+                        .ok_or(CliError::PinRollbackDetected)?;
+                    (p.authority_seq, p.wk_version, p.genesis_wk_version)
+                };
+                if authority_seq < pinned_authority_seq {
+                    return Err(CliError::PinRollbackDetected);
+                }
+                if wk_version < pinned_wk_version {
                     return Err(CliError::PinRollbackDetected);
                 }
                 // The genesis WKEK version is an IMMUTABLE floor: a lowered
                 // genesis version is a rollback of the workspace's key history
                 // and fails closed (never silently absorbed via min()).
-                if genesis_wk_version < pin.genesis_wk_version {
+                if genesis_wk_version < pinned_genesis_wk_version {
                     return Err(CliError::PinRollbackDetected);
                 }
                 // Same-epoch equivocation: while the WKEK epoch version is
@@ -220,8 +296,8 @@ impl WorkspaceStateStore {
                 // commitment at the same epoch means the server is trying to
                 // swap the epoch key without a rotation — fail closed with
                 // constant-time comparison.
-                if wk_version == pin.wk_version {
-                    let pinned: [u8; 32] = hex::decode(pin.wkek_key_commitment.as_bytes())
+                if wk_version == pinned_wk_version {
+                    let pinned: [u8; 32] = hex::decode(pinned_wkek_hex.as_bytes())
                         .ok()
                         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
                         .ok_or(CliError::PinFileCorrupt)?;
@@ -420,6 +496,200 @@ impl WorkspaceStateStore {
             .count()
     }
 
+    /// Atomically verify and advance BOTH the workspace and resource pins in a
+    /// single locked load/validate/persist transaction.
+    ///
+    /// The lock is acquired exactly once and the pin file is loaded once; all
+    /// validations (workspace caps, monotonicity, same-epoch WKEK commitment
+    /// equivocation, Owner root-key binding, resource revision/key-version/
+    /// authority-sequence monotonicity, and `prev_blob_sha256` chaining) run
+    /// fully in memory before anything is persisted. On ANY validation failure
+    /// the on-disk pin file is left byte-for-byte unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::PinCapExceeded`], [`CliError::PinRollbackDetected`],
+    /// or [`CliError::PinFileCorrupt`] on any fail-closed condition — with zero
+    /// persisted mutation — plus I/O errors from the hardened pin-file layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_advance_workspace_and_resource(
+        &self,
+        workspace: &WorkspaceId,
+        resource: &ResourceId,
+        authority_seq: u64,
+        genesis_wk_version: u64,
+        wk_version: u64,
+        wkek_key_commitment: &[u8; 32],
+        owner_rpk_u: Option<&[u8]>,
+        revision: u64,
+        blob_sha256: &[u8; 32],
+        key_version: u64,
+        prev_blob_sha256: Option<&[u8; 32]>,
+    ) -> Result<()> {
+        let _lock = PinFileLock::acquire(&self.path, self.lock_timeout)?;
+        let mut file = self.load()?;
+
+        // ---- Workspace validation + in-memory mutation ----
+        let ws_key = workspace.as_str().to_owned();
+        match file.workspaces.get(&ws_key) {
+            None => {
+                if file.workspaces.len() >= self.max_pinned_workspaces {
+                    return Err(CliError::pin_cap_exceeded(
+                        PinCapKind::Count,
+                        self.max_pinned_workspaces,
+                    ));
+                }
+                file.workspaces.insert(
+                    ws_key,
+                    WorkspacePin {
+                        authority_seq,
+                        genesis_wk_version,
+                        wk_version,
+                        wkek_key_commitment: hex::encode(wkek_key_commitment),
+                        owner_rpk_u: owner_rpk_u.map(hex::encode),
+                    },
+                );
+            }
+            Some(pin) => {
+                // Copy the pinned scalars out up front so the immutable borrow
+                // of the map entry ends here and later `get_mut` calls are free.
+                let (pinned_owner_hex, pinned_wkek_hex) =
+                    (pin.owner_rpk_u.clone(), pin.wkek_key_commitment.clone());
+                // Owner binding (constant-time; immutable once pinned).
+                let owner_mismatch = if let Some(owner) = owner_rpk_u {
+                    match pinned_owner_hex.as_deref() {
+                        Some(pinned_hex) => {
+                            let pinned: Vec<u8> =
+                                hex::decode(pinned_hex).map_err(|_| CliError::PinFileCorrupt)?;
+                            pinned.len() != owner.len()
+                                || !bool::from(pinned.as_slice().ct_eq(owner))
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if owner_mismatch {
+                    return Err(CliError::PinRollbackDetected);
+                }
+                if let Some(owner) = owner_rpk_u {
+                    if pinned_owner_hex.is_none() {
+                        let entry = file
+                            .workspaces
+                            .get_mut(&ws_key)
+                            .ok_or(CliError::PinRollbackDetected)?;
+                        entry.owner_rpk_u = Some(hex::encode(owner));
+                    }
+                }
+                let (pinned_authority_seq, pinned_wk_version, pinned_genesis_wk_version) = {
+                    let p = file
+                        .workspaces
+                        .get(&ws_key)
+                        .ok_or(CliError::PinRollbackDetected)?;
+                    (p.authority_seq, p.wk_version, p.genesis_wk_version)
+                };
+                if authority_seq < pinned_authority_seq {
+                    return Err(CliError::PinRollbackDetected);
+                }
+                if wk_version < pinned_wk_version {
+                    return Err(CliError::PinRollbackDetected);
+                }
+                if genesis_wk_version < pinned_genesis_wk_version {
+                    return Err(CliError::PinRollbackDetected);
+                }
+                if wk_version == pinned_wk_version {
+                    let pinned: [u8; 32] = hex::decode(pinned_wkek_hex.as_bytes())
+                        .ok()
+                        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                        .ok_or(CliError::PinFileCorrupt)?;
+                    if wkek_key_commitment.ct_eq(&pinned).unwrap_u8() != 1u8 {
+                        return Err(CliError::PinRollbackDetected);
+                    }
+                    let entry = file
+                        .workspaces
+                        .get_mut(&ws_key)
+                        .ok_or(CliError::PinRollbackDetected)?;
+                    entry.authority_seq = entry.authority_seq.max(authority_seq);
+                    entry.genesis_wk_version = entry.genesis_wk_version.max(genesis_wk_version);
+                } else {
+                    let entry = file
+                        .workspaces
+                        .get_mut(&ws_key)
+                        .ok_or(CliError::PinRollbackDetected)?;
+                    entry.authority_seq = entry.authority_seq.max(authority_seq);
+                    entry.genesis_wk_version = entry.genesis_wk_version.max(genesis_wk_version);
+                    entry.wk_version = entry.wk_version.max(wk_version);
+                    entry.wkek_key_commitment = hex::encode(wkek_key_commitment);
+                }
+            }
+        }
+
+        // ---- Resource validation + in-memory mutation ----
+        let res_key = resource_key(workspace, resource);
+        match file.resources.get(&res_key) {
+            None => {
+                if self.resource_count(&file, workspace) >= self.max_pinned_resources {
+                    return Err(CliError::pin_cap_exceeded(
+                        PinCapKind::Count,
+                        self.max_pinned_resources,
+                    ));
+                }
+                if revision == 1 && prev_blob_sha256.is_some_and(|prev| *prev != [0u8; 32]) {
+                    return Err(CliError::PinRollbackDetected);
+                }
+                if revision > 1 && prev_blob_sha256.is_some_and(|prev| *prev == [0u8; 32]) {
+                    return Err(CliError::PinRollbackDetected);
+                }
+                file.resources.insert(
+                    res_key,
+                    ResourcePin {
+                        highest_revision: revision,
+                        last_blob_sha256: hex::encode(blob_sha256),
+                        last_key_version: key_version,
+                        last_authority_seq: authority_seq,
+                    },
+                );
+            }
+            Some(pin) => {
+                if revision < pin.highest_revision {
+                    return Err(CliError::PinRollbackDetected);
+                }
+                if key_version < pin.last_key_version {
+                    return Err(CliError::PinRollbackDetected);
+                }
+                if authority_seq < pin.last_authority_seq {
+                    return Err(CliError::PinRollbackDetected);
+                }
+                if let Some(prev) = prev_blob_sha256 {
+                    let pinned_last: [u8; 32] = hex::decode(pin.last_blob_sha256.as_bytes())
+                        .ok()
+                        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                        .ok_or(CliError::PinFileCorrupt)?;
+                    if revision == pin.highest_revision {
+                        if blob_sha256.ct_eq(&pinned_last).unwrap_u8() != 1u8 {
+                            return Err(CliError::PinRollbackDetected);
+                        }
+                    } else if prev.ct_eq(&pinned_last).unwrap_u8() != 1u8 {
+                        return Err(CliError::PinRollbackDetected);
+                    }
+                }
+                let entry = file
+                    .resources
+                    .get_mut(&res_key)
+                    .ok_or(CliError::PinRollbackDetected)?;
+                entry.highest_revision = entry.highest_revision.max(revision);
+                entry.last_key_version = entry.last_key_version.max(key_version);
+                entry.last_authority_seq = entry.last_authority_seq.max(authority_seq);
+                if revision > 0 {
+                    entry.last_blob_sha256 = hex::encode(blob_sha256);
+                }
+            }
+        }
+
+        // ---- Single atomic persist: reached only when ALL validations passed ----
+        self.persist(&file)
+    }
+
     /// Load and structurally validate the on-disk pin file.
     fn load(&self) -> Result<WorkspaceStateFile> {
         let file: WorkspaceStateFile = pin_file::read_pin_json(&self.path)?;
@@ -491,6 +761,7 @@ mod tests {
         assert_eq!(pin.genesis_wk_version, 1);
         assert_eq!(pin.wk_version, 1);
         assert_eq!(pin.wkek_key_commitment, hex::encode([3u8; 32]));
+        assert_eq!(pin.owner_rpk_u, None);
 
         // Forward progress is accepted.
         store
@@ -846,6 +1117,237 @@ mod tests {
         }
         let store = WorkspaceStateStore::open(&path).unwrap();
         assert_eq!(store.pinned_workspace_count().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn owner_rpk_u_tofu_pin_and_ct_enforcement() {
+        let path = temp_path("owner-pin");
+        let store = WorkspaceStateStore::open(&path).unwrap();
+        // TOFU: first verified advance pins the owner root key.
+        store
+            .verify_and_advance_workspace_with_owner(
+                &ws("w1"),
+                1,
+                1,
+                1,
+                &[3u8; 32],
+                Some(&[7u8; 32]),
+            )
+            .unwrap();
+        let pin = store.workspace_pin(&ws("w1")).unwrap().unwrap();
+        assert_eq!(
+            pin.owner_rpk_u.as_deref(),
+            Some(hex::encode([7u8; 32]).as_str())
+        );
+        // Same owner key: accepted.
+        store
+            .verify_and_advance_workspace_with_owner(
+                &ws("w1"),
+                2,
+                1,
+                2,
+                &[4u8; 32],
+                Some(&[7u8; 32]),
+            )
+            .unwrap();
+        // Cross-user hijack attempt: a different root key fails closed.
+        assert_eq!(
+            store
+                .verify_and_advance_workspace_with_owner(
+                    &ws("w1"),
+                    3,
+                    1,
+                    2,
+                    &[4u8; 32],
+                    Some(&[8u8; 32])
+                )
+                .err(),
+            Some(CliError::PinRollbackDetected)
+        );
+        // Legacy 5-arg advance (no owner binding) must NOT clear an existing pin.
+        store
+            .verify_and_advance_workspace(&ws("w1"), 4, 1, 2, &[4u8; 32])
+            .unwrap();
+        let pin = store.workspace_pin(&ws("w1")).unwrap().unwrap();
+        assert_eq!(
+            pin.owner_rpk_u.as_deref(),
+            Some(hex::encode([7u8; 32]).as_str())
+        );
+        // Legacy pin file without owner binding is upgraded on first owner-bound advance.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let mut parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        parsed["workspaces"]["w1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("owner_rpk_u");
+        std::fs::write(&path, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        store
+            .verify_and_advance_workspace_with_owner(
+                &ws("w1"),
+                5,
+                1,
+                2,
+                &[4u8; 32],
+                Some(&[9u8; 32]),
+            )
+            .unwrap();
+        let pin = store.workspace_pin(&ws("w1")).unwrap().unwrap();
+        assert_eq!(
+            pin.owner_rpk_u.as_deref(),
+            Some(hex::encode([9u8; 32]).as_str())
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn combined_advance_is_atomic_on_resource_cap_failure() {
+        let path = temp_path("combined-atomic");
+        let store = WorkspaceStateStore::with_limits(&path, 4, 1, LOCK_TIMEOUT).unwrap();
+        // Seed: workspace pinned, resource r1 pinned (cap reached).
+        store
+            .verify_and_advance_workspace_with_owner(
+                &ws("w1"),
+                1,
+                1,
+                1,
+                &[1u8; 32],
+                Some(&[7u8; 32]),
+            )
+            .unwrap();
+        store
+            .verify_and_advance_resource(&ws("w1"), &res("r1"), 1, &[9u8; 32], 1, 1, None)
+            .unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        // Combined advance with a NEW resource exceeds the cap: must fail with
+        // zero persisted mutation (workspace + resource pins unchanged on disk).
+        assert_eq!(
+            store
+                .verify_and_advance_workspace_and_resource(
+                    &ws("w1"),
+                    &res("r2"),
+                    2,
+                    1,
+                    2,
+                    &[2u8; 32],
+                    Some(&[7u8; 32]),
+                    1,
+                    &[8u8; 32],
+                    1,
+                    Some(&[0u8; 32]),
+                )
+                .err(),
+            Some(CliError::pin_cap_exceeded(PinCapKind::Count, 1))
+        );
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(before, after, "failed combined advance must not persist");
+        // Combined advance with the SAME resource succeeds and persists once.
+        store
+            .verify_and_advance_workspace_and_resource(
+                &ws("w1"),
+                &res("r1"),
+                2,
+                1,
+                2,
+                &[2u8; 32],
+                Some(&[7u8; 32]),
+                2,
+                &[10u8; 32],
+                2,
+                Some(&[9u8; 32]),
+            )
+            .unwrap();
+        let pin = store.workspace_pin(&ws("w1")).unwrap().unwrap();
+        assert_eq!(pin.authority_seq, 2);
+        assert_eq!(pin.wk_version, 2);
+        let res_pin = store.resource_pin(&ws("w1"), &res("r1")).unwrap().unwrap();
+        assert_eq!(res_pin.highest_revision, 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn combined_advance_owner_mismatch_and_wkek_equivocation_fail_closed() {
+        let path = temp_path("combined-owner-equiv");
+        let store = WorkspaceStateStore::open(&path).unwrap();
+        store
+            .verify_and_advance_workspace_and_resource(
+                &ws("w1"),
+                &res("r1"),
+                1,
+                1,
+                1,
+                &[1u8; 32],
+                Some(&[7u8; 32]),
+                1,
+                &[2u8; 32],
+                1,
+                Some(&[0u8; 32]),
+            )
+            .unwrap();
+        // Owner mismatch fails closed.
+        assert_eq!(
+            store
+                .verify_and_advance_workspace_and_resource(
+                    &ws("w1"),
+                    &res("r1"),
+                    2,
+                    1,
+                    1,
+                    &[1u8; 32],
+                    Some(&[8u8; 32]),
+                    2,
+                    &[3u8; 32],
+                    1,
+                    Some(&[2u8; 32]),
+                )
+                .err(),
+            Some(CliError::PinRollbackDetected)
+        );
+        // Same-epoch WKEK commitment equivocation fails closed.
+        assert_eq!(
+            store
+                .verify_and_advance_workspace_and_resource(
+                    &ws("w1"),
+                    &res("r1"),
+                    2,
+                    1,
+                    1,
+                    &[9u8; 32],
+                    Some(&[7u8; 32]),
+                    2,
+                    &[3u8; 32],
+                    1,
+                    Some(&[2u8; 32]),
+                )
+                .err(),
+            Some(CliError::PinRollbackDetected)
+        );
+        // Malformed pinned hex in the wkek commitment fails with PinFileCorrupt.
+        // The equivocation check only runs when the observed wk_version equals
+        // the pinned one, so this call keeps wk_version at the pinned epoch (1).
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let mut parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        parsed["workspaces"]["w1"]["wkek_key_commitment"] =
+            serde_json::Value::String("zzzz".into());
+        std::fs::write(&path, serde_json::to_vec(&parsed).unwrap()).unwrap();
+        assert_eq!(
+            store
+                .verify_and_advance_workspace_and_resource(
+                    &ws("w1"),
+                    &res("r1"),
+                    2,
+                    1,
+                    1,
+                    &[1u8; 32],
+                    Some(&[7u8; 32]),
+                    2,
+                    &[3u8; 32],
+                    1,
+                    Some(&[2u8; 32]),
+                )
+                .err(),
+            Some(CliError::PinFileCorrupt)
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
