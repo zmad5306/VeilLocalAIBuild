@@ -240,7 +240,11 @@ impl ManifestDecryptor for RealManifestDecryptor {
         // The WKEK held by this decryptor must constant-time equal the
         // gate-approved `wkek_key_commitment` (a mismatched WKEK never
         // decrypts, even if the AEAD tag would somehow pass).
-        if veil_crypto::signing::wkek_key_commitment(&self.wkek) != approval.wkek_key_commitment {
+        if veil_crypto::signing::wkek_key_commitment(&self.wkek)
+            .ct_eq(&approval.wkek_key_commitment)
+            .unwrap_u8()
+            != 1u8
+        {
             return Err(CliError::verification_failed("wkek-commitment-mismatch"));
         }
         // `open_manifest` strictly validates the manifest and returns the
@@ -461,6 +465,13 @@ pub struct GateInputs<'a> {
     /// Owner MUST appear in `authority.members` with
     /// [`veil_crypto::signing::WorkspaceRole::Owner`].
     pub signer_root_key: &'a ed25519_dalek::VerifyingKey,
+    /// Ed25519 verifying key for the WKEK-epoch rotator user's root key
+    /// (`RPK_u`). The rotator roster statement MUST be signed by this key.
+    /// Ed25519 keys are not self-binding, so the caller must supply the root
+    /// key explicitly — it is NEVER recovered from the (untrusted) roster
+    /// device list (docs/architecture/02 §5.2: `RPK_u` is an account root,
+    /// not a `DeviceRecord`).
+    pub rotator_root_key: &'a ed25519_dalek::VerifyingKey,
     /// Signed workspace authority statement.
     pub authority: SignedStatement<WorkspaceAuthorityStatement>,
     /// Signed WKEK epoch commitment.
@@ -527,14 +538,13 @@ pub fn verify_before_decrypt(
         }
     }
 
-    // The rotator's identity is verified against its OWN pin (TOFU + ct_eq).
-    // The rotator roster statement is signed by the rotator user's root key
-    // (`RSK_u`); the signature itself is checked against the pinned rotator
-    // `RPK_u` inside `verify_rotator_identity_step`.
+    // The rotator's identity is verified against its OWN pin (TOFU + ct_eq)
+    // using the CALLER-SUPPLIED rotator root key (`inputs.rotator_root_key`).
+    // Ed25519 keys are not self-binding, so the root key must never be
+    // recovered from the untrusted roster device list.
     let prior_rotator_identity = identity_store.pin(&inputs.rotator.statement.user_id)?;
     if let Some(ref pin) = prior_rotator_identity {
-        let rotator_rpk = rotator_root_key(inputs)?;
-        let rotator_rpk_bytes = rotator_rpk.as_bytes();
+        let rotator_rpk_bytes = inputs.rotator_root_key.as_bytes();
         if pin.rpk_u.len() != rotator_rpk_bytes.len()
             || !bool::from(pin.rpk_u.as_slice().ct_eq(rotator_rpk_bytes))
         {
@@ -552,11 +562,16 @@ pub fn verify_before_decrypt(
     // workspace/epoch monotonicity, freshness chaining, and blob SHA-256.
     let approval = verify_statement_chain(workspace_store, inputs)?;
 
-    // Step 7 (post-verification): advance and persist workspace + resource pins
-    // in ONE atomic locked transaction (single lock acquisition, single
-    // validation pass, single persist), then advance the identity pins. The
-    // identity cap is pre-checked above so a cap failure can never leave a
-    // mutated workspace store behind.
+    // Step 7 (post-verification): pre-check the identity cap BEFORE any store
+    // mutation, then advance and persist workspace + resource pins in ONE
+    // atomic locked transaction (single lock acquisition, single validation
+    // pass, single persist), then advance the identity pins. The identity-cap
+    // pre-check runs first so a cap failure can never leave a mutated
+    // workspace store behind.
+    identity_store.can_fit_new_users(&[
+        &inputs.roster.statement.user_id,
+        &inputs.rotator.statement.user_id,
+    ])?;
     workspace_store.verify_and_advance_workspace_and_resource(
         inputs.workspace_id,
         inputs.resource_id,
@@ -578,7 +593,7 @@ pub fn verify_before_decrypt(
     )?;
     identity_store.verify_and_advance(
         &inputs.rotator.statement.user_id,
-        rotator_root_key(inputs)?.as_bytes(),
+        inputs.rotator_root_key.as_bytes(),
         inputs.rotator.statement.root_generation,
         inputs.rotator.statement.roster_seq,
     )?;
@@ -788,6 +803,15 @@ fn verify_roster_step(inputs: &GateInputs<'_>) -> Result<()> {
             .ok_or(CliError::verification_failed("revoked-signer"))?;
         verify_signature(historical, inputs.signer_root_key)?;
         let hist = &historical.statement;
+        // Reject duplicate `device_id` entries in the historical snapshot too
+        // (same tampering signal as the primary/rotator rosters).
+        let mut seen_hist_devices: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+        for device in &hist.devices {
+            if !seen_hist_devices.insert(device.device_id.as_str()) {
+                return Err(CliError::verification_failed("duplicate-roster-device"));
+            }
+        }
         if hist.user_id != roster.user_id
             || hist.root_generation != freshness.signer_root_generation
             || hist.roster_seq != freshness.signer_roster_seq
@@ -904,8 +928,10 @@ fn verify_wkek_epoch_step(
 /// statement; the WKEK epoch commitment itself is verified against one of the
 /// rotator's `Active` device keys in `verify_wkek_epoch_step`.
 fn verify_rotator_identity_step(inputs: &GateInputs<'_>) -> Result<()> {
-    let rotator_rpk = rotator_root_key(inputs)?;
-    verify_signature(&inputs.rotator, &rotator_rpk)?;
+    // The rotator roster statement is verified strictly against the
+    // CALLER-SUPPLIED rotator root key (`inputs.rotator_root_key`). The root
+    // key is never recovered from the (untrusted) roster device list.
+    verify_signature(&inputs.rotator, inputs.rotator_root_key)?;
     let rotator_role = member_role(
         &inputs.authority.statement,
         inputs.rotator.statement.user_id.as_str(),
@@ -926,27 +952,6 @@ fn verify_rotator_identity_step(inputs: &GateInputs<'_>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Recover the rotator user's root verifying key (`RPK_u`) from the signed
-/// rotator roster statement.
-///
-/// The canonical transcript does not embed the signer's public key, so the
-/// rotator `RPK_u` is recovered by testing each roster device's `ed25519_dpk`
-/// against the statement's strict signature (Ed25519 keys are not self-binding;
-/// the roster statement itself carries no root-key field). The recovered key is
-/// TOFU-pinned on first verified encounter and bound constant-time against the
-/// [`IdentityPinStore`] pin on every subsequent encounter (Step 1 read path),
-/// so a silent root-key swap fails closed.
-fn rotator_root_key(inputs: &GateInputs<'_>) -> Result<ed25519_dalek::VerifyingKey> {
-    for device in &inputs.rotator.statement.devices {
-        if let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&device.ed25519_dpk) {
-            if verify_signature(&inputs.rotator, &vk).is_ok() {
-                return Ok(vk);
-            }
-        }
-    }
-    Err(CliError::verification_failed("rotator-root-absent"))
 }
 
 /// Resolve the WKEK-epoch signing key: the rotator's `DPK_d` — the unique
@@ -1305,6 +1310,7 @@ mod tests {
             roster: roster(fx, DeviceStatus::Active),
             rotator: roster(fx, DeviceStatus::Active),
             signer_root_key: &fx.signer_root_key,
+            rotator_root_key: &fx.signer_root_key,
             authority: authority(fx),
             wkek_epoch: epoch(fx),
             freshness: freshness(fx),

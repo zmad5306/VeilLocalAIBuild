@@ -219,6 +219,38 @@ impl IdentityPinStore {
         Ok(self.load()?.pins.len())
     }
 
+    /// Read-only capacity pre-check: verify the pin file has room for all
+    /// `new_users` identities BEFORE any store mutation.
+    ///
+    /// Loads the pin file under the [`PinFileLock`] and counts only users not
+    /// already pinned; returns [`CliError::PinCapExceeded`] when
+    /// `pins.len() + distinct_new_users > max_pinned_users`. Duplicate user
+    /// ids within `new_users` are counted once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::PinCapExceeded`] when the cap would be exceeded,
+    /// plus load/I-O errors from the hardened pin-file layer.
+    pub fn can_fit_new_users(&self, new_users: &[&UserId]) -> Result<()> {
+        let _lock = PinFileLock::acquire(&self.path, self.lock_timeout)?;
+        let file = self.load()?;
+        let distinct_new: std::collections::BTreeSet<&str> =
+            new_users.iter().map(|u| u.as_str()).collect();
+        let added = distinct_new.len().saturating_sub(
+            file.pins
+                .keys()
+                .filter(|k| distinct_new.contains(k.as_str()))
+                .count(),
+        );
+        if file.pins.len() + added > self.max_pinned_users {
+            return Err(CliError::pin_cap_exceeded(
+                PinCapKind::Count,
+                self.max_pinned_users,
+            ));
+        }
+        Ok(())
+    }
+
     /// Load and structurally validate the on-disk pin file.
     fn load(&self) -> Result<IdentityPinFile> {
         let file: IdentityPinFile = pin_file::read_pin_json(&self.path)?;

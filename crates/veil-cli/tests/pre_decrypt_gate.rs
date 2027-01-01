@@ -164,6 +164,7 @@ struct GateFixture {
     /// signs the rotator roster statement; its verifying key is pinned in the
     /// identity store as the rotator user's root key.
     rotator_root_signer: SigningKey,
+    rotator_root_vk: ed25519_dalek::VerifyingKey,
     rotator_user_id: UserId,
     rotator_device_id: DeviceId,
     workspace_id: WorkspaceId,
@@ -239,7 +240,8 @@ impl GateFixture {
             owner_root_key,
             writer_signer,
             rotator_signer,
-            rotator_root_signer,
+            rotator_root_signer: rotator_root_signer.clone(),
+            rotator_root_vk: rotator_root_signer.verifying_key(),
             rotator_user_id,
             rotator_device_id,
             workspace_id,
@@ -342,11 +344,13 @@ impl GateFixture {
         .map_err(|e| fail(format!("sign roster: {e}")))
     }
 
-    /// The rotator user's signed roster: the root key (`rotator_root_signer`)
-    /// is listed as an `Active` device so the gate can recover the rotator
-    /// `RPK_u` from the roster, and the rotator device key (`rotator_signer`)
-    /// is also `Active` so the WKEK epoch commitment verifies against exactly
-    /// that device's `DPK_d`.
+    // The rotator user's signed roster: the rotator root key
+    // (`rotator_root_signer`) signs this statement and its verifying key
+    // is supplied to the gate EXPLICITLY via `GateInputs.rotator_root_key`
+    // (never recovered from the device list); the roster lists only the
+    // rotator's Active device key (`rotator_signer`), which signs WKEK
+    // epoch commitments and verifies against exactly that device's
+    // `DPK_d`.
     fn sign_rotator_roster(
         &self,
         root_generation: u64,
@@ -357,18 +361,11 @@ impl GateFixture {
             self.rotator_user_id.clone(),
             root_generation,
             roster_seq,
-            vec![
-                self.device_record_with_dpk(
-                    self.rotator_device_id.clone(),
-                    self.rotator_root_signer.verifying_key(),
-                    DeviceStatus::Active,
-                ),
-                self.device_record_with_dpk(
-                    device_id("device-rotator-2")?,
-                    self.rotator_signer.verifying_key(),
-                    DeviceStatus::Active,
-                ),
-            ],
+            vec![self.device_record_with_dpk(
+                self.rotator_device_id.clone(),
+                self.rotator_signer.verifying_key(),
+                DeviceStatus::Active,
+            )],
         )
     }
 
@@ -466,6 +463,7 @@ impl GateFixture {
             roster,
             rotator: self.sign_rotator_roster(1, 1)?,
             signer_root_key: &self.owner_root_key,
+            rotator_root_key: &self.rotator_root_vk,
             authority,
             wkek_epoch,
             freshness,
@@ -1511,14 +1509,24 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
     Ok(())
 }
 
-/// Read `DATABASE_URL` when configured. Fails closed when unset if
-/// `VEIL_REQUIRE_POSTGRES=1` or `CI=true`; any non-UTF-8 value also fails closed.
+/// Read `DATABASE_URL` when configured. Fails closed when unset, empty, or
+/// whitespace-only if `VEIL_REQUIRE_POSTGRES=1` or `CI=true`; any non-UTF-8
+/// value also fails closed.
 fn database_url() -> TestResult<Option<String>> {
+    let require_pg = std::env::var("VEIL_REQUIRE_POSTGRES").ok().as_deref() == Some("1");
+    let in_ci = std::env::var("CI").ok().as_deref() == Some("true");
     match std::env::var("DATABASE_URL") {
-        Ok(url) => Ok(Some(url)),
+        Ok(url) if !url.trim().is_empty() => Ok(Some(url)),
+        Ok(_) => {
+            if require_pg || in_ci {
+                Err(fail(
+                    "DATABASE_URL must be set when VEIL_REQUIRE_POSTGRES=1 or CI=true",
+                ))
+            } else {
+                Ok(None)
+            }
+        }
         Err(std::env::VarError::NotPresent) => {
-            let require_pg = std::env::var("VEIL_REQUIRE_POSTGRES").ok().as_deref() == Some("1");
-            let in_ci = std::env::var("CI").ok().as_deref() == Some("true");
             if require_pg || in_ci {
                 Err(fail(
                     "DATABASE_URL must be set when VEIL_REQUIRE_POSTGRES=1 or CI=true",
@@ -1537,12 +1545,10 @@ async fn dual_backend_in_memory_and_postgres_gate_parity() -> TestResult {
     run_dual_backend_gate_scenario(&mem, "mem-backend").await?;
 
     if let Some(database_url) = database_url()? {
-        if !database_url.is_empty() {
-            let pg = PostgresKeyVaultStore::connect(&database_url)
-                .await
-                .map_err(|e| fail(format!("postgres connect: {e}")))?;
-            run_dual_backend_gate_scenario(&pg, "pg-backend").await?;
-        }
+        let pg = PostgresKeyVaultStore::connect(&database_url)
+            .await
+            .map_err(|e| fail(format!("postgres connect: {e}")))?;
+        run_dual_backend_gate_scenario(&pg, "pg-backend").await?;
     }
     Ok(())
 }
