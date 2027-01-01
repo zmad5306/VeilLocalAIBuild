@@ -865,6 +865,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "veil-server"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "serde",
+ "veil-core",
+ "veil-crypto",
+]
+
+[[package]]
 name = "veil-storage"
 version = "0.1.0"
 dependencies = [

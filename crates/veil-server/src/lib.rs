@@ -1,0 +1,19 @@
+//! `veil-server` — zero-knowledge orchestration server crate root.
+//!
+//! Implements the server-side half of the Veil workspace
+//! (`docs/architecture/03-server-api-and-storage-design.md` §1): the
+//! SQLSTATE-safe typed error surface, the KeyVault domain types, the shared
+//! canonical-statement verification helper, and the embedded contiguous SQLx
+//! schema migration `migrations/0001_key_vault_schema.sql`.
+//!
+//! This crate forbids `unsafe` entirely (`#![forbid(unsafe_code)]`) and
+//! inherits the workspace lint policy denying `unwrap_used`, `expect_used`,
+//! `panic`, and `dbg_macro`.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod types;
+pub mod verify;
+
+pub use error::{ErrorCode, Result, ServerError};
