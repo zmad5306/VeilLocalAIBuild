@@ -1,9 +1,9 @@
 //! In-memory [`KeyVaultStore`] backend.
 //!
 //! Uses `std::sync::RwLock` guards that are ALWAYS dropped before any
-//! `.await` point (no lock is ever held across an await), and never uses
-//! `unwrap`/`expect`/`panic`. Poisoned locks are recovered fail-closed by
-//! rebuilding the guard from a fresh default state.
+//! `.await` point (no lock is ever held across an await). Poisoned locks are
+//! rejected fail-closed with [`ErrorCode::Internal`] — state is NEVER silently
+//! rebuilt from a fresh default.
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
@@ -69,6 +69,11 @@ impl InMemoryKeyVaultStore {
 
 impl KeyVaultStore for InMemoryKeyVaultStore {
     async fn put_resource(&self, resource: &OpaqueResource) -> Result<OpaqueResource> {
+        // Validate the resource is INITIAL (revision == 0, no head blob) BEFORE
+        // acquiring any lock — identical rule to the PostgreSQL backend. A
+        // caller-supplied head_blob_sha256 or non-zero revision would bypass
+        // the commit_blob_freshness CAS chain and is rejected fail-closed.
+        crate::store::validate_initial_resource(resource)?;
         let mut state = self.lock_state()?;
         // Fail closed unless the workspace has a current, non-stale WKEK epoch
         // (identical rule to the PostgreSQL backend via `gate_workspace_epoch`).
@@ -88,7 +93,7 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         let stored = OpaqueResource {
             workspace_id: resource.workspace_id.clone(),
             resource_id: resource.resource_id.clone(),
-            head_blob_sha256: resource.head_blob_sha256,
+            head_blob_sha256: None,
             revision: 0,
         };
         state.resources.insert(key, stored.clone());
@@ -241,13 +246,28 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         record: &AuthorityStatementRecord,
         expected_signer_pk: &[u8; 32],
     ) -> Result<AuthorityStatementRecord> {
-        let mut state = self.lock_state()?;
+        // Strict Ed25519 verification + workspace binding + seq/genesis
+        // validation runs BEFORE the exclusive RwLock guard is acquired, so
+        // untrusted/forged bytes can never hold the write lock (pre-verification
+        // lock-contention DoS). Identical ordering to the PostgreSQL backend,
+        // which verifies before `pool.begin()` / advisory locks.
+        let current = {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+            state
+                .authority_statements
+                .get(&record.workspace_id)
+                .cloned()
+        };
         let raw = check_authority_statement(
             &record.raw_bytes,
             expected_signer_pk,
             record.workspace_id.clone(),
-            state.authority_statements.get(&record.workspace_id),
+            current.as_ref(),
         )?;
+        let mut state = self.lock_state()?;
         state.authority_statements.insert(
             record.workspace_id.clone(),
             AuthorityStatementRecord {
@@ -298,14 +318,21 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         if statement.authority_seq < 1 {
             return Err(crate::error::ServerError::new(ErrorCode::InvalidInput));
         }
+        crate::store::i64_bound(statement.wk_version)?;
+        crate::store::i64_bound(statement.authority_seq)?;
         let mut state = self.lock_state()?;
         // Bind to the workspace's CURRENT epoch: a commitment must always
         // reference the live WKEK version, never a stale or future one.
+        // Staleness is checked BEFORE the wk_version comparison — identical
+        // ordering to the PostgreSQL backend.
         let current = state
             .wkek_epochs
             .get(&commitment.workspace_id)
             .copied()
             .ok_or_else(crate::store::wkek_epoch_stale)?;
+        if epoch_is_stale(current.status) {
+            return Err(crate::store::wkek_epoch_stale());
+        }
         if statement.wk_version != current.epoch {
             return Err(crate::store::invalid_input());
         }

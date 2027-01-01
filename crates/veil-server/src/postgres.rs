@@ -31,6 +31,12 @@ use crate::types::{
 };
 use crate::verify::{decode_authority_seq, verify_wkek_epoch_commitment};
 
+/// Dedicated non-zero advisory-lock domain seed for workspace authority
+/// governance serialization (`pg_advisory_xact_lock(hashtextextended(workspace_id, seed))`).
+/// A non-zero seed keeps the governance lock namespace distinct from any other
+/// advisory-lock domain in the deployment.
+const AUTHORITY_LOCK_SEED: i64 = 0x5E1A0;
+
 /// Map a SQLx error to the typed, SQLSTATE-safe [`ServerError`].
 ///
 /// Only the PostgreSQL SQLSTATE class is inspected; raw SQL text, query
@@ -52,9 +58,11 @@ fn map_migrate(err: sqlx::migrate::MigrateError) -> ServerError {
     }
 }
 
-/// Convert a `u64` to a non-negative DB `i64`.
+/// Convert a `u64` to a non-negative DB `i64` via the shared
+/// [`crate::store::i64_bound`] helper so `u64 > i64::MAX` fails identically
+/// with `ErrorCode::InvalidInput` on BOTH backends.
 fn i64_try(value: u64) -> Result<i64> {
-    i64::try_from(value).map_err(|_| crate::store::invalid_input())
+    crate::store::i64_bound(value)
 }
 
 /// PostgreSQL [`KeyVaultStore`] backend.
@@ -156,6 +164,12 @@ fn row_to_epoch(row: Option<(i64, String)>) -> Result<WkekEpoch> {
 
 impl KeyVaultStore for PostgresKeyVaultStore {
     async fn put_resource(&self, resource: &OpaqueResource) -> Result<OpaqueResource> {
+        // Validate the resource is INITIAL (revision == 0, no head blob) BEFORE
+        // opening a transaction or acquiring any lock — identical rule to the
+        // in-memory backend. A caller-supplied head_blob_sha256 or non-zero
+        // revision would bypass the commit_blob_freshness CAS chain and is
+        // rejected fail-closed.
+        crate::store::validate_initial_resource(resource)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         // L4: gate mutations on the workspace WKEK epoch (fail closed when
         // absent or stale — identical rule to the in-memory backend).
@@ -167,12 +181,11 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         // commit_blob_freshness may advance it.
         let inserted = sqlx::query(
             "INSERT INTO opaque_resources (workspace_id, resource_id, head_blob_sha256, revision) \
-             VALUES ($1, $2, $3, 0) \
+             VALUES ($1, $2, NULL, 0) \
              ON CONFLICT (workspace_id, resource_id) DO NOTHING",
         )
         .bind(resource.workspace_id.as_str())
         .bind(resource.resource_id.as_str())
-        .bind(resource.head_blob_sha256.as_ref().map(|h| &h[..]))
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?
@@ -180,21 +193,14 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         if inserted != 1 {
             return Err(crate::store::blob_commitment_required());
         }
-        let row: (i64,) = sqlx::query_as(
-            "SELECT revision FROM opaque_resources \
-             WHERE workspace_id = $1 AND resource_id = $2",
-        )
-        .bind(resource.workspace_id.as_str())
-        .bind(resource.resource_id.as_str())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;
+        // The row is fully known after validation (revision 0, no head blob):
+        // no redundant SELECT round-trip is needed.
         Ok(OpaqueResource {
             workspace_id: resource.workspace_id.clone(),
             resource_id: resource.resource_id.clone(),
-            head_blob_sha256: resource.head_blob_sha256,
-            revision: u64_try(row.0)?,
+            head_blob_sha256: None,
+            revision: 0,
         })
     }
 
@@ -458,12 +464,25 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         record: &AuthorityStatementRecord,
         expected_signer_pk: &[u8; 32],
     ) -> Result<AuthorityStatementRecord> {
+        // Strict Ed25519 verification + workspace binding + seq/genesis
+        // validation runs BEFORE opening the transaction or taking any advisory
+        // / row lock, so untrusted/forged bytes can never hold DB locks
+        // (pre-verification lock-contention DoS). The already-decoded seq is
+        // bound directly below — no second decode of the raw bytes.
+        let raw = check_authority_statement(
+            &record.raw_bytes,
+            expected_signer_pk,
+            record.workspace_id.clone(),
+            None,
+        )?;
+        let seq = decode_authority_seq(&raw)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         // L4 first: serialize concurrent governance mutations for this workspace
         // even before any workspace_wkek_state or authority row exists (prevents
         // READ COMMITTED EPQ rollback races where seq=3 commits before seq=2).
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))")
             .bind(record.workspace_id.as_str())
+            .bind(AUTHORITY_LOCK_SEED)
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx)?;
@@ -476,19 +495,19 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        let raw = check_authority_statement(
-            &record.raw_bytes,
-            expected_signer_pk,
-            record.workspace_id.clone(),
-            current
-                .as_ref()
-                .map(|(bytes,)| AuthorityStatementRecord {
+        if let Some((bytes,)) = current.as_ref() {
+            // Re-check the monotonic sequence and genesis immutability against
+            // the ALREADY-verified stored row inside the critical section.
+            crate::store::check_authority_statement(
+                &record.raw_bytes,
+                expected_signer_pk,
+                record.workspace_id.clone(),
+                Some(&AuthorityStatementRecord {
                     workspace_id: record.workspace_id.clone(),
                     raw_bytes: bytes.clone(),
-                })
-                .as_ref(),
-        )?;
-        let seq = decode_authority_seq(&raw)?;
+                }),
+            )?;
+        }
         // History is immutable: never ON CONFLICT DO UPDATE. The monotonic
         // seq check above plus the CHECK (authority_seq >= 1) constraint make
         // rollbacks and duplicate replays fail closed.
@@ -555,12 +574,22 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         if statement.authority_seq < 1 {
             return Err(ServerError::new(ErrorCode::InvalidInput));
         }
+        // Fail closed on the DB column domain BEFORE opening the transaction:
+        // u64 > i64::MAX can never be stored in a BIGINT column, and both
+        // backends reject it identically.
+        crate::store::i64_bound(statement.wk_version)?;
+        crate::store::i64_bound(statement.authority_seq)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         // Bind to the workspace's CURRENT epoch (anchor row locked FOR UPDATE):
-        // a commitment must always reference the live WKEK version.
+        // a commitment must always reference the live WKEK version. Staleness
+        // is checked BEFORE the wk_version comparison — identical ordering to
+        // the in-memory backend.
         let current = lock_current_epoch(&mut tx, commitment.workspace_id.as_str())
             .await?
             .ok_or_else(crate::store::wkek_epoch_stale)?;
+        if epoch_is_stale(current.status) {
+            return Err(crate::store::wkek_epoch_stale());
+        }
         if statement.wk_version != current.epoch {
             return Err(crate::store::invalid_input());
         }

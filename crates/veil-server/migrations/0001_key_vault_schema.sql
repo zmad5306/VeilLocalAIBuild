@@ -150,7 +150,16 @@ CREATE TABLE opaque_resources (
     CONSTRAINT opaque_resources_unique UNIQUE (workspace_id, resource_id),
     CONSTRAINT opaque_resources_revision_nonneg CHECK (revision >= 0),
     CONSTRAINT opaque_resources_head_sha_len
-        CHECK (head_blob_sha256 IS NULL OR octet_length(head_blob_sha256) = 32)
+        CHECK (head_blob_sha256 IS NULL OR octet_length(head_blob_sha256) = 32),
+    -- Initial-shape invariant: a resource row is either brand-new
+    -- (revision = 0 AND head_blob_sha256 IS NULL) or committed
+    -- (revision > 0 AND head_blob_sha256 IS NOT NULL). A caller-supplied
+    -- head blob at revision 0 would bypass the commit_blob_freshness CAS
+    -- chain (revision 0 -> 1 chaining from [0; 32]) and is rejected at the
+    -- store layer AND enforced here as a DB-level backstop.
+    CONSTRAINT opaque_resources_initial_shape
+        CHECK ((revision = 0 AND head_blob_sha256 IS NULL)
+            OR (revision > 0 AND head_blob_sha256 IS NOT NULL))
 );
 CREATE INDEX opaque_resources_workspace_idx ON opaque_resources (workspace_id);
 

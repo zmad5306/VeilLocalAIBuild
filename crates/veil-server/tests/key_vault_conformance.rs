@@ -122,11 +122,20 @@ fn signed_authority_bytes(
     workspace: &WorkspaceId,
     authority_seq: u64,
 ) -> TestResult<Vec<u8>> {
+    signed_authority_bytes_with_genesis(signing_key, workspace, authority_seq, 1)
+}
+
+fn signed_authority_bytes_with_genesis(
+    signing_key: &ed25519_dalek::SigningKey,
+    workspace: &WorkspaceId,
+    authority_seq: u64,
+    genesis_wk_version: u64,
+) -> TestResult<Vec<u8>> {
     let owner = UserId::new("user-conf-owner").map_err(|_| contract_fail("user id"))?;
     let statement = WorkspaceAuthorityStatement {
         workspace_id: workspace.clone(),
         authority_seq,
-        genesis_wk_version: 1,
+        genesis_wk_version,
         members: vec![WorkspaceMember {
             user_id: owner,
             role: WorkspaceRole::Owner,
@@ -839,6 +848,72 @@ async fn conf_signed_authority_verification<S: KeyVaultStore + Send + Sync + 'st
         "authority history must remain at sequence 2 after rejected rollback",
     )?;
 
+    // Genesis immutability: once a workspace has a verified authority
+    // statement, its `genesis_wk_version` can never change. A statement with
+    // `genesis_wk_version = 0` is rejected with INVALID_INPUT (pre-lock),
+    // while a valid-but-different genesis version is a governance rollback
+    // with CONFLICT.
+    let bad_genesis = signed_authority_bytes_with_genesis(&signing_key, &workspace, 3, 0)?;
+    let bad = store
+        .put_authority_statement(
+            &AuthorityStatementRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: bad_genesis,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        bad.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+        "genesis_wk_version == 0 must fail with INVALID_INPUT",
+    )?;
+    let changed_genesis = signed_authority_bytes_with_genesis(&signing_key, &workspace, 3, 2)?;
+    let bad = store
+        .put_authority_statement(
+            &AuthorityStatementRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: changed_genesis,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        bad.err().map(ServerError::code) == Some(ErrorCode::Conflict),
+        "changed genesis_wk_version must fail with CONFLICT",
+    )?;
+
+    // i64 column-domain parity: a u64 > i64::MAX authority_seq can never be
+    // stored in a BIGINT column and must fail with INVALID_INPUT identically
+    // on BOTH backends (pre-lock, before any DB round-trip).
+    let overflowing_seq = signed_authority_bytes(&signing_key, &workspace, u64::MAX)?;
+    let bad = store
+        .put_authority_statement(
+            &AuthorityStatementRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: overflowing_seq,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        bad.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+        "authority_seq > i64::MAX must fail with INVALID_INPUT on every backend",
+    )?;
+    let overflowing_seq2 = signed_authority_bytes(&signing_key, &workspace, i64::MAX as u64 + 1)?;
+    let bad = store
+        .put_authority_statement(
+            &AuthorityStatementRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: overflowing_seq2,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        bad.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+        "authority_seq == i64::MAX + 1 must fail with INVALID_INPUT on every backend",
+    )?;
+
     // Unknown workspace authority -> NOT_FOUND.
     let missing = store.get_authority_statement(workspace_id()?).await;
     check(
@@ -983,6 +1058,78 @@ async fn conf_put_resource_one_way_ratchet<S: KeyVaultStore + Send + Sync + 'sta
         reset.err().map(ServerError::code) == Some(ErrorCode::BlobCommitmentRequired),
         "put_resource on committed row must fail with BLOB_COMMITMENT_REQUIRED",
     )?;
+
+    // Initial-shape invariant: put_resource may ONLY register a brand-new
+    // resource at revision 0 with no head blob. A caller-supplied
+    // head_blob_sha256 or non-zero revision would bypass the
+    // commit_blob_freshness CAS chain and must fail with INVALID_INPUT on
+    // BOTH backends (pre-lock, identical error code everywhere).
+    let seeded_head = store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: resource_id()?,
+            head_blob_sha256: Some([0xcd; 32]),
+            revision: 0,
+        })
+        .await;
+    check(
+        seeded_head.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+        "put_resource with caller-supplied head_blob_sha256 must fail with INVALID_INPUT",
+    )?;
+    let non_zero_revision = store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: resource_id()?,
+            head_blob_sha256: None,
+            revision: 1,
+        })
+        .await;
+    check(
+        non_zero_revision.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+        "put_resource with non-zero revision must fail with INVALID_INPUT",
+    )?;
+    let seeded_head_and_revision = store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: resource_id()?,
+            head_blob_sha256: Some([0xef; 32]),
+            revision: 3,
+        })
+        .await;
+    check(
+        seeded_head_and_revision.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+        "put_resource with head blob AND non-zero revision must fail with INVALID_INPUT",
+    )?;
+
+    // A valid initial put_resource still lands after the rejected attempts:
+    // revision 0, no head blob, and the first commit chains from [0; 32].
+    let fresh = resource_id()?;
+    let fresh_stored = store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: fresh.clone(),
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await?;
+    check(
+        fresh_stored.revision == 0 && fresh_stored.head_blob_sha256.is_none(),
+        "valid initial put_resource must land at revision 0 with no head blob",
+    )?;
+    let fresh_first = store
+        .commit_blob_freshness(&BlobFreshnessCommitmentInput {
+            workspace_id: workspace.clone(),
+            resource_id: fresh.clone(),
+            expected_revision: 0,
+            prev_blob_sha256: [0u8; 32],
+            new_blob_sha256: [0x11; 32],
+        })
+        .await?;
+    check(
+        fresh_first.revision == 1 && fresh_first.prev_blob_sha256 == [0u8; 32],
+        "first commit on a fresh resource must chain from all-zero prev",
+    )?;
+
     let head = store.get_resource(workspace, resource).await?;
     check(
         head.revision == 1 && head.head_blob_sha256 == Some([0xab; 32]),
@@ -1107,11 +1254,52 @@ async fn conf_wkek_epoch_commitment<S: KeyVaultStore + Send + Sync + 'static>(
             &pk,
         )
         .await?;
-    let all = store.get_wkek_epoch_commitments(workspace).await?;
+    let all = store.get_wkek_epoch_commitments(workspace.clone()).await?;
     check(all.len() == 2, "must return both persisted commitments")?;
     check(
         all[0].raw_bytes == c1_raw && all[1].raw_bytes == c2_raw,
         "commitments must be ordered by ascending wk_version",
+    )?;
+
+    // Stale-epoch gate: once the current epoch is marked STALE, every further
+    // put_wkek_epoch_commitment fails with WKEK_EPOCH_STALE on BOTH backends
+    // (staleness is checked BEFORE the wk_version comparison).
+    store.mark_wkek_epoch_stale(workspace.clone()).await?;
+    let c3_raw = signed_wkek_commitment_bytes(&signing_key, &workspace, 3, 1, 0x33)?;
+    let after_stale = store
+        .put_wkek_epoch_commitment(
+            &WkekEpochCommitmentRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: c3_raw,
+            },
+            &pk,
+        )
+        .await;
+    check(
+        after_stale.err().map(ServerError::code) == Some(ErrorCode::WkekEpochStale),
+        "commitment while the current epoch is STALE must fail with WKEK_EPOCH_STALE",
+    )?;
+
+    // Recovery: rotation wraps WKEK(v+1) ACTIVE, so commitments resume.
+    let recovered = store.rotate_wkek_epoch(workspace.clone()).await?;
+    check(
+        recovered.epoch == 3 && recovered.status == veil_server::types::WkekEpochStatus::Active,
+        "recovery rotation after STALE must wrap WKEK(3) ACTIVE",
+    )?;
+    let c3_after_recovery = signed_wkek_commitment_bytes(&signing_key, &workspace, 3, 1, 0x33)?;
+    store
+        .put_wkek_epoch_commitment(
+            &WkekEpochCommitmentRecord {
+                workspace_id: workspace.clone(),
+                raw_bytes: c3_after_recovery,
+            },
+            &pk,
+        )
+        .await?;
+    let all_after = store.get_wkek_epoch_commitments(workspace).await?;
+    check(
+        all_after.len() == 3,
+        "commitments must resume after recovery rotation",
     )?;
     Ok(())
 }
