@@ -37,8 +37,10 @@ pub fn verify_workspace_authority_statement(
 ) -> Result<WorkspaceAuthorityStatement, ServerError> {
     let signed: SignedStatement<WorkspaceAuthorityStatement> =
         SignedStatement::decode(raw).map_err(|_| verification_failed())?;
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(expected_signer_pk)
+        .map_err(|_| verification_failed())?;
     signed
-        .verify(expected_signer_pk)
+        .verify(&verifying_key)
         .map_err(|_| verification_failed())?;
     Ok(signed.statement)
 }
@@ -48,14 +50,13 @@ mod tests {
     use super::verify_workspace_authority_statement;
     use crate::error::{ErrorCode, ServerError};
     use veil_core::WorkspaceId;
-    use veil_crypto::signing::SigningKey;
     use veil_crypto::signing::{
         CanonicalStatement, SignedStatement, WorkspaceAuthorityStatement, WorkspaceMember,
         WorkspaceRole,
     };
 
-    fn test_signing_key() -> SigningKey {
-        SigningKey::from_bytes(&[7u8; 32])
+    fn test_signing_key() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])
     }
 
     fn test_workspace_id() -> Result<WorkspaceId, ServerError> {
@@ -76,7 +77,7 @@ mod tests {
         })
     }
 
-    fn signed_bytes(signing_key: &SigningKey) -> Result<Vec<u8>, ServerError> {
+    fn signed_bytes(signing_key: &ed25519_dalek::SigningKey) -> Result<Vec<u8>, ServerError> {
         let signed = SignedStatement::sign(signing_key, test_statement()?)
             .map_err(|_| ServerError::new(ErrorCode::Internal))?;
         signed
@@ -124,7 +125,7 @@ mod tests {
     #[test]
     fn rejects_wrong_signer_key() -> Result<(), ServerError> {
         let signing_key = test_signing_key();
-        let other_key = SigningKey::from_bytes(&[9u8; 32]);
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
         let raw = signed_bytes(&signing_key)?;
         let err = verify_workspace_authority_statement(&raw, &other_key.verifying_key().to_bytes())
             .err()

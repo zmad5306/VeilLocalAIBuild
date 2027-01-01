@@ -10,10 +10,9 @@ use std::sync::RwLock;
 
 use veil_core::{ResourceId, WorkspaceId};
 
-use crate::error::{ErrorCode, Result, ServerError};
+use crate::error::{ErrorCode, Result};
 use crate::store::{
-    check_authority_statement, check_blob_commitment, epoch_is_stale, gate_workspace_epoch,
-    KeyVaultStore,
+    check_authority_statement, check_blob_commitment, epoch_is_stale, KeyVaultStore,
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,

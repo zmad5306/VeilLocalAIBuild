@@ -277,9 +277,9 @@ pub fn epoch_is_stale(status: WkekEpochStatus) -> bool {
 ///   mutation is rejected with [`ErrorCode::WkekEpochStale`] (fail closed —
 ///   key material is never stored against an unversioned epoch);
 /// - a stale epoch is rejected with [`ErrorCode::WkekEpochStale`];
-/// - an envelope addressed to an epoch other than the current one is rejected
-///   with [`ErrorCode::InvalidInput`] (a distinct typed error, not an
-///   overloading of the staleness code).
+/// - an envelope addressed to a superseded (non-current) epoch is rejected
+///   with [`ErrorCode::WkekEpochStale`] — the target epoch is retired, which
+///   is exactly the staleness condition callers must handle.
 ///
 /// # Errors
 ///
@@ -296,7 +296,7 @@ pub fn gate_workspace_epoch(
             }
             if let Some(envelope_epoch) = envelope_epoch {
                 if envelope_epoch != epoch.epoch {
-                    return Err(invalid_input());
+                    return Err(wkek_epoch_stale());
                 }
             }
             Ok(())

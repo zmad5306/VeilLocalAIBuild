@@ -23,7 +23,6 @@ use std::pin::Pin;
 use std::sync::OnceLock;
 
 use veil_core::{ResourceId, UserId, WorkspaceId};
-use veil_crypto::signing::SigningKey;
 use veil_crypto::signing::{
     SignedStatement, WorkspaceAuthorityStatement, WorkspaceMember, WorkspaceRole,
 };
@@ -106,12 +105,12 @@ fn resource_id() -> TestResult<ResourceId> {
         .map_err(|_| contract_fail("resource id"))
 }
 
-fn test_signing_key() -> SigningKey {
-    SigningKey::from_bytes(&[7u8; 32])
+fn test_signing_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])
 }
 
 fn signed_authority_bytes(
-    signing_key: &SigningKey,
+    signing_key: &ed25519_dalek::SigningKey,
     workspace: &WorkspaceId,
     authority_seq: u64,
 ) -> TestResult<Vec<u8>> {
@@ -149,6 +148,9 @@ async fn conf_opaque_resource_round_trip<S: KeyVaultStore + Send + Sync + 'stati
 ) -> TestResult {
     let workspace = workspace_id()?;
     let resource = resource_id()?;
+    // A workspace must have a current, non-stale WKEK epoch before any
+    // resource mutation is accepted (fail-closed WKEK_EPOCH_STALE gate).
+    store.create_wkek_epoch(workspace.clone()).await?;
     let stored = store
         .put_resource(&OpaqueResource {
             workspace_id: workspace.clone(),
@@ -186,6 +188,9 @@ async fn conf_blob_cas_chain_and_ratchet<S: KeyVaultStore + Send + Sync + 'stati
 ) -> TestResult {
     let workspace = workspace_id()?;
     let resource = resource_id()?;
+    // Establish the current WKEK epoch first: mutations against an
+    // unversioned workspace fail closed with WKEK_EPOCH_STALE.
+    store.create_wkek_epoch(workspace.clone()).await?;
     store
         .put_resource(&OpaqueResource {
             workspace_id: workspace.clone(),
@@ -283,6 +288,9 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
 ) -> TestResult {
     let workspace = workspace_id()?;
     let resource = resource_id()?;
+    // Establish the current WKEK epoch first: mutations against an
+    // unversioned workspace fail closed with WKEK_EPOCH_STALE.
+    store.create_wkek_epoch(workspace.clone()).await?;
     store
         .put_resource(&OpaqueResource {
             workspace_id: workspace.clone(),
@@ -291,8 +299,16 @@ async fn conf_wkek_epoch_lifecycle<S: KeyVaultStore + Send + Sync + 'static>(
             revision: 0,
         })
         .await?;
+    store
+        .put_resource(&OpaqueResource {
+            workspace_id: workspace.clone(),
+            resource_id: resource_id()?,
+            head_blob_sha256: None,
+            revision: 0,
+        })
+        .await?;
 
-    let epoch = store.create_wkek_epoch(workspace.clone()).await?;
+    let epoch = store.get_wkek_epoch(workspace.clone()).await?;
     check(epoch.epoch == 1, "initial epoch must be 1")?;
     check(
         epoch.status == veil_server::types::WkekEpochStatus::Active,
@@ -516,7 +532,7 @@ async fn conf_signed_authority_verification<S: KeyVaultStore + Send + Sync + 'st
     )?;
 
     // Wrong signer key -> VERIFICATION_FAILED.
-    let other_key = SigningKey::from_bytes(&[9u8; 32]);
+    let other_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
     let bad = store
         .put_authority_statement(
             &AuthorityStatementRecord {
@@ -547,6 +563,9 @@ async fn conf_concurrent_cas_no_deadlock<S: KeyVaultStore + Send + Sync + 'stati
 ) -> TestResult {
     let workspace = workspace_id()?;
     let resource = resource_id()?;
+    // Establish the current WKEK epoch first: mutations against an
+    // unversioned workspace fail closed with WKEK_EPOCH_STALE.
+    store.create_wkek_epoch(workspace.clone()).await?;
     store
         .put_resource(&OpaqueResource {
             workspace_id: workspace.clone(),
@@ -555,7 +574,6 @@ async fn conf_concurrent_cas_no_deadlock<S: KeyVaultStore + Send + Sync + 'stati
             revision: 0,
         })
         .await?;
-    store.create_wkek_epoch(workspace.clone()).await?;
 
     let writers = 8u64;
     let commits_per_writer = 16u64;
