@@ -134,9 +134,6 @@ fn wait_status(pid: i32) -> Option<i32> {
 }
 
 /// Adopt a raw fd into a streaming file handle exactly once.
-pub(crate) fn adopt_fd(fd: std::os::unix::io::RawFd) -> Result<std::fs::File> {
-    // The fd is owned by this process and is transferred into an `OwnedFd`
-    // exactly once here, so it is closed exactly once.
-    let owned = ffi::adopt_fd_owned(fd);
-    Ok(std::fs::File::from(owned))
+pub(crate) fn adopt_raw_fd(fd: std::os::unix::io::RawFd) -> std::os::unix::io::OwnedFd {
+    namespaces::adopt_raw_fd(fd)
 }

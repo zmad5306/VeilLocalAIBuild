@@ -242,8 +242,8 @@ fn run_child_confinement(executable: &str, max_scratch_bytes: u64, root: &Path) 
 /// Write the child's own uid/gid mappings so the unprivileged user
 /// namespace is usable from inside.
 fn write_uid_gid_maps() -> Result<()> {
-    let uid = ffi::getuid_raw();
-    let gid = ffi::getgid_raw();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
     let map = format!("0 {uid} 1\n");
     write_proc_map("/proc/self/uid_map", &map)?;
     let map = format!("0 {gid} 1\n");
@@ -375,7 +375,7 @@ fn clone_child(executable: &str, max_scratch_bytes: u64, root: &Path) -> Result<
             // The boxed context is reclaimed exactly once on the failure
             // path; the child never started, so no other thread can access
             // it.
-            ffi::drop_child_context_ptr(ctx_ptr);
+            drop_boxed_child_context(ctx_ptr as *mut std::ffi::c_void);
             return Err(err);
         }
     };
@@ -410,7 +410,7 @@ extern "C" fn child_entry(ctx_ptr: *mut std::ffi::c_void) -> i32 {
     // The pointer is a live boxed context owned uniquely by this child
     // process (the clone created a fresh address space for it); it is
     // reclaimed exactly once here.
-    let ctx = ffi::take_child_context_ptr(ctx_ptr);
+    let ctx = take_boxed_child_context(ctx_ptr);
     let result = run_child_confinement(&ctx.executable, ctx.max_scratch_bytes, &ctx.root);
     let status: u8 = u8::try_from(if result.is_ok() {
         0
@@ -436,15 +436,16 @@ fn write_status_byte(fd: RawFd, status: u8) -> Result<()> {
 fn adopt_fd(fd: RawFd) -> Result<std::fs::File> {
     // The fd is owned by this process and is transferred into an `OwnedFd`
     // exactly once here, so it is closed exactly once.
-    let owned = ffi::adopt_fd_owned(fd);
+    let owned = adopt_raw_fd(fd);
     Ok(std::fs::File::from(owned))
 }
 
 fn pipe_cloexec() -> Result<(RawFd, RawFd)> {
     let mut fds = [0i32; 2];
-    // `pipe2` writes two valid fds into the caller-provided array; the array
-    // outlives the call and the kernel validates the flags.
-    let rc = ffi::pipe2_cloexec(fds.as_mut_ptr());
+    // SAFETY: `fds.as_mut_ptr()` points to a valid two-element integer
+    // array owned by this stack frame and outliving the call; `pipe2`
+    // writes two valid fds into it and validates the flags itself.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -453,9 +454,9 @@ fn pipe_cloexec() -> Result<(RawFd, RawFd)> {
 
 /// Terminate the confined child with `SIGKILL` (safe libc binding).
 pub(crate) fn kill_pid(pid: i32) -> Result<()> {
-    // `kill` takes a process id by value; SIGKILL is a valid signal constant
-    // and no pointer arguments are involved.
-    let rc = ffi::kill_raw(pid, SIGKILL);
+    // SAFETY: `pid` is a process id and SIGKILL a valid signal constant;
+    // `kill` reads both by value and retains nothing.
+    let rc = unsafe { libc::kill(pid, SIGKILL) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -465,9 +466,10 @@ pub(crate) fn kill_pid(pid: i32) -> Result<()> {
 /// Reap the confined child and return its exit status (safe libc binding).
 pub(crate) fn wait_status(pid: i32) -> Option<i32> {
     let mut status: i32 = 0;
-    // `waitpid` writes the exit status into the caller-provided integer; the
-    // pid and options are valid values for this call.
-    let rc = ffi::waitpid_raw(pid, &mut status as *mut i32, 0);
+    // SAFETY: `pid` is a valid child process id and `status` points to a
+    // valid caller-provided integer; `waitpid` writes the exit status into
+    // it and never retains the pointer.
+    let rc = unsafe { libc::waitpid(pid, &mut status as *mut i32, 0) };
     if rc < 0 {
         return None;
     }
@@ -478,6 +480,43 @@ pub(crate) fn wait_status(pid: i32) -> Option<i32> {
     }
 }
 
+pub(crate) fn adopt_raw_fd(fd: RawFd) -> std::os::unix::io::OwnedFd {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: the fd is a valid, open file descriptor owned by this process
+    // and is not otherwise tracked, so ownership transfers into the
+    // `OwnedFd` exactly once here (closing it exactly once on drop).
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    owned
+}
+///
+/// # Safety contract
+///
+/// `ctx_ptr` must be a live boxed [`ChildContext`] created by
+/// [`clone_child`]; the child process owns it uniquely and it is reclaimed
+/// exactly once here.
+fn take_boxed_child_context(ctx_ptr: *mut std::ffi::c_void) -> ChildContext {
+    // SAFETY: `ctx_ptr` was produced by `Box::into_raw(Box::new(ChildContext))`
+    // in `clone_child` and is live at the child entry point; `Box::from_raw`
+    // takes ownership back exactly once, and the child never returns into the
+    // parent's code path.
+    let ctx = unsafe { *Box::from_raw(ctx_ptr as *mut ChildContext) };
+    ctx
+}
+
+/// Reclaim a boxed child context pointer on the parent-side failure path.
+///
+/// # Safety contract
+///
+/// `ctx_ptr` must be a live boxed context pointer that has not already been
+/// reclaimed; the child never started, so no other thread can access it.
+fn drop_boxed_child_context(ctx_ptr: *mut std::ffi::c_void) {
+    // SAFETY: the pointer is live and uniquely owned by this thread (the
+    // clone failed, so the child never ran); `Box::from_raw` reclaims the
+    // allocation exactly once.
+    let boxed: Box<ChildContext> = unsafe { Box::from_raw(ctx_ptr as *mut ChildContext) };
+    drop(boxed);
+}
+
 /// Compute the top-of-stack pointer for the child's clone stack.
 ///
 /// The returned pointer is `base.add(len)`, which is in-bounds for the
@@ -485,5 +524,9 @@ pub(crate) fn wait_status(pid: i32) -> Option<i32> {
 /// valid to form). The caller keeps the allocation alive for the duration
 /// of the clone call.
 fn stack_top_ptr(base: *mut u8, len: usize) -> u64 {
-    ffi::stack_top_u64(base, len)
+    // Safe pointer arithmetic: `base.add(len)` forms the one-past-end
+    // pointer of the allocation, which is valid to form and cast to an
+    // integer. The allocation itself is kept alive by the caller for the
+    // duration of the clone call.
+    base.wrapping_add(len) as u64
 }
