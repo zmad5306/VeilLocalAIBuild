@@ -1,9 +1,17 @@
 //! Shared dual-backend conformance suite for the TOTP MFA and DPoP nonce
-//! stores (story #95).
+//! stores (story #95; story #109 review contracts).
 //!
 //! The identical generic test bodies below run against BOTH the InMemory and
 //! the PostgreSQL 16 backend (the latter whenever `DATABASE_URL` is set).
 //! Zero `#[ignore]` carve-outs; zero `unwrap`/`expect`/`panic` in assertions.
+//!
+//! Story #109 invariants under test here:
+//! - `conf_cross_account_expired_step_up_non_pruning`: mint-time pruning is
+//!   strictly account-scoped, so a cross-account duplicate of an expired
+//!   `token_hash` fails closed with `ErrorCode::Conflict` on both backends.
+//! - `conf_per_user_expiry_frees_capacity`: per-user expiry frees capacity via
+//!   the calling account's own mint-time prune alone, with ZERO calls to
+//!   `prune_expired_step_up_tokens`.
 #![forbid(unsafe_code)]
 
 use std::error::Error as StdError;

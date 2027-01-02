@@ -17,7 +17,11 @@
 //! * malformed handle/token inputs fail closed with [`ErrorCode::InvalidInput`];
 //! * `format!("{:?}")` redaction of `SessionTokenHash`/`PasswordHash`;
 //! * a concurrent enrollment/rotation/revocation workload with zero
-//!   [`ErrorCode::DeadlockDetected`] outcomes.
+//!   [`ErrorCode::DeadlockDetected`] outcomes;
+//! * `conf_get_device_roster_parity` exercises BOTH read-time fault modes
+//!   (tampered `roster_bytes` and cleared `accounts.root_public_key`) on BOTH
+//!   backends via `inject_roster_bytes_fault`/`inject_cleared_root_key_fault`
+//!   (story #109 review contract).
 //!
 //! Like `key_vault_conformance.rs`, futures are driven through
 //! `sqlx::test_block_on` (a current-thread Tokio runtime) and no test uses
