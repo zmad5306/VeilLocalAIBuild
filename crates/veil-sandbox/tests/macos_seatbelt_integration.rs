@@ -91,7 +91,12 @@ fn sbpl_profile_is_default_deny_and_confines_writes_to_the_lease() {
         profile.contains("(deny file-write*)"),
         "missing default-deny file-write posture"
     );
-    assert!(profile.contains("/Users"), "missing /Users deny scope");
+    // The /Users deny must cover ALL file-read operations (file-read* includes
+    // file-read-xattr), not just data/metadata.
+    assert!(
+        profile.contains("(deny file-read* (subpath \"/Users\"))"),
+        "missing blanket file-read* deny for /Users"
+    );
     // Ordering invariant (Seatbelt is last-match-wins): the narrow lease-root
     // write allow must FOLLOW the blanket `(deny file-write*)`, otherwise the
     // trailing blanket deny would override the lease allow and deny every
@@ -573,7 +578,12 @@ int main(int argc, char **argv) {
     }
     if (strcmp(mode, "read") == 0) {
         FILE *f = fopen("/Users/veil-probe-missing-doc.txt", "r");
-        if (f == NULL) { return 0; } /* blocked => success */
+        if (f == NULL) {
+            /* Only a genuine permission denial (Seatbelt) counts as blocked.
+             * ENOENT (file simply missing) must not masquerade as a denial. */
+            if (errno == EPERM || errno == EACCES) { return 0; } /* blocked => success */
+            return 1; /* opened/other => failure */
+        }
         fclose(f);
         return 1; /* opened => failure */
     }
@@ -581,12 +591,13 @@ int main(int argc, char **argv) {
         /* Positive probe: argv[2] is the lease root; a write INSIDE the
          * lease must SUCCEED under the generated profile (Seatbelt is
          * last-match-wins, so the lease allow must follow the blanket
-         * deny). Exit 0 when the write succeeds. */
+         * deny). Exit 0 when the write succeeds; exit 1 when the write
+         * is denied. */
         if (argc < 3) { fprintf(stderr, "usage: probe write-in-lease <lease-root>\n"); return 2; }
         char path[4096];
         snprintf(path, sizeof path, "%s/veil-probe-in-lease.txt", argv[2]);
         FILE *f = fopen(path, "w");
-        if (f == NULL) { return 1; /* blocked => failure */ }
+        if (f == NULL) { return 1; /* write denied => failure */ }
         fprintf(f, "ok");
         fclose(f);
         remove(path);
@@ -618,20 +629,29 @@ int main(int argc, char **argv) {
 /// Distinguishes a confinement verdict from a harness failure so the macOS
 /// tests never pass vacuously when `/usr/bin/sandbox-exec` is missing or the
 /// probe binary cannot be executed.
+///
+/// Note: for the negative probes, exit code 0 means the probed operation was
+/// blocked (`ProbeOutcome::Blocked`) and exit code 1 means it succeeded
+/// (`ProbeOutcome::NotBlocked`). The positive `write-in-lease` probe uses
+/// the INVERTED convention (exit 0 = write succeeded) and its test asserts
+/// on the raw exit code, not on this mapping.
 #[cfg(target_os = "macos")]
 enum ProbeOutcome {
-    /// The probe ran and reported the expected (blocked) behavior.
+    /// Negative probe: the probed operation was blocked as required.
     Blocked,
-    /// The probe ran but the confinement failed (e.g. the operation
-    /// succeeded when it must be denied).
+    /// Negative probe: the probed operation succeeded when it must be denied.
     NotBlocked,
-    /// The probe could not be executed at all (missing sandbox-exec).
+    /// The probe could not be executed, was killed by a signal, or exited
+    /// with a usage error (exit code 2). Never a confinement verdict.
     HarnessUnavailable,
 }
 
 /// Run the compiled probe under the generated SBPL profile and classify the
-/// result. The probe exits 0 when the probed operation was blocked, 1 when it
-/// succeeded, and 2 for harness/usage errors.
+/// result. For the negative probes the probe exits 0 when the probed operation
+/// was blocked (=> [`ProbeOutcome::Blocked`]), 1 when the operation succeeded
+/// (=> [`ProbeOutcome::NotBlocked`]), and 2 for usage errors. Any signal
+/// termination (no exit code) is a harness failure, never a confinement
+/// verdict.
 #[cfg(target_os = "macos")]
 fn probe_under_profile(
     exe: &std::path::Path,
@@ -639,16 +659,23 @@ fn probe_under_profile(
     mode: &str,
 ) -> ProbeOutcome {
     let profile = expect_ok(build_sbpl_profile(lease_root), "build profile");
-    match std::process::Command::new("/usr/bin/sandbox-exec")
-        .arg("-p")
-        .arg(&profile)
-        .arg("--")
-        .arg(exe)
-        .arg(mode)
-        .status()
-    {
-        Ok(status) if status.success() => ProbeOutcome::Blocked,
-        Ok(_) => ProbeOutcome::NotBlocked,
+    // Positive probes (write-in-lease) receive the canonicalized lease root
+    // as argv[2] so the probe can write inside the lease.
+    let mut cmd = std::process::Command::new("/usr/bin/sandbox-exec");
+    cmd.arg("-p").arg(&profile).arg("--").arg(exe).arg(mode);
+    if mode == "write-in-lease" {
+        if let Ok(root) = lease_root.canonicalize() {
+            cmd.arg(root);
+        }
+    }
+    match cmd.status() {
+        Ok(status) => match status.code() {
+            Some(0) => ProbeOutcome::Blocked,
+            Some(1) => ProbeOutcome::NotBlocked,
+            // Exit code 2 (usage error) or signal termination is a harness
+            // failure — never collapse it into a confinement verdict.
+            _ => ProbeOutcome::HarnessUnavailable,
+        },
         Err(_) => ProbeOutcome::HarnessUnavailable,
     }
 }
@@ -730,14 +757,23 @@ fn seatbelt_allows_writes_inside_the_lease_root() {
         .path()
         .canonicalize()
         .unwrap_or_else(|_| std::path::PathBuf::from(lease.path()));
-    match probe_under_profile(&exe, lease.path(), "write-in-lease") {
-        ProbeOutcome::Blocked => {
-            #[allow(clippy::panic)]
-            {
-                panic!("write inside the lease root must be permitted by the generated profile");
-            }
-        }
-        ProbeOutcome::HarnessUnavailable => {
+    // The positive probe uses the INVERTED convention of the negative probes:
+    // exit code 0 means the write SUCCEEDED inside the lease (the required
+    // behavior), exit code 1 means Seatbelt denied it, and exit code 2 /
+    // signal termination is a harness failure. Assert exit code 0 exactly —
+    // do NOT reuse the negative probes' Blocked/NotBlocked semantics.
+    let profile = expect_ok(build_sbpl_profile(lease.path()), "build profile");
+    let status = match std::process::Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg(&profile)
+        .arg("--")
+        .arg(&exe)
+        .arg("write-in-lease")
+        .arg(&root)
+        .status()
+    {
+        Ok(status) => status,
+        Err(_) => {
             #[allow(clippy::panic)]
             {
                 panic!(
@@ -745,8 +781,12 @@ fn seatbelt_allows_writes_inside_the_lease_root() {
                 );
             }
         }
-        ProbeOutcome::NotBlocked => {}
-    }
+    };
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "write inside the lease root must be permitted by the generated profile"
+    );
     // Cross-check the same invariant without the probe binary: the profile
     // must embed the lease-root write allow after the blanket deny.
     let profile = expect_ok(build_sbpl_profile(lease.path()), "build profile");

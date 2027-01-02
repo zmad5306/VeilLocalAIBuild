@@ -32,6 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN rustup component add rustfmt clippy
+RUN rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
 
 # Node.js 22 LTS -> /usr/local/bin/{node,npm,npx}
 ARG NODE_VERSION=22.14.0

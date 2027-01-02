@@ -121,7 +121,7 @@ pub fn build_sbpl_profile(lease_root: &Path) -> Result<String> {
 (deny network*)
 (deny network-outbound)
 (deny network-bind)
-(deny file-read-data file-read-metadata (subpath "/Users"))
+(deny file-read* (subpath "/Users"))
 (deny file-write*)
 (allow file-write* (subpath "{root_str}"))
 (allow file-read-data file-read-metadata (subpath "{root_str}"))
@@ -129,6 +129,29 @@ pub fn build_sbpl_profile(lease_root: &Path) -> Result<String> {
     );
     validate_sbpl_profile(&profile, lease_root)?;
     Ok(profile)
+}
+
+/// Count top-level (depth-0) balanced parenthesized expressions on a line.
+///
+/// Used by [`validate_sbpl_profile`] to reject tampered profiles that smuggle
+/// extra rule expressions onto a single line, defeating a naive line-based
+/// rule check.
+fn count_top_level_expressions(line: &str) -> usize {
+    let mut count = 0usize;
+    let mut depth = 0i32;
+    for ch in line.chars() {
+        match ch {
+            '(' => {
+                if depth == 0 {
+                    count += 1;
+                }
+                depth += 1;
+            }
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    count
 }
 
 /// Validate that an SBPL profile is the exact, non-over-broad policy this
@@ -174,6 +197,13 @@ pub fn validate_sbpl_profile(profile: &str, lease_root: &Path) -> Result<()> {
         let trimmed = line.trim_start();
         if trimmed.starts_with("(allow file-write") && !trimmed.contains(&root_escaped) {
             return Err(SandboxError::invalid_policy("sbpl-write-outside-lease"));
+        }
+        // Fail closed on smuggled rules: every non-comment line may carry at
+        // most one top-level parenthesized expression. A tampered profile that
+        // appends a second rule after the closing paren on the same line (e.g.
+        // `(allow file-write*) (allow network-outbound)`) must be rejected.
+        if count_top_level_expressions(trimmed) > 1 {
+            return Err(SandboxError::invalid_policy("sbpl-multiple-rules-per-line"));
         }
     }
     // The lease root must be explicitly writable.
@@ -382,6 +412,28 @@ mod tests {
         assert!(
             validate_sbpl_profile("", lease.path()).is_err(),
             "empty profile must be rejected"
+        );
+        match_ok(lease.release(), "release");
+    }
+
+    #[test]
+    fn validate_rejects_smuggled_rules_on_a_single_line() {
+        let mut lease = match_ok(HostScratchLease::acquire(1024), "acquire");
+        let profile = match_ok(build_sbpl_profile(lease.path()), "profile");
+        // A tampered profile that appends a second top-level rule expression
+        // after the closing paren on the same line must fail closed — the
+        // line-based rule check must not be bypassable by multi-rule lines.
+        let tampered = profile.replace(
+            "(deny network*)",
+            "(deny network*) (allow network-outbound)",
+        );
+        let err = match_err(
+            validate_sbpl_profile(&tampered, lease.path()),
+            "smuggled same-line rule must be rejected",
+        );
+        assert!(
+            matches!(err, SandboxError::InvalidPolicy(_)),
+            "error: {err}"
         );
         match_ok(lease.release(), "release");
     }

@@ -91,10 +91,25 @@ impl SandboxPostureManager {
             BackendKind::Native => {
                 #[cfg(target_os = "macos")]
                 {
-                    Box::new(crate::macos::SeatbeltSandboxExecutor::new())
+                    if self.native_available {
+                        Box::new(crate::macos::SeatbeltSandboxExecutor::new())
+                    } else {
+                        Box::new(NoNativeBackend)
+                    }
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "windows")]
                 {
+                    if self.native_available {
+                        Box::new(crate::windows::AppContainerSandboxExecutor::new())
+                    } else {
+                        Box::new(NoNativeBackend)
+                    }
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    // The Linux native backend lands in a sibling story;
+                    // until it lands, Strict + Native fails closed rather
+                    // than silently downgrading.
                     Box::new(NoNativeBackend)
                 }
             }
@@ -127,10 +142,11 @@ impl SandboxPostureManager {
                     return Err(SandboxError::NativeBackendUnavailable);
                 }
                 // Single fail-closed spawn path: `executor_for` already
-                // selects the real Seatbelt executor on macOS for
-                // `BackendKind::Native` (and the always-failing
-                // `NoNativeBackend` elsewhere), so a failing native backend
-                // propagates its typed error — zero silent downgrade.
+                // selects the real Seatbelt executor on macOS and the real
+                // AppContainer executor on Windows for `BackendKind::Native`
+                // (and the always-failing `NoNativeBackend` elsewhere), so a
+                // failing native backend propagates its typed error — zero
+                // silent downgrade.
                 let worker = self.executor_for(policy.backend()).spawn(policy)?;
                 Ok(WorkerSession::new(worker, policy))
             }
@@ -188,13 +204,14 @@ impl SandboxExecutor for SharedExecutor {
 /// native backend but no native backend exists yet (sibling stories). Its
 /// `spawn` always fails, which the posture manager treats as the
 /// pre-submission startup failure that licenses the pipe fallback.
-/// Only compiled on non-macOS platforms: macOS builds route the native
-/// backend through the real Seatbelt executor instead.
-#[cfg(not(target_os = "macos"))]
+/// Only compiled on platforms without a native backend yet (Linux today):
+/// macOS and Windows builds route the native backend through the real
+/// Seatbelt / AppContainer executors instead.
+#[cfg(any(not(target_os = "macos"), not(target_os = "windows")))]
 #[derive(Debug, Clone, Copy)]
 struct NoNativeBackend;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), not(target_os = "windows")))]
 impl SandboxExecutor for NoNativeBackend {
     fn spawn(&self, _policy: &SandboxPolicy) -> Result<Box<dyn SandboxWorker>> {
         Err(SandboxError::NativeBackendUnavailable)
