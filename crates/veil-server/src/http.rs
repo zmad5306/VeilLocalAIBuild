@@ -30,11 +30,11 @@ use axum::routing::{get, post, put, MethodRouter};
 use axum::{middleware, Json, Router};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use veil_core::{ResourceId, WorkspaceId};
+use veil_core::{ResourceId, UserId, WorkspaceId};
 
 use crate::config::ServerConfig;
 use crate::error::{ErrorCode, ServerError};
-use crate::store::KeyVaultStore;
+use crate::store::{DynIdentityStore, KeyVaultStore};
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
     OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WrappedKeyEnvelope,
@@ -441,6 +441,7 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
 #[derive(Clone)]
 pub struct AppState {
     store: Arc<dyn DynKeyVaultStore>,
+    identity_store: Arc<dyn DynIdentityStore>,
     /// SHA-256 digest of the expected bearer token (fixed width — token
     /// comparison never leaks length or plaintext).
     token_digest: Arc<zeroize::Zeroizing<[u8; 32]>>,
@@ -481,6 +482,22 @@ impl AppState {
         store: Arc<dyn DynKeyVaultStore>,
         config: &ServerConfig,
     ) -> Result<Self, ServerError> {
+        Self::with_identity_store(store, Arc::new(crate::InMemoryIdentityStore::new()), config)
+    }
+
+    /// Construct the shared state with an explicit identity store, re-validating
+    /// the config invariants fail-closed exactly like [`AppState::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
+    /// empty/whitespace-only or the signer key is not a valid, non-weak
+    /// Ed25519 verifying key.
+    pub fn with_identity_store(
+        store: Arc<dyn DynKeyVaultStore>,
+        identity_store: Arc<dyn DynIdentityStore>,
+        config: &ServerConfig,
+    ) -> Result<Self, ServerError> {
         // Re-validate at the state seam so programmatic ServerConfig
         // construction cannot enable empty-token auth or a weak signer key.
         let bearer_token = crate::config::validate_secret(&config.bearer_token)?;
@@ -489,6 +506,7 @@ impl AppState {
         let token_digest = sha256_digest(&bearer_token);
         Ok(Self {
             store,
+            identity_store,
             token_digest: Arc::new(token_digest),
             authority_signer_pk: Arc::new(authority_signer_pk),
         })
@@ -498,6 +516,12 @@ impl AppState {
     #[must_use]
     pub fn store(&self) -> Arc<dyn DynKeyVaultStore> {
         Arc::clone(&self.store)
+    }
+
+    /// The object-safe identity store.
+    #[must_use]
+    pub fn identity_store(&self) -> Arc<dyn DynIdentityStore> {
+        Arc::clone(&self.identity_store)
     }
 
     fn token_digest(&self) -> &[u8; 32] {
@@ -602,6 +626,11 @@ async fn require_bearer(
 /// Validate a `{id}` path segment as a [`WorkspaceId`].
 fn workspace_id(raw: &str) -> Result<WorkspaceId, ServerError> {
     WorkspaceId::new(raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))
+}
+
+/// Validate a `{user}` path segment as a [`UserId`].
+fn user_id(raw: &str) -> Result<UserId, ServerError> {
+    UserId::new(raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))
 }
 
 /// Validate a `{res}` path segment as a [`ResourceId`].
@@ -1373,6 +1402,171 @@ pub struct CommitmentResponse {
     pub authority_seq: u64,
 }
 
+/// `POST /v1/identity/root` — pin a user identity root key (`RSK_u`) TOFU
+/// immutably for one `(user_id, root_generation)` tuple. Identical re-pins are
+/// idempotent; a conflicting root key for the same tuple is rejected with
+/// `409 CONFLICT`. Malformed inputs return `400 INVALID_INPUT`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityRootRequest {
+    /// Identifier of the root key owner.
+    user_id: UserId,
+    /// Monotonic root key generation (>= 1).
+    root_generation: u64,
+    /// Hex-encoded 32-byte Ed25519 identity root public key.
+    root_pk_hex: String,
+}
+
+/// `POST /v1/identity/roster` request body.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityRosterRequest {
+    /// Identifier of the roster owner.
+    user_id: UserId,
+    /// Root key generation the statement is bound to (>= 1).
+    root_generation: u64,
+    /// Hex-encoded canonical signed `DeviceRosterStatement` bytes.
+    raw_bytes_hex: String,
+}
+
+/// Response body for identity root pinning.
+#[derive(Serialize)]
+pub struct IdentityRootResponse {
+    /// Identifier of the root key owner.
+    pub user_id: UserId,
+    /// Monotonic root key generation.
+    pub root_generation: u64,
+    /// Hex-encoded 32-byte identity root public key.
+    pub root_pk_hex: String,
+}
+
+/// Response body for signed device roster persistence.
+#[derive(Serialize)]
+pub struct DeviceRosterResponse {
+    /// Identifier of the roster owner.
+    pub user_id: UserId,
+    /// Root key generation the roster was signed under.
+    pub root_generation: u64,
+    /// Strictly monotonic roster sequence number.
+    pub roster_seq: u64,
+    /// Hex-encoded canonical signed-statement bytes.
+    pub raw_bytes_hex: String,
+}
+
+/// Decode a hex-encoded 32-byte identity root public key. Shares the exact
+/// trim + hex-decode semantics of [`decode_hex_body`] so both identity
+/// endpoints reject identical malformed shapes with `400 INVALID_INPUT`.
+fn decode_root_pk(hex_str: &str) -> Result<[u8; 32], ServerError> {
+    let decoded = decode_hex_body(hex_str.as_bytes())?;
+    if decoded.len() != 32 {
+        return Err(ServerError::new(ErrorCode::InvalidInput));
+    }
+    let mut root_pk = [0u8; 32];
+    root_pk.copy_from_slice(&decoded);
+    Ok(root_pk)
+}
+
+/// `POST /v1/identity/root` handler.
+async fn post_identity_root(
+    State(state): State<AppState>,
+    body: axum::body::Body,
+) -> Result<(StatusCode, Json<IdentityRootResponse>), ServerError> {
+    let raw = read_bounded_body(body).await?;
+    let request: IdentityRootRequest =
+        serde_json::from_slice(&raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
+    let root_pk = decode_root_pk(&request.root_pk_hex)?;
+    crate::store::validate_root_pk(&root_pk)?;
+    crate::store::i64_bound(request.root_generation)?;
+    if request.root_generation < 1 {
+        return Err(ServerError::new(ErrorCode::InvalidInput));
+    }
+    // Strict validation runs inside the store BEFORE any lock is acquired;
+    // TOFU immutability is enforced by the store backend.
+    let record = state
+        .identity_store()
+        .pin_identity_root(&request.user_id, request.root_generation, &root_pk)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(IdentityRootResponse {
+            user_id: record.user_id,
+            root_generation: record.root_generation,
+            root_pk_hex: hex::encode(record.root_pk),
+        }),
+    ))
+}
+
+/// `POST /v1/identity/roster` handler: pre-lock root lookup (`404` when
+/// unpinned) followed by strict Ed25519 verification strictly before any lock
+/// is acquired inside the store.
+async fn post_identity_roster(
+    State(state): State<AppState>,
+    body: axum::body::Body,
+) -> Result<(StatusCode, Json<DeviceRosterResponse>), ServerError> {
+    let raw = read_bounded_body(body).await?;
+    let request: IdentityRosterRequest =
+        serde_json::from_slice(&raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
+    // `user_id` is a typed `UserId` validated by serde (identical shape to
+    // `IdentityRootRequest`); no extra string re-validation needed.
+    let user_id = request.user_id;
+    // Upfront generation validation mirrors `post_identity_root`: reject
+    // `root_generation < 1` and i64-overflowing generations with 400
+    // INVALID_INPUT before any lookup or verification runs.
+    crate::store::i64_bound(request.root_generation)?;
+    if request.root_generation < 1 {
+        return Err(ServerError::new(ErrorCode::InvalidInput));
+    }
+    let statement_bytes = decode_hex_body(request.raw_bytes_hex.as_bytes())?;
+    // Pre-lock root lookup: an unpinned user fails closed with 404 before any
+    // statement bytes are verified or persisted.
+    let pinned = state
+        .identity_store()
+        .get_identity_root(&user_id, request.root_generation)
+        .await?;
+    // Defense-in-depth: the store keys by the statement's own generation, so a
+    // mismatch between the requested and resolved generation can never occur;
+    // fail closed anyway so the handler contract is self-enforcing.
+    if pinned.root_generation != request.root_generation {
+        return Err(ServerError::new(ErrorCode::InvalidInput));
+    }
+    crate::store::validate_root_pk(&pinned.root_pk)?;
+    // Strict Ed25519 verification runs strictly BEFORE any lock is acquired
+    // (inside the store); failed verification returns 403 VERIFICATION_FAILED.
+    let record = state
+        .identity_store()
+        .put_device_roster(&user_id, &statement_bytes, &pinned.root_pk)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(DeviceRosterResponse {
+            user_id: record.user_id,
+            root_generation: record.root_generation,
+            roster_seq: record.roster_seq,
+            raw_bytes_hex: hex::encode(record.statement_raw_bytes),
+        }),
+    ))
+}
+
+/// `GET /v1/identity/roster/{user}` handler: latest persisted, strictly
+/// verified signed roster (`404 NOT_FOUND` when unknown).
+async fn get_identity_roster(
+    State(state): State<AppState>,
+    path: std::result::Result<axum::extract::Path<String>, PathRejection>,
+) -> Result<Json<DeviceRosterResponse>, ServerError> {
+    let path = path?;
+    let user_id = user_id(&path.0)?;
+    let record = state
+        .identity_store()
+        .get_latest_device_roster(&user_id)
+        .await?;
+    Ok(Json(DeviceRosterResponse {
+        user_id: record.user_id,
+        root_generation: record.root_generation,
+        roster_seq: record.roster_seq,
+        raw_bytes_hex: hex::encode(record.statement_raw_bytes),
+    }))
+}
+
 /// The canonical route-registration table: exactly the documented
 /// `docs/architecture/03` §3 KeyVault routes. This single table is consumed
 /// by BOTH [`build_router`] (live Axum router) and [`mounted_routes`]
@@ -1456,6 +1650,15 @@ const ROUTE_TABLE: &[(&str, &str, RouteFactory)] = &[
         "/v1/workspaces/{id}/resources/{res}/commitment",
         |state: AppState| get(get_commitments).with_state(state),
     ),
+    ("POST", "/v1/identity/root", |state: AppState| {
+        post(post_identity_root).with_state(state)
+    }),
+    ("POST", "/v1/identity/roster", |state: AppState| {
+        post(post_identity_roster).with_state(state)
+    }),
+    ("GET", "/v1/identity/roster/{user}", |state: AppState| {
+        get(get_identity_roster).with_state(state)
+    }),
 ];
 
 /// The canonical mounted route table: exactly the documented
@@ -1547,8 +1750,11 @@ mod tests {
     #[test]
     fn mounted_routes_match_the_documented_key_vault_surface() {
         let routes = mounted_routes();
-        assert_eq!(routes.len(), 16);
+        assert_eq!(routes.len(), 19);
         assert!(routes.contains(&("POST", "/v1/keys/rotate")));
+        assert!(routes.contains(&("POST", "/v1/identity/root")));
+        assert!(routes.contains(&("POST", "/v1/identity/roster")));
+        assert!(routes.contains(&("GET", "/v1/identity/roster/{user}")));
         assert!(routes.contains(&("POST", "/v1/workspaces/{id}/authority")));
         assert!(routes.contains(&("POST", "/v1/workspaces/{id}/wkek-commitment")));
         assert!(routes.contains(&("GET", "/v1/workspaces/{id}/wkek-commitment")));

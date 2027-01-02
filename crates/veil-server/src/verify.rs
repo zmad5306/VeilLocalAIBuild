@@ -10,7 +10,8 @@
 //! `ed25519_dalek::VerifyingKey::verify_strict` internally).
 
 use veil_crypto::signing::{
-    BlobFreshnessCommitment, SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement,
+    BlobFreshnessCommitment, DeviceRosterStatement, SignedStatement, WkekEpochCommitment,
+    WorkspaceAuthorityStatement,
 };
 
 use crate::error::{ErrorCode, ServerError};
@@ -130,14 +131,47 @@ pub fn verify_blob_freshness_commitment(
     Ok(signed.statement)
 }
 
+/// Verify a canonical `DeviceRosterStatement` against a pinned user identity
+/// root public key (`RSK_u`) using strict Ed25519 verification, mirroring
+/// [`verify_workspace_authority_statement`].
+///
+/// The statement is decoded through `veil_crypto::signing::SignedStatement`
+/// (canonical, length-exact, zero trailing bytes, rejects unexpected
+/// `pq_signature`) and the signature is checked with
+/// `ed25519_dalek::VerifyingKey::verify_strict`. This helper re-implements zero
+/// decoders.
+///
+/// Callers MUST invoke this strictly BEFORE acquiring any `RwLock` write guard
+/// or beginning any SQLx transaction, so a forged, truncated, trailing-byte,
+/// malleable, wrong-key, or unexpected `pq_signature` statement never mutates
+/// store state.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::VerificationFailed`] for malformed, truncated,
+/// trailing-byte, malleable, wrong-key, or non-canonical statements.
+pub fn verify_device_roster_statement(
+    raw: &[u8],
+    expected_root_pk: &[u8; 32],
+) -> Result<DeviceRosterStatement, ServerError> {
+    let signed: SignedStatement<DeviceRosterStatement> =
+        SignedStatement::decode(raw).map_err(|_| verification_failed())?;
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(expected_root_pk)
+        .map_err(|_| verification_failed())?;
+    signed
+        .verify(&verifying_key)
+        .map_err(|_| verification_failed())?;
+    Ok(signed.statement)
+}
+
 #[cfg(test)]
 mod tests {
     use super::verify_workspace_authority_statement;
     use crate::error::{ErrorCode, ServerError};
     use veil_core::WorkspaceId;
     use veil_crypto::signing::{
-        CanonicalStatement, SignedStatement, WorkspaceAuthorityStatement, WorkspaceMember,
-        WorkspaceRole,
+        CanonicalStatement, DeviceRosterStatement, SignedStatement, WorkspaceAuthorityStatement,
+        WorkspaceMember, WorkspaceRole,
     };
 
     fn test_signing_key() -> ed25519_dalek::SigningKey {
@@ -546,6 +580,206 @@ mod tests {
         assert_eq!(decoded.resource_id, commitment.resource_id);
         assert_eq!(decoded.revision, commitment.revision);
         assert_eq!(decoded.opaque_blob_id, commitment.opaque_blob_id);
+        Ok(())
+    }
+
+    // ---- DeviceRosterStatement matrix (mirrors the above) -----------------
+
+    fn test_roster() -> Result<veil_crypto::signing::DeviceRosterStatement, ServerError> {
+        use veil_core::{DeviceId, UserId};
+        use veil_crypto::signing::{DeviceRecord, DeviceRosterStatement, DeviceStatus};
+        Ok(DeviceRosterStatement {
+            user_id: UserId::new("user-verify-0001")
+                .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?,
+            root_generation: 1,
+            roster_seq: 4,
+            devices: vec![DeviceRecord {
+                device_id: DeviceId::new("dev-verify-0001")
+                    .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?,
+                x25519_pk: [0x11; 32],
+                ml_kem_ek: [0x22; 1184],
+                ed25519_dpk: [0x33; 32],
+                status: DeviceStatus::Active,
+            }],
+        })
+    }
+
+    fn signed_roster_bytes(
+        signing_key: &ed25519_dalek::SigningKey,
+    ) -> Result<Vec<u8>, ServerError> {
+        let signed = SignedStatement::sign(signing_key, test_roster()?)
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        signed
+            .encode()
+            .map_err(|_| ServerError::new(ErrorCode::Internal))
+    }
+
+    #[test]
+    fn accepts_canonical_strictly_signed_roster_statement() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let raw = signed_roster_bytes(&signing_key)?;
+        let pk = signing_key.verifying_key().to_bytes();
+        let roster = super::verify_device_roster_statement(&raw, &pk)?;
+        assert_eq!(roster.user_id, test_roster()?.user_id);
+        assert_eq!(roster.root_generation, 1);
+        assert_eq!(roster.roster_seq, 4);
+        assert_eq!(roster.devices.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_forged_roster_signature_bytes() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let raw = signed_roster_bytes(&signing_key)?;
+        let mut signed: SignedStatement<DeviceRosterStatement> =
+            SignedStatement::decode(&raw).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        signed.signature.ed25519_signature[0] ^= 0x01;
+        let forged = signed
+            .encode()
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        // Framing must still decode cleanly so we prove `verify_strict` rejected it.
+        let _: SignedStatement<DeviceRosterStatement> =
+            SignedStatement::decode(&forged).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        let pk = signing_key.verifying_key().to_bytes();
+        let err = super::verify_device_roster_statement(&forged, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_truncated_roster_statement() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let raw = signed_roster_bytes(&signing_key)?;
+        let truncated = &raw[..raw.len() - 1];
+        let pk = signing_key.verifying_key().to_bytes();
+        let err = super::verify_device_roster_statement(truncated, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_trailing_bytes_roster_statement() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let mut raw = signed_roster_bytes(&signing_key)?;
+        raw.push(0x00);
+        let pk = signing_key.verifying_key().to_bytes();
+        let err = super::verify_device_roster_statement(&raw, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_malleable_high_s_roster_signature() -> Result<(), ServerError> {
+        // Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493.
+        const ORDER_L: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xef, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
+        let signing_key = test_signing_key();
+        let raw = signed_roster_bytes(&signing_key)?;
+        let mut signed: SignedStatement<DeviceRosterStatement> =
+            SignedStatement::decode(&raw).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        let mut s_malleable = [0u8; 32];
+        let mut carry = 0u16;
+        for (i, out) in s_malleable.iter_mut().enumerate() {
+            let sum = u16::from(signed.signature.ed25519_signature[32 + i])
+                + u16::from(ORDER_L[i])
+                + carry;
+            *out = sum as u8;
+            carry = sum >> 8;
+        }
+        assert_eq!(carry, 0);
+        signed.signature.ed25519_signature[32..64].copy_from_slice(&s_malleable);
+        let malleable = signed
+            .encode()
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        // Framing must still decode cleanly so we prove `verify_strict` rejected it.
+        let _: SignedStatement<DeviceRosterStatement> = SignedStatement::decode(&malleable)
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        let pk = signing_key.verifying_key().to_bytes();
+        let err = super::verify_device_roster_statement(&malleable, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_wrong_signer_key_roster_statement() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let other_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let raw = signed_roster_bytes(&signing_key)?;
+        let err =
+            super::verify_device_roster_statement(&raw, &other_key.verifying_key().to_bytes())
+                .err()
+                .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unexpected_pq_signature_slot_roster_statement() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let raw = signed_roster_bytes(&signing_key)?;
+        // `SignedStatement::encode` ends with a 1-byte `pq_flag` (`0` = None).
+        // Replace it with `1` + length-prefixed PQ payload.
+        let mut with_pq = raw[..raw.len() - 1].to_vec();
+        with_pq.push(1u8);
+        with_pq.extend_from_slice(&4u32.to_be_bytes());
+        with_pq.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        let pk = signing_key.verifying_key().to_bytes();
+        let err = super::verify_device_roster_statement(&with_pq, &pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_empty_and_malformed_roster_input() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let pk = signing_key.verifying_key().to_bytes();
+        for raw in [vec![], vec![0u8], vec![0xff; 8]] {
+            let err = super::verify_device_roster_statement(&raw, &pk)
+                .err()
+                .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+            assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_key_rejects_invalid_public_key_bytes_roster_statement() -> Result<(), ServerError> {
+        let signing_key = test_signing_key();
+        let raw = signed_roster_bytes(&signing_key)?;
+        let bad_pk = [0u8; 32];
+        let err = super::verify_device_roster_statement(&raw, &bad_pk)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn roster_canonical_transcript_round_trips_through_shared_decoder() -> Result<(), ServerError> {
+        use veil_crypto::signing::CanonicalStatement;
+        let roster = test_roster()?;
+        let transcript = roster
+            .encode_canonical_transcript()
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        let decoded = DeviceRosterStatement::decode_canonical_transcript(&transcript)
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(decoded.user_id, roster.user_id);
+        assert_eq!(decoded.root_generation, roster.root_generation);
+        assert_eq!(decoded.roster_seq, roster.roster_seq);
+        assert_eq!(decoded.devices.len(), roster.devices.len());
         Ok(())
     }
 }
