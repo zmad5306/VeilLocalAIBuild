@@ -17,10 +17,15 @@
 //!
 //! The async methods use RPITIT (matching `crates/veil-storage/src/backend.rs`).
 
-use veil_core::{ResourceId, WorkspaceId};
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use veil_core::{DeviceId, ResourceId, WorkspaceId, MAX_ID_LEN};
 
 use veil_crypto::signing::{
-    BlobFreshnessCommitment as SignedBlobCommitment, SignedStatement, WorkspaceAuthorityStatement,
+    BlobFreshnessCommitment as SignedBlobCommitment, DeviceRosterStatement,
+    DeviceStatus as WireDeviceStatus, SignedStatement, WorkspaceAuthorityStatement,
 };
 
 use crate::error::{ErrorCode, Result, ServerError};
@@ -603,5 +608,932 @@ pub fn gate_workspace_epoch(
             }
             Ok(())
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identity & session store contract (story #94)
+// ---------------------------------------------------------------------------
+
+use veil_crypto::kem_wrap::{ML_KEM_768_EK_LEN, X25519_KEY_LEN};
+use zeroize::Zeroizing;
+
+use crate::types::{AccountHandle, PasswordHash, SessionTokenHash};
+
+/// Construct the typed conflict error (duplicate normalized handle, duplicate
+/// token hash, duplicate roster sequence, ...).
+#[must_use]
+pub fn conflict() -> ServerError {
+    ServerError::new(ErrorCode::Conflict)
+}
+
+/// Construct the typed unauthorized error (unknown handle, bad password,
+/// revoked/expired session, ...). Never carries the rejected input.
+#[must_use]
+pub fn unauthorized() -> ServerError {
+    ServerError::new(ErrorCode::Unauthorized)
+}
+
+/// Construct the typed verification-failed error.
+#[must_use]
+pub fn verification_failed() -> ServerError {
+    ServerError::new(ErrorCode::VerificationFailed)
+}
+
+/// Current wall-clock time in whole seconds since the Unix epoch.
+///
+/// Falls back to `0` if the system clock is before the epoch (fail-safe,
+/// never panics).
+#[must_use]
+pub fn now_epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Validate a raw account handle candidate and return its normalized form.
+///
+/// Shared by BOTH backends: normalization is `trim` + ASCII lowercase; the
+/// normalized form must be non-empty, at most [`AccountHandle::MAX_LEN`]
+/// bytes, and free of ASCII control characters (0x00..=0x1F and 0x7F).
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] for empty, overlong, or control-character
+/// handles. The error never carries the rejected input.
+pub fn validate_account_handle(raw: &str) -> Result<AccountHandle> {
+    AccountHandle::normalize(raw)
+}
+
+/// Validate a raw session token hash candidate: exactly 64 lowercase hex
+/// characters (a SHA-256 digest).
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] for any non-conforming value. The error never
+/// carries the rejected input.
+pub fn validate_token_hash(raw: &str) -> Result<SessionTokenHash> {
+    SessionTokenHash::new(raw)
+}
+
+/// Validate a device identifier binding: the raw string must be a valid
+/// [`DeviceId`] (veil-core identifier rules).
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] for malformed device identifiers.
+pub fn validate_device_id(raw: &str) -> Result<DeviceId> {
+    DeviceId::new(raw).map_err(|_| invalid_input())
+}
+
+/// Validate a user identifier binding: the raw string must be a valid
+/// [`veil_core::UserId`].
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] for malformed user identifiers.
+pub fn validate_user_id(raw: &str) -> Result<veil_core::UserId> {
+    veil_core::UserId::new(raw).map_err(|_| invalid_input())
+}
+
+/// Enforce the monotonic roster sequence rule shared by both backends:
+/// `roster_seq >= 1` and strictly greater than the stored head (when one
+/// exists).
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] when `roster_seq < 1`;
+/// [`ErrorCode::Conflict`] when the sequence does not advance.
+pub fn check_roster_monotonic(current: Option<u64>, incoming: u64) -> Result<()> {
+    if incoming < 1 {
+        return Err(invalid_input());
+    }
+    match current {
+        Some(head) if incoming <= head => Err(conflict()),
+        _ => Ok(()),
+    }
+}
+
+/// Validate a decoded [`DeviceRosterStatement`] against the account it is being
+/// stored under, BEFORE any lock/transaction is opened:
+///
+/// - `roster_seq >= 1` (monotonic root ratchet floor);
+/// - every device record binds to a valid [`DeviceId`];
+/// - the statement's user identifier matches the account handle's normalized
+///   form (the server treats the normalized handle as the user identifier).
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] on any violation. The error never carries key
+/// material or the rejected statement.
+pub fn validate_roster_binding(
+    statement: &DeviceRosterStatement,
+    handle: &AccountHandle,
+) -> Result<()> {
+    if statement.roster_seq < 1 {
+        return Err(invalid_input());
+    }
+    if statement.user_id.as_str() != handle.as_str() {
+        return Err(invalid_input());
+    }
+    if statement.devices.is_empty() {
+        return Err(invalid_input());
+    }
+    for record in &statement.devices {
+        if record.device_id.as_str().is_empty() || record.device_id.as_str().len() > MAX_ID_LEN {
+            return Err(invalid_input());
+        }
+    }
+    Ok(())
+}
+
+/// Map a wire [`WireDeviceStatus`] to the server-side lifecycle status.
+#[must_use]
+pub fn device_status_from_wire(status: WireDeviceStatus) -> DeviceStatus {
+    match status {
+        WireDeviceStatus::Active => DeviceStatus::Active,
+        WireDeviceStatus::Revoked => DeviceStatus::Revoked,
+    }
+}
+
+/// A 32-byte Ed25519 public key held in a [`Zeroizing`] container.
+///
+/// [`std::fmt::Debug`] emits `"[REDACTED]"`; equality is constant-time via
+/// [`subtle::ConstantTimeEq`]; hashing folds a SHA-256 digest so raw key
+/// material never appears in a hasher state.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PublicKey32(Zeroizing<[u8; 32]>);
+
+impl PublicKey32 {
+    /// Construct from raw bytes.
+    #[must_use]
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Borrow the raw bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Constant-time comparison against another key.
+    #[must_use]
+    pub fn constant_time_eq(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq as _;
+        self.0.as_slice().ct_eq(other.0.as_slice()).into()
+    }
+}
+
+impl std::fmt::Debug for PublicKey32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl std::hash::Hash for PublicKey32 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use sha2::{Digest as _, Sha256};
+        let digest = Sha256::digest(self.0.as_slice());
+        digest.as_slice().hash(state);
+    }
+}
+
+/// Lifecycle status of an enrolled device public key (L2 row).
+///
+/// Mirrors the `device_public_keys.status` CHECK constraint added by
+/// migration `0004_identity_session.sql`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum DeviceStatus {
+    /// Enrolled but awaiting approval.
+    PendingApproval,
+    /// Approved and authorized.
+    Active,
+    /// Revoked; sessions bound to this device are revoked atomically.
+    Revoked,
+}
+
+impl DeviceStatus {
+    /// Stable wire/storage representation used by both backends.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingApproval => "pending_approval",
+            Self::Active => "active",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+/// Ordered/Hash key wrapper around [`SessionTokenHash`] so token hashes can
+/// key the shared `IdentitySessionState` session map (L3).
+///
+/// `SessionTokenHash` itself lives in `crate::types` (out of this step's write
+/// scope) and only implements `PartialEq`/`Eq` (constant-time). This key
+/// wrapper adds a total order over the raw digest bytes (never logged) plus a
+/// SHA-256-folded `Hash` so raw digest material never appears in a hasher
+/// state.
+#[derive(Clone)]
+pub(crate) struct SessionTokenKey(SessionTokenHash);
+
+impl SessionTokenKey {
+    /// Wrap a hash for ordered-map use.
+    #[must_use]
+    pub(crate) fn new(hash: SessionTokenHash) -> Self {
+        Self(hash)
+    }
+}
+
+impl std::fmt::Debug for SessionTokenKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl PartialEq for SessionTokenKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for SessionTokenKey {}
+
+impl PartialOrd for SessionTokenKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SessionTokenKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.as_str().cmp(other.0.as_str())
+    }
+}
+
+impl std::hash::Hash for SessionTokenKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use sha2::{Digest as _, Sha256};
+        let digest = Sha256::digest(self.0.as_str().as_bytes());
+        digest.as_slice().hash(state);
+    }
+}
+
+/// A stable, server-assigned account identifier (L1 row key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AccountId(u64);
+
+impl AccountId {
+    /// Construct from a stable numeric identifier.
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// The numeric value.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// A stable, server-assigned session identifier (L3 row key).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SessionId(u64);
+
+impl SessionId {
+    /// Construct from a stable numeric identifier.
+    #[must_use]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// The numeric value.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// An identity account row (L1) as returned by [`IdentityStore`].
+#[derive(Clone)]
+pub struct IdentityAccount {
+    /// Stable server-assigned account identifier.
+    pub account_id: AccountId,
+    /// Normalized account handle (trim + ASCII lowercase).
+    pub handle: AccountHandle,
+    /// Password hash payload, held zeroizing.
+    pub password_hash: PasswordHash,
+    /// Current monotonic root key generation (0 until enrolment).
+    pub root_generation: u64,
+    /// Bound user root public key, if enrolled.
+    pub root_public_key: Option<PublicKey32>,
+}
+
+impl std::fmt::Debug for IdentityAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityAccount")
+            .field("account_id", &self.account_id)
+            .field("handle", &self.handle.as_str())
+            .field("root_generation", &self.root_generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An enrolled device public key row (L2).
+#[derive(Clone)]
+pub struct DevicePublicKeyRecord {
+    /// Validated device identifier.
+    pub device_id: DeviceId,
+    /// Ed25519 device signing public key (`DPK_d`).
+    pub ed25519_pk: PublicKey32,
+    /// X25519 public key.
+    pub x25519_pk: PublicKey32,
+    /// ML-KEM-768 encapsulation key, held zeroizing.
+    pub ml_kem_ek: Zeroizing<Vec<u8>>,
+    /// Lifecycle status.
+    pub status: DeviceStatus,
+}
+
+impl std::fmt::Debug for DevicePublicKeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DevicePublicKeyRecord")
+            .field("device_id", &self.device_id)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A session row (L3) as returned by [`SessionStore`].
+#[derive(Clone)]
+pub struct SessionRecord {
+    /// Stable server-assigned session identifier.
+    pub session_id: SessionId,
+    /// Owning account.
+    pub account_id: AccountId,
+    /// Enrolling device, if any (set to `None` when the device is deleted,
+    /// matching PostgreSQL's `ON DELETE SET NULL (device_id)` FK).
+    pub device_id: Option<DeviceId>,
+    /// SHA-256 digest of the bearer token, held zeroizing.
+    pub token_hash: SessionTokenHash,
+    /// Expiry instant (seconds since the Unix epoch).
+    pub expires_at: u64,
+    /// Revocation instant, if revoked.
+    pub revoked_at: Option<u64>,
+}
+
+impl std::fmt::Debug for SessionRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionRecord")
+            .field("session_id", &self.session_id)
+            .field("account_id", &self.account_id)
+            .field("device_id", &self.device_id)
+            .field("token_hash", &self.token_hash)
+            .field("expires_at", &self.expires_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
+}
+
+/// Input payload for [`IdentityStore::register_account`].
+#[derive(Clone)]
+pub struct AccountRegistration {
+    /// Raw (un-normalized) account handle; the store normalizes it.
+    pub handle: String,
+    /// Password hash payload; held zeroizing inside the store.
+    pub password_hash: PasswordHash,
+}
+
+/// Input payload for [`SessionStore::create_session`].
+#[derive(Clone)]
+pub struct SessionCreation {
+    /// Owning account.
+    pub account_id: AccountId,
+    /// Enrolling device, if the session is device-bound.
+    pub device_id: Option<DeviceId>,
+    /// SHA-256 digest of the bearer token (validated by the store).
+    pub token_hash: SessionTokenHash,
+    /// Expiry instant (seconds since the Unix epoch).
+    pub expires_at: u64,
+}
+
+/// Input payload for [`IdentityStore::put_device_roster`]: the canonical
+/// signed bytes of a [`DeviceRosterStatement`] plus the expected signer public
+/// key. Strict Ed25519 verification runs BEFORE any lock is acquired.
+#[derive(Clone)]
+pub struct RosterSubmission {
+    /// Canonical signed statement bytes.
+    pub raw_bytes: Vec<u8>,
+    /// Expected Ed25519 signer public key (the user's root signing key).
+    pub expected_signer_pk: [u8; 32],
+}
+
+/// The backend-neutral identity account contract (L1/L2).
+///
+/// Both `InMemoryIdentityStore` and the PostgreSQL identity store implement
+/// this trait with identical observable semantics: normalized-handle uniqueness
+/// ([`ErrorCode::Conflict`] on duplicates), zeroizing password hashes, strict
+/// Ed25519 roster verification, and monotonic `roster_seq >= 1` ratcheting.
+pub trait IdentityStore: Send + Sync {
+    /// Register a new account. Duplicate normalized handles fail closed with
+    /// [`ErrorCode::Conflict`].
+    fn register_account(
+        &self,
+        registration: &AccountRegistration,
+    ) -> impl std::future::Future<Output = Result<IdentityAccount>> + Send;
+
+    /// Look up an account by its normalized handle.
+    fn get_account_by_handle(
+        &self,
+        handle: &AccountHandle,
+    ) -> impl std::future::Future<Output = Result<IdentityAccount>> + Send;
+
+    /// Verify a password hash against the stored account in constant time.
+    /// Unknown handles and mismatches both fail closed with
+    /// [`ErrorCode::Unauthorized`] (no existence oracle).
+    fn verify_password(
+        &self,
+        handle: &AccountHandle,
+        password_hash: &PasswordHash,
+    ) -> impl std::future::Future<Output = Result<IdentityAccount>> + Send;
+
+    /// Store a strictly-signed device roster for an account, enforcing strict
+    /// monotonic `roster_seq`. The signature is verified BEFORE any lock.
+    fn put_device_roster(
+        &self,
+        account_id: AccountId,
+        submission: &RosterSubmission,
+    ) -> impl std::future::Future<Output = Result<DeviceRosterStatement>> + Send;
+
+    /// Read the latest stored roster for an account.
+    fn get_device_roster(
+        &self,
+        account_id: AccountId,
+    ) -> impl std::future::Future<Output = Result<DeviceRosterStatement>> + Send;
+
+    /// Enrol or refresh a device public key row (L2).
+    fn put_device_public_key(
+        &self,
+        account_id: AccountId,
+        record: &DevicePublicKeyRecord,
+    ) -> impl std::future::Future<Output = Result<DevicePublicKeyRecord>> + Send;
+
+    /// Look up an enrolled device public key row.
+    fn get_device_public_key(
+        &self,
+        account_id: AccountId,
+        device_id: &DeviceId,
+    ) -> impl std::future::Future<Output = Result<DevicePublicKeyRecord>> + Send;
+
+    /// Revoke a device: its row transitions to
+    /// [`DeviceStatus::Revoked`] and every live session bound to it is revoked
+    /// atomically (identical to PostgreSQL's `ON DELETE SET NULL` + explicit
+    /// session revocation in one transaction).
+    fn revoke_device(
+        &self,
+        account_id: AccountId,
+        device_id: &DeviceId,
+    ) -> impl std::future::Future<Output = Result<DevicePublicKeyRecord>> + Send;
+
+    /// Delete a device row; matching sessions keep existing with
+    /// `device_id = None` (mirrors `ON DELETE SET NULL (device_id)`).
+    fn delete_device(
+        &self,
+        account_id: AccountId,
+        device_id: &DeviceId,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+}
+
+/// The backend-neutral session contract (L3).
+///
+/// Both `InMemorySessionStore` and the PostgreSQL session store implement this
+/// trait with identical observable semantics: unique token hashes, expired
+/// session pruning, and device-bound revocation.
+pub trait SessionStore: Send + Sync {
+    /// Create a session. Duplicate token hashes fail closed with
+    /// [`ErrorCode::Conflict`]; the bound device must exist and be active.
+    fn create_session(
+        &self,
+        creation: &SessionCreation,
+    ) -> impl std::future::Future<Output = Result<SessionRecord>> + Send;
+
+    /// Resolve a live (non-revoked, non-expired) session by its token hash.
+    fn get_session(
+        &self,
+        token_hash: &SessionTokenHash,
+    ) -> impl std::future::Future<Output = Result<SessionRecord>> + Send;
+
+    /// Revoke a single session by token hash.
+    fn revoke_session(
+        &self,
+        token_hash: &SessionTokenHash,
+    ) -> impl std::future::Future<Output = Result<SessionRecord>> + Send;
+
+    /// Revoke every live session bound to a device.
+    fn revoke_device_sessions(
+        &self,
+        account_id: AccountId,
+        device_id: &DeviceId,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+
+    /// Detach the device binding from every session of a deleted device
+    /// (mirrors `ON DELETE SET NULL (device_id)`). Returns the number of
+    /// sessions detached.
+    fn detach_device_sessions(
+        &self,
+        account_id: AccountId,
+        device_id: &DeviceId,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+
+    /// Delete expired sessions, returning the number pruned.
+    fn prune_expired_sessions(
+        &self,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+}
+
+/// Shared identity/session state backing BOTH [`InMemoryIdentityStore`] and
+/// [`InMemorySessionStore`].
+///
+/// The two stores are constructed as a pair via [`IdentitySessionState::new_pair`]
+/// so `revoke_device` can atomically revoke the device's sessions and
+/// `delete_device` can set `sessions.device_id = None`, matching PostgreSQL's
+/// `ON DELETE SET NULL (device_id)` FK behavior exactly.
+///
+/// No [`RwLock`] guard is ever held across an `.await`; poisoned locks fail
+/// closed with [`ErrorCode::Internal`].
+#[derive(Default)]
+pub struct IdentitySessionState {
+    /// L1: accounts keyed by normalized handle.
+    pub(crate) accounts: BTreeMap<AccountHandle, IdentityAccount>,
+    /// L2: device public keys keyed by (account, device).
+    pub(crate) device_keys: BTreeMap<(AccountId, DeviceId), DevicePublicKeyRecord>,
+    /// L2: latest verified roster per account.
+    pub(crate) rosters: BTreeMap<AccountId, DeviceRosterStatement>,
+    /// L3: sessions keyed by token hash digest (ordered by the digest bytes).
+    pub(crate) sessions: BTreeMap<SessionTokenKey, SessionRecord>,
+    /// Monotonic L1 identifier allocator.
+    pub(crate) next_account_id: u64,
+    /// Monotonic L3 identifier allocator.
+    pub(crate) next_session_id: u64,
+}
+
+impl IdentitySessionState {
+    /// Construct an empty shared state.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Construct a paired `(Arc<IdentitySessionState>, Arc<IdentitySessionState>)`
+    /// handle for wiring an `InMemoryIdentityStore` and an
+    /// `InMemorySessionStore` over the SAME state.
+    #[must_use]
+    pub fn new_pair() -> (SharedIdentitySessionState, SharedIdentitySessionState) {
+        let state = Arc::new(RwLock::new(Self::new()));
+        (Arc::clone(&state), Arc::clone(&state))
+    }
+}
+
+/// Shared state handle used by the InMemory identity/session stores.
+pub type SharedIdentitySessionState = Arc<RwLock<IdentitySessionState>>;
+
+/// The single shared expiry boundary predicate for every backend: a session is
+/// live (non-expired) exactly when `expires_at > now` (strictly greater). The
+/// PostgreSQL pruning predicate (`DELETE ... WHERE expires_at <= $1`) and the
+/// InMemory `retain` predicate both route through this helper so the two
+/// backends can never diverge on the boundary second.
+#[must_use]
+pub fn session_expiry_is_live(expires_at: u64, now: u64) -> bool {
+    expires_at > now
+}
+
+/// Look up a session row by its token hash, failing closed with
+/// [`ErrorCode::Unauthorized`] when no live (non-revoked, non-expired) session
+/// matches. Shared by both backends' session lookup semantics.
+pub(crate) fn lookup_live_session(
+    sessions: &BTreeMap<SessionTokenKey, SessionRecord>,
+    token_hash: &SessionTokenHash,
+    now: u64,
+) -> Result<SessionRecord> {
+    match sessions.get(&SessionTokenKey::new(token_hash.clone())) {
+        Some(record)
+            if record.revoked_at.is_none() && session_expiry_is_live(record.expires_at, now) =>
+        {
+            Ok(record.clone())
+        }
+        _ => Err(unauthorized()),
+    }
+}
+
+/// Acquire the exclusive guard for a shared identity/session state, failing
+/// closed on a poisoned lock with [`ErrorCode::Internal`].
+pub(crate) fn lock_identity_state(
+    state: &SharedIdentitySessionState,
+) -> Result<std::sync::RwLockWriteGuard<'_, IdentitySessionState>> {
+    state
+        .write()
+        .map_err(|_| ServerError::new(ErrorCode::Internal))
+}
+
+/// Acquire the shared guard for a shared identity/session state, failing closed
+/// on a poisoned lock with [`ErrorCode::Internal`].
+pub(crate) fn read_identity_state(
+    state: &SharedIdentitySessionState,
+) -> Result<std::sync::RwLockReadGuard<'_, IdentitySessionState>> {
+    state
+        .read()
+        .map_err(|_| ServerError::new(ErrorCode::Internal))
+}
+
+/// Verify a canonical [`DeviceRosterStatement`] submission (strict Ed25519 via
+/// the shared verifier) and bind it to the target account's normalized handle.
+///
+/// This is the ONLY strict-verification point for rosters on every backend and
+/// MUST run strictly before any lock, transaction, or row lock is acquired.
+///
+/// # Errors
+///
+/// [`ErrorCode::VerificationFailed`] for forged/truncated/malleable/wrong-key
+/// statements; [`ErrorCode::InvalidInput`] for binding violations.
+pub fn verify_roster_submission(
+    submission: &RosterSubmission,
+    handle: &AccountHandle,
+) -> Result<DeviceRosterStatement> {
+    let statement = crate::verify::verify_device_roster_statement(
+        &submission.raw_bytes,
+        &submission.expected_signer_pk,
+    )?;
+    validate_roster_binding(&statement, handle)?;
+    Ok(statement)
+}
+
+/// Validate a session creation payload BEFORE any lock is acquired:
+///
+/// - the token hash is an exact 64-char lowercase-hex SHA-256 digest;
+/// - `expires_at` is strictly in the future relative to `now`.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] on any violation.
+pub fn validate_session_creation(creation: &SessionCreation, now: u64) -> Result<()> {
+    // Validate the token hash shape so malformed digests fail closed with
+    // INVALID_INPUT on BOTH backends before any DB round-trip (the PostgreSQL
+    // UNIQUE constraint alone would only catch duplicates, not shapes).
+    SessionTokenHash::new(creation.token_hash.as_str())?;
+    if creation.expires_at <= now {
+        return Err(invalid_input());
+    }
+    Ok(())
+}
+
+/// Validate a device key payload BEFORE any lock is acquired.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] when the ML-KEM-768 encapsulation key length is
+/// not exactly [`ML_KEM_768_EK_LEN`] bytes.
+pub fn validate_device_key(record: &DevicePublicKeyRecord) -> Result<()> {
+    if record.ml_kem_ek.len() != ML_KEM_768_EK_LEN {
+        return Err(invalid_input());
+    }
+    if record.x25519_pk.as_bytes().len() != X25519_KEY_LEN {
+        return Err(invalid_input());
+    }
+    Ok(())
+}
+
+/// Object-safe adapter over the RPITIT [`IdentityStore`] trait so callers can
+/// hold an `Arc<dyn DynIdentityStore>` without an `async-trait` dependency
+/// (mirrors [`DynKeyVaultStore`]).
+pub trait DynIdentityStore: Send + Sync + 'static {
+    /// Boxed `register_account`.
+    fn register_account<'a>(
+        &'a self,
+        registration: &'a AccountRegistration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IdentityAccount>> + Send + 'a>>;
+    /// Boxed `get_account_by_handle`.
+    fn get_account_by_handle<'a>(
+        &'a self,
+        handle: &'a AccountHandle,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IdentityAccount>> + Send + 'a>>;
+    /// Boxed `verify_password`.
+    fn verify_password<'a>(
+        &'a self,
+        handle: &'a AccountHandle,
+        password_hash: &'a PasswordHash,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IdentityAccount>> + Send + 'a>>;
+    /// Boxed `put_device_roster`.
+    fn put_device_roster<'a>(
+        &'a self,
+        account_id: AccountId,
+        submission: &'a RosterSubmission,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<DeviceRosterStatement>> + Send + 'a>,
+    >;
+    /// Boxed `get_device_roster`.
+    fn get_device_roster<'a>(
+        &'a self,
+        account_id: AccountId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<DeviceRosterStatement>> + Send + 'a>,
+    >;
+    /// Boxed `put_device_public_key`.
+    fn put_device_public_key<'a>(
+        &'a self,
+        account_id: AccountId,
+        record: &'a DevicePublicKeyRecord,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<DevicePublicKeyRecord>> + Send + 'a>,
+    >;
+    /// Boxed `get_device_public_key`.
+    fn get_device_public_key<'a>(
+        &'a self,
+        account_id: AccountId,
+        device_id: &'a DeviceId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<DevicePublicKeyRecord>> + Send + 'a>,
+    >;
+    /// Boxed `revoke_device`.
+    fn revoke_device<'a>(
+        &'a self,
+        account_id: AccountId,
+        device_id: &'a DeviceId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<DevicePublicKeyRecord>> + Send + 'a>,
+    >;
+    /// Boxed `delete_device`.
+    fn delete_device<'a>(
+        &'a self,
+        account_id: AccountId,
+        device_id: &'a DeviceId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+}
+
+/// Object-safe adapter over the RPITIT [`SessionStore`] trait (mirrors
+/// [`DynKeyVaultStore`]).
+pub trait DynSessionStore: Send + Sync + 'static {
+    /// Boxed `create_session`.
+    fn create_session<'a>(
+        &'a self,
+        creation: &'a SessionCreation,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionRecord>> + Send + 'a>>;
+    /// Boxed `get_session`.
+    fn get_session<'a>(
+        &'a self,
+        token_hash: &'a SessionTokenHash,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionRecord>> + Send + 'a>>;
+    /// Boxed `revoke_session`.
+    fn revoke_session<'a>(
+        &'a self,
+        token_hash: &'a SessionTokenHash,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionRecord>> + Send + 'a>>;
+    /// Boxed `revoke_device_sessions`.
+    fn revoke_device_sessions<'a>(
+        &'a self,
+        account_id: AccountId,
+        device_id: &'a DeviceId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>>;
+    /// Boxed `detach_device_sessions`.
+    fn detach_device_sessions<'a>(
+        &'a self,
+        account_id: AccountId,
+        device_id: &'a DeviceId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>>;
+    /// Boxed `prune_expired_sessions`.
+    fn prune_expired_sessions<'a>(
+        &'a self,
+        now: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>>;
+}
+
+impl<T: IdentityStore + 'static> DynIdentityStore for T {
+    fn register_account<'a>(
+        &'a self,
+        registration: &'a AccountRegistration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IdentityAccount>> + Send + 'a>>
+    {
+        Box::pin(IdentityStore::register_account(self, registration))
+    }
+    fn get_account_by_handle<'a>(
+        &'a self,
+        handle: &'a AccountHandle,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IdentityAccount>> + Send + 'a>>
+    {
+        Box::pin(IdentityStore::get_account_by_handle(self, handle))
+    }
+    fn verify_password<'a>(
+        &'a self,
+        handle: &'a AccountHandle,
+        password_hash: &'a PasswordHash,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<IdentityAccount>> + Send + 'a>>
+    {
+        Box::pin(IdentityStore::verify_password(self, handle, password_hash))
+    }
+    fn put_device_roster<'a>(
+        &'a self,
+        account_id: AccountId,
+        submission: &'a RosterSubmission,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<DeviceRosterStatement>> + Send + 'a>,
+    > {
+        Box::pin(IdentityStore::put_device_roster(
+            self, account_id, submission,
+        ))
+    }
+    fn get_device_roster<'a>(
+        &'a self,
+        account_id: AccountId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<DeviceRosterStatement>> + Send + 'a>,
+    > {
+        Box::pin(IdentityStore::get_device_roster(self, account_id))
+    }
+    fn put_device_public_key<'a>(
+        &'a self,
+        account_id: AccountId,
+        record: &'a DevicePublicKeyRecord,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<DevicePublicKeyRecord>> + Send + 'a>,
+    > {
+        Box::pin(IdentityStore::put_device_public_key(
+            self, account_id, record,
+        ))
+    }
+    fn get_device_public_key<'a>(
+        &'a self,
+        account_id: AccountId,
+        device_id: &'a DeviceId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<DevicePublicKeyRecord>> + Send + 'a>,
+    > {
+        Box::pin(IdentityStore::get_device_public_key(
+            self, account_id, device_id,
+        ))
+    }
+    fn revoke_device<'a>(
+        &'a self,
+        account_id: AccountId,
+        device_id: &'a DeviceId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<DevicePublicKeyRecord>> + Send + 'a>,
+    > {
+        Box::pin(IdentityStore::revoke_device(self, account_id, device_id))
+    }
+    fn delete_device<'a>(
+        &'a self,
+        account_id: AccountId,
+        device_id: &'a DeviceId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(IdentityStore::delete_device(self, account_id, device_id))
+    }
+}
+
+impl<T: SessionStore + 'static> DynSessionStore for T {
+    fn create_session<'a>(
+        &'a self,
+        creation: &'a SessionCreation,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionRecord>> + Send + 'a>>
+    {
+        Box::pin(SessionStore::create_session(self, creation))
+    }
+    fn get_session<'a>(
+        &'a self,
+        token_hash: &'a SessionTokenHash,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionRecord>> + Send + 'a>>
+    {
+        Box::pin(SessionStore::get_session(self, token_hash))
+    }
+    fn revoke_session<'a>(
+        &'a self,
+        token_hash: &'a SessionTokenHash,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SessionRecord>> + Send + 'a>>
+    {
+        Box::pin(SessionStore::revoke_session(self, token_hash))
+    }
+    fn revoke_device_sessions<'a>(
+        &'a self,
+        account_id: AccountId,
+        device_id: &'a DeviceId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
+        Box::pin(SessionStore::revoke_device_sessions(
+            self, account_id, device_id,
+        ))
+    }
+    fn detach_device_sessions<'a>(
+        &'a self,
+        account_id: AccountId,
+        device_id: &'a DeviceId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
+        Box::pin(SessionStore::detach_device_sessions(
+            self, account_id, device_id,
+        ))
+    }
+    fn prune_expired_sessions<'a>(
+        &'a self,
+        now: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
+        Box::pin(SessionStore::prune_expired_sessions(self, now))
     }
 }

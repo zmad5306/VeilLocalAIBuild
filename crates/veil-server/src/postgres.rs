@@ -18,17 +18,23 @@
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
-use veil_core::{ResourceId, WorkspaceId};
+use veil_core::{DeviceId, ResourceId, WorkspaceId};
+use zeroize::Zeroizing;
 
 use crate::error::{ErrorCode, Result, ServerError};
 use crate::store::{
-    check_authority_transition, check_blob_commitment, epoch_is_stale, gate_workspace_epoch,
-    verify_authority_statement_input, verify_blob_freshness_input, KeyVaultStore,
+    check_authority_transition, check_blob_commitment, check_roster_monotonic, epoch_is_stale,
+    gate_workspace_epoch, now_epoch_seconds, unauthorized, validate_account_handle,
+    validate_device_key, validate_roster_binding, validate_session_creation,
+    verify_authority_statement_input, verify_blob_freshness_input, verify_roster_submission,
+    AccountId, AccountRegistration, DevicePublicKeyRecord, DeviceStatus, IdentityAccount,
+    IdentityStore, KeyVaultStore, PublicKey32, RosterSubmission, SessionCreation, SessionId,
+    SessionRecord, SessionStore,
 };
 use crate::types::{
-    AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, RotationPolicy, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation,
-    WkekEpochStatus, WrappedKeyEnvelope,
+    AccountHandle, AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
+    OpaqueResource, PasswordHash, RotationPolicy, SessionTokenHash, WkekEpoch,
+    WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus, WrappedKeyEnvelope,
 };
 use crate::verify::verify_wkek_epoch_commitment;
 
@@ -890,4 +896,599 @@ fn row_to_resource(row: (String, String, Option<Vec<u8>>, i64)) -> Result<Opaque
         head_blob_sha256: head,
         revision: u64_try(row.3)?,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Identity & session stores (L1 accounts -> L2 device keys/rosters -> L3
+// sessions). Row locks are ALWAYS acquired in strictly ascending L1 -> L2 -> L3
+// order; every query uses bound parameters only and errors are mapped by
+// SQLSTATE through [`map_sqlx`].
+// ---------------------------------------------------------------------------
+
+/// Map a DB device-status string to the typed lifecycle enum.
+fn device_status_from_db(status: &str) -> Result<DeviceStatus> {
+    match status {
+        "pending_approval" => Ok(DeviceStatus::PendingApproval),
+        "active" => Ok(DeviceStatus::Active),
+        "revoked" => Ok(DeviceStatus::Revoked),
+        _ => Err(ServerError::new(ErrorCode::Internal)),
+    }
+}
+
+/// Map a DB account row to the typed [`IdentityAccount`].
+type AccountRow = (i64, String, String, i64, Option<Vec<u8>>);
+
+fn row_to_identity_account(row: AccountRow) -> Result<IdentityAccount> {
+    let root_public_key = match row.4 {
+        Some(bytes) => Some(PublicKey32::new(to_sha256(bytes)?)),
+        None => None,
+    };
+    Ok(IdentityAccount {
+        account_id: AccountId::new(u64_try(row.0)?),
+        handle: AccountHandle::normalize(&row.1)?,
+        password_hash: PasswordHash::new(&row.2)?,
+        root_generation: u64_try(row.3)?,
+        root_public_key,
+    })
+}
+
+/// Map a DB device-key row to the typed [`DevicePublicKeyRecord`].
+type DeviceKeyRow = (String, Vec<u8>, Vec<u8>, Vec<u8>, String);
+
+fn row_to_device_key(row: DeviceKeyRow) -> Result<DevicePublicKeyRecord> {
+    let device_id = DeviceId::new(&row.0).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+    Ok(DevicePublicKeyRecord {
+        device_id,
+        ed25519_pk: PublicKey32::new(to_sha256(row.1)?),
+        x25519_pk: PublicKey32::new(to_sha256(row.2)?),
+        ml_kem_ek: Zeroizing::new(row.3),
+        status: device_status_from_db(&row.4)?,
+    })
+}
+
+/// Map a DB session row to the typed [`SessionRecord`].
+type SessionRow = (i64, i64, Option<String>, String, i64, Option<i64>);
+
+fn row_to_session_record(row: SessionRow) -> Result<SessionRecord> {
+    Ok(SessionRecord {
+        session_id: SessionId::new(u64_try(row.0)?),
+        account_id: AccountId::new(u64_try(row.1)?),
+        device_id: row
+            .2
+            .as_deref()
+            .map(DeviceId::new)
+            .transpose()
+            .map_err(|_| ServerError::new(ErrorCode::Internal))?,
+        token_hash: SessionTokenHash::new(&row.3)?,
+        expires_at: u64_try(row.4)?,
+        revoked_at: row.5.map(u64_try).transpose()?,
+    })
+}
+
+/// PostgreSQL [`IdentityStore`] backend (L1 accounts / L2 device keys & rosters).
+#[derive(Clone)]
+pub struct PostgresIdentityStore {
+    pool: PgPool,
+}
+
+impl PostgresIdentityStore {
+    /// Connect to PostgreSQL using `database_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`ServerError`] (SQLSTATE-mapped) when the pool cannot
+    /// be established; the connection string is never surfaced.
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(database_url)
+            .await
+            .map_err(map_sqlx)?;
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .map_err(map_migrate)?;
+        Ok(Self { pool })
+    }
+
+    /// Construct from an existing pool (used by tests and future wiring).
+    #[must_use]
+    pub const fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+impl IdentityStore for PostgresIdentityStore {
+    async fn register_account(
+        &self,
+        registration: &AccountRegistration,
+    ) -> Result<IdentityAccount> {
+        // Normalize + validate BEFORE any DB round-trip so malformed input
+        // never holds a connection.
+        let handle = validate_account_handle(&registration.handle)?;
+        let row: AccountRow = sqlx::query_as(
+            "INSERT INTO accounts (account_handle, account_handle_normalized, password_hash) \
+             VALUES ($1, $2, $3) \
+             RETURNING id, account_handle, password_hash, root_generation, root_public_key",
+        )
+        .bind(handle.as_str())
+        .bind(handle.as_str())
+        .bind(registration.password_hash.as_str())
+        .fetch_one(&self.pool)
+        .await
+        // SQLSTATE 23505 (unique_violation) on the normalized-handle UNIQUE
+        // constraint maps to CONFLICT; no SQL text is surfaced.
+        .map_err(map_sqlx)?;
+        row_to_identity_account(row)
+    }
+
+    async fn get_account_by_handle(&self, handle: &AccountHandle) -> Result<IdentityAccount> {
+        let row: Option<AccountRow> = sqlx::query_as(
+            "SELECT id, account_handle, password_hash, root_generation, root_public_key \
+             FROM accounts WHERE account_handle_normalized = $1",
+        )
+        .bind(handle.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        // Unknown handles fail closed with UNAUTHORIZED (no existence oracle),
+        // identical to the in-memory backend.
+        row.map(row_to_identity_account)
+            .transpose()?
+            .ok_or_else(unauthorized)
+    }
+
+    async fn verify_password(
+        &self,
+        handle: &AccountHandle,
+        password_hash: &crate::types::PasswordHash,
+    ) -> Result<IdentityAccount> {
+        let account = self.get_account_by_handle(handle).await?;
+        // Constant-time comparison; unknown handles and mismatches both fail
+        // closed identically (no existence oracle).
+        if account.password_hash.constant_time_eq(password_hash) {
+            Ok(account)
+        } else {
+            Err(unauthorized())
+        }
+    }
+
+    async fn put_device_roster(
+        &self,
+        account_id: AccountId,
+        submission: &RosterSubmission,
+    ) -> Result<veil_crypto::signing::DeviceRosterStatement> {
+        // Resolve the owning account's handle (and any pinned root key) first
+        // so strict Ed25519 verification runs BEFORE any DB transaction or row
+        // lock is acquired — forged/truncated bytes can never hold locks.
+        let (raw_handle, pinned_pk) = self.account_handle_and_root_pk(account_id).await?;
+        let handle = AccountHandle::normalize(&raw_handle)?;
+        let statement = verify_roster_submission(submission, &handle)?;
+        validate_roster_binding(&statement, &handle)?;
+        if let Some(existing_pk) = pinned_pk {
+            if existing_pk != submission.expected_signer_pk {
+                return Err(crate::store::verification_failed());
+            }
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // L1: lock the owning account row FOR UPDATE (strict ascending order).
+        let locked: Option<(Option<Vec<u8>>,)> =
+            sqlx::query_as("SELECT root_public_key FROM accounts WHERE id = $1 FOR UPDATE")
+                .bind(i64_try(account_id.get())?)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        let (locked_pk_bytes,) = locked.ok_or_else(unauthorized)?;
+        if let Some(bytes) = locked_pk_bytes {
+            let existing_pk = to_sha256(bytes)?;
+            if existing_pk != submission.expected_signer_pk {
+                return Err(crate::store::verification_failed());
+            }
+        }
+        // L2: monotonic roster_seq ratchet, enforced inside the critical
+        // section against the LIVE stored row (identical rule to the
+        // in-memory backend).
+        let current: Option<(i64,)> = sqlx::query_as(
+            "SELECT roster_seq FROM device_rosters WHERE account_id = $1 \
+             ORDER BY roster_seq DESC LIMIT 1 FOR UPDATE",
+        )
+        .bind(i64_try(account_id.get())?)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        check_roster_monotonic(
+            current.as_ref().map(|(seq,)| u64_try(*seq)).transpose()?,
+            statement.roster_seq,
+        )?;
+        // L1 write: pin the root public key on first roster and advance the
+        // root generation ratchet (we already hold the L1 row lock).
+        sqlx::query(
+            "UPDATE accounts \
+             SET root_public_key = COALESCE(root_public_key, $2), \
+                 root_generation = GREATEST(root_generation, $3), \
+                 updated_at = now() \
+             WHERE id = $1",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(&submission.expected_signer_pk[..])
+        .bind(i64_try(statement.root_generation)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        // L2 write: append the verified canonical roster bytes.
+        sqlx::query(
+            "INSERT INTO device_rosters (account_id, roster_seq, roster_bytes) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(i64_try(statement.roster_seq)?)
+        .bind(&submission.raw_bytes[..])
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(statement)
+    }
+
+    async fn get_device_roster(
+        &self,
+        account_id: AccountId,
+    ) -> Result<veil_crypto::signing::DeviceRosterStatement> {
+        // Resolve the owning account's handle and pinned root key first so the
+        // stored roster is strictly verified against its pinned signer key
+        // before returning it (fail closed, no existence oracle).
+        let (raw_handle, pinned_pk) = self.account_handle_and_root_pk(account_id).await?;
+        let handle = AccountHandle::normalize(&raw_handle)?;
+        let row: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT roster_bytes FROM device_rosters WHERE account_id = $1 \
+             ORDER BY roster_seq DESC LIMIT 1",
+        )
+        .bind(i64_try(account_id.get())?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let (bytes,) = row.ok_or_else(crate::store::not_found)?;
+        let root_pk = pinned_pk.ok_or_else(crate::store::verification_failed)?;
+        let statement = crate::verify::verify_device_roster_statement(&bytes, &root_pk)?;
+        validate_roster_binding(&statement, &handle)?;
+        Ok(statement)
+    }
+
+    async fn put_device_public_key(
+        &self,
+        account_id: AccountId,
+        record: &DevicePublicKeyRecord,
+    ) -> Result<DevicePublicKeyRecord> {
+        validate_device_key(record)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // L1: the owning account must exist (row locked FOR UPDATE) before any
+        // L2 write — strict ascending L1 -> L2 order.
+        let owned = sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(i64_try(account_id.get())?)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        if owned.is_none() {
+            return Err(unauthorized());
+        }
+        // L2: enrol or refresh the device key row (upsert on the account/device
+        // UNIQUE constraint).
+        sqlx::query(
+            "INSERT INTO device_public_keys \
+                  (account_id, device_id, ed25519_pk, x25519_pk, ml_kem_ek, status) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (account_id, device_id) DO UPDATE \
+                SET ed25519_pk = EXCLUDED.ed25519_pk, \
+                    x25519_pk = EXCLUDED.x25519_pk, \
+                    ml_kem_ek = EXCLUDED.ml_kem_ek, \
+                    status = EXCLUDED.status, \
+                    revoked_at = CASE WHEN EXCLUDED.status = 'revoked' \
+                                      THEN COALESCE(device_public_keys.revoked_at, now()) \
+                                      ELSE NULL END",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(record.device_id.as_str())
+        .bind(&record.ed25519_pk.as_bytes()[..])
+        .bind(&record.x25519_pk.as_bytes()[..])
+        .bind(&record.ml_kem_ek[..])
+        .bind(record.status.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(record.clone())
+    }
+
+    async fn get_device_public_key(
+        &self,
+        account_id: AccountId,
+        device_id: &DeviceId,
+    ) -> Result<DevicePublicKeyRecord> {
+        let row: Option<DeviceKeyRow> = sqlx::query_as(
+            "SELECT device_id, ed25519_pk, x25519_pk, ml_kem_ek, status \
+             FROM device_public_keys WHERE account_id = $1 AND device_id = $2",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(device_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        row.map(row_to_device_key)
+            .transpose()?
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn revoke_device(
+        &self,
+        account_id: AccountId,
+        device_id: &DeviceId,
+    ) -> Result<DevicePublicKeyRecord> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // L1: lock the owning account row FOR UPDATE first (strict order).
+        let owned = sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(i64_try(account_id.get())?)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        if owned.is_none() {
+            return Err(unauthorized());
+        }
+        // L2: transition the device row to REVOKED.
+        let updated = sqlx::query_as(
+            "UPDATE device_public_keys SET status = 'revoked', revoked_at = now() \
+             WHERE account_id = $1 AND device_id = $2 AND status <> 'revoked' \
+             RETURNING device_id, ed25519_pk, x25519_pk, ml_kem_ek, status",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(device_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let revoked = updated.ok_or_else(crate::store::not_found)?;
+        // L3: atomically revoke every live session bound to the device.
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = now() \
+             WHERE account_id = $1 AND device_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(device_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        row_to_device_key(revoked)
+    }
+
+    async fn delete_device(&self, account_id: AccountId, device_id: &DeviceId) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // L1: lock the owning account row FOR UPDATE before deleting L2 so the
+        // ON DELETE SET NULL (device_id) cascade into L3 always obeys strict
+        // ascending L1 -> L2 -> L3 lock ordering.
+        let owned = sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(i64_try(account_id.get())?)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        if owned.is_none() {
+            return Err(unauthorized());
+        }
+        // L2 -> L3: deleting the device row triggers PostgreSQL's
+        // ON DELETE SET NULL (device_id) FK on matching sessions atomically.
+        let deleted =
+            sqlx::query("DELETE FROM device_public_keys WHERE account_id = $1 AND device_id = $2")
+                .bind(i64_try(account_id.get())?)
+                .bind(device_id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx)?
+                .rows_affected();
+        if deleted != 1 {
+            return Err(crate::store::not_found());
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(())
+    }
+}
+
+impl PostgresIdentityStore {
+    /// Resolve the normalized handle and optional pinned root public key for
+    /// an account id (UNAUTHORIZED when the account does not exist — no
+    /// existence oracle).
+    async fn account_handle_and_root_pk(
+        &self,
+        account_id: AccountId,
+    ) -> Result<(String, Option<[u8; 32]>)> {
+        let row: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT account_handle_normalized, root_public_key FROM accounts WHERE id = $1",
+        )
+        .bind(i64_try(account_id.get())?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let (handle, pk_bytes) = row.ok_or_else(unauthorized)?;
+        let pk = pk_bytes.map(to_sha256).transpose()?;
+        Ok((handle, pk))
+    }
+}
+
+/// PostgreSQL [`SessionStore`] backend (L3 sessions).
+#[derive(Clone)]
+pub struct PostgresSessionStore {
+    pool: PgPool,
+}
+
+impl PostgresSessionStore {
+    /// Connect to PostgreSQL using `database_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`ServerError`] (SQLSTATE-mapped) when the pool cannot
+    /// be established; the connection string is never surfaced.
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(database_url)
+            .await
+            .map_err(map_sqlx)?;
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .map_err(map_migrate)?;
+        Ok(Self { pool })
+    }
+
+    /// Construct from an existing pool (used by tests and future wiring).
+    #[must_use]
+    pub const fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+impl SessionStore for PostgresSessionStore {
+    async fn create_session(&self, creation: &SessionCreation) -> Result<SessionRecord> {
+        validate_session_creation(creation, now_epoch_seconds())?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // L1: the owning account must exist (row locked FOR UPDATE) before any
+        // L2/L3 access — strict ascending lock order.
+        let owned = sqlx::query("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+            .bind(i64_try(creation.account_id.get())?)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        if owned.is_none() {
+            return Err(unauthorized());
+        }
+        // L2: a device-bound session requires an existing, non-revoked device.
+        // The status is read under a shared lock (FOR SHARE) so concurrent
+        // revocation serializes against session creation while still allowing
+        // parallel readers — and so no write-intent lock is ever taken here
+        // (preserving the strict ascending L1 -> L2 -> L3 lock order).
+        if let Some(device_id) = creation.device_id.as_ref() {
+            let device: Option<(String,)> = sqlx::query_as(
+                "SELECT status FROM device_public_keys \
+                 WHERE account_id = $1 AND device_id = $2 FOR SHARE",
+            )
+            .bind(i64_try(creation.account_id.get())?)
+            .bind(device_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            match device {
+                Some((status,)) if device_status_from_db(&status)? != DeviceStatus::Revoked => {}
+                _ => return Err(unauthorized()),
+            }
+        }
+        // L3: insert the new session. Duplicate token hashes fail closed with
+        // CONFLICT via the sessions_token_hash_unique constraint (SQLSTATE 23505).
+        // Explicit `($4::bigint)::double precision` keeps SQLx binding `i64` as
+        // INT8 while converting cleanly to PostgreSQL TIMESTAMPTZ.
+        let row: SessionRow = sqlx::query_as(
+            "INSERT INTO sessions (account_id, device_id, token_hash, expires_at) \
+             VALUES ($1, $2, $3, to_timestamp(($4::bigint)::double precision)) \
+             RETURNING id, account_id, device_id, token_hash, \
+                       (EXTRACT(EPOCH FROM expires_at)::bigint), \
+                       (EXTRACT(EPOCH FROM revoked_at)::bigint)",
+        )
+        .bind(i64_try(creation.account_id.get())?)
+        .bind(creation.device_id.as_ref().map(DeviceId::as_str))
+        .bind(creation.token_hash.as_str())
+        .bind(i64_try(creation.expires_at)?)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        row_to_session_record(row)
+    }
+
+    async fn get_session(&self, token_hash: &SessionTokenHash) -> Result<SessionRecord> {
+        let row: Option<SessionRow> = sqlx::query_as(
+            "SELECT id, account_id, device_id, token_hash, \
+                    (EXTRACT(EPOCH FROM expires_at)::bigint), \
+                    (EXTRACT(EPOCH FROM revoked_at)::bigint) \
+             FROM sessions WHERE token_hash = $1",
+        )
+        .bind(token_hash.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let record = row
+            .map(row_to_session_record)
+            .transpose()?
+            .ok_or_else(unauthorized)?;
+        // Expired or revoked sessions fail closed identically on both backends
+        // (shared boundary predicate `expires_at > now` -> UNAUTHORIZED).
+        if record.revoked_at.is_some()
+            || !crate::store::session_expiry_is_live(record.expires_at, now_epoch_seconds())
+        {
+            return Err(unauthorized());
+        }
+        Ok(record)
+    }
+
+    async fn revoke_session(&self, token_hash: &SessionTokenHash) -> Result<SessionRecord> {
+        let row: Option<SessionRow> = sqlx::query_as(
+            "UPDATE sessions SET revoked_at = to_timestamp(extract(epoch from now())::bigint) \
+             WHERE token_hash = $1 AND revoked_at IS NULL \
+             RETURNING id, account_id, device_id, token_hash, \
+                       (EXTRACT(EPOCH FROM expires_at)::bigint), \
+                       (EXTRACT(EPOCH FROM revoked_at)::bigint)",
+        )
+        .bind(token_hash.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        row.map(row_to_session_record)
+            .transpose()?
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn revoke_device_sessions(
+        &self,
+        account_id: AccountId,
+        device_id: &DeviceId,
+    ) -> Result<u64> {
+        let revoked = sqlx::query(
+            "UPDATE sessions SET revoked_at = now() \
+             WHERE account_id = $1 AND device_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(device_id.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        Ok(revoked as u64)
+    }
+
+    async fn detach_device_sessions(
+        &self,
+        account_id: AccountId,
+        device_id: &DeviceId,
+    ) -> Result<u64> {
+        // Mirrors ON DELETE SET NULL (device_id): detach the device binding
+        // from every session of the deleted device.
+        let detached = sqlx::query(
+            "UPDATE sessions SET device_id = NULL \
+             WHERE account_id = $1 AND device_id = $2",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(device_id.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        Ok(detached as u64)
+    }
+
+    async fn prune_expired_sessions(&self, now: u64) -> Result<u64> {
+        let pruned = sqlx::query(
+            "DELETE FROM sessions WHERE expires_at <= to_timestamp(($1::bigint)::double precision)",
+        )
+        .bind(i64_try(now)?)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        Ok(pruned as u64)
+    }
 }

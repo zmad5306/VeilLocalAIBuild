@@ -5,7 +5,11 @@
 //! `docs/architecture/03-server-api-and-storage-design.md` §1.1).
 
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use veil_core::{ResourceId, WorkspaceId};
+use zeroize::Zeroizing;
+
+use crate::error::{ErrorCode, ServerError};
 
 /// Monotonic revision counter for a workspace's blob freshness chain.
 pub type CommitmentRevision = u64;
@@ -239,6 +243,131 @@ impl WkekEpochRotation {
     }
 }
 
+/// Normalized account handle used for identity lookups.
+///
+/// Normalization is `trim` + ASCII lowercase; the normalized form must be
+/// non-empty and at most [`veil_core::MAX_ID_LEN`] bytes with no ASCII control
+/// characters (0x00..=0x1F and 0x7F). Both the `InMemory*` and `Postgres*`
+/// identity stores enforce the identical rules, so duplicate normalized handles
+/// map to [`ErrorCode::Conflict`] on either backend.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AccountHandle(String);
+
+impl AccountHandle {
+    /// Maximum accepted length of a normalized account handle.
+    pub const MAX_LEN: usize = veil_core::MAX_ID_LEN;
+
+    /// Normalize a raw handle (`trim` + ASCII lowercase) and validate it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] when the normalized handle is
+    /// empty, overlong, or contains ASCII control characters.
+    pub fn normalize(raw: &str) -> Result<Self, ServerError> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if normalized.is_empty()
+            || normalized.len() > Self::MAX_LEN
+            || normalized.chars().any(|c| c.is_ascii_control())
+        {
+            return Err(ServerError::new(ErrorCode::InvalidInput));
+        }
+        Ok(Self(normalized))
+    }
+
+    /// Borrow the normalized handle.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A session token hash: an exact 64-character lowercase-hex SHA-256 digest.
+///
+/// The digest is held in a [`Zeroizing<String>`] so the secret never survives
+/// in an unzeroized allocation. [`std::fmt::Debug`] emits `"[REDACTED]"` and
+/// equality is constant-time via [`subtle::ConstantTimeEq`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionTokenHash(Zeroizing<String>);
+
+impl SessionTokenHash {
+    /// Construct from a candidate string, requiring exactly 64 lowercase hex
+    /// characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] for any non-conforming value. The
+    /// error never carries the rejected input.
+    pub fn new(raw: &str) -> Result<Self, ServerError> {
+        if raw.len() == 64
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            Ok(Self(Zeroizing::new(raw.to_owned())))
+        } else {
+            Err(ServerError::new(ErrorCode::InvalidInput))
+        }
+    }
+
+    /// Borrow the digest string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Constant-time comparison against another hash.
+    #[must_use]
+    pub fn constant_time_eq(&self, other: &Self) -> bool {
+        self.0.as_bytes().ct_eq(other.0.as_bytes()).into()
+    }
+}
+
+impl std::fmt::Debug for SessionTokenHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// A password hash held in a [`Zeroizing<String>`] container.
+///
+/// The value is never logged or formatted; [`std::fmt::Debug`] emits
+/// `"[REDACTED]"`.
+#[derive(Clone)]
+pub struct PasswordHash(Zeroizing<String>);
+
+impl PasswordHash {
+    /// Construct from a candidate string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] for empty values. The error never
+    /// carries the rejected input.
+    pub fn new(raw: &str) -> Result<Self, ServerError> {
+        if raw.is_empty() {
+            return Err(ServerError::new(ErrorCode::InvalidInput));
+        }
+        Ok(Self(Zeroizing::new(raw.to_owned())))
+    }
+
+    /// Borrow the hash string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Constant-time comparison against another hash.
+    #[must_use]
+    pub fn constant_time_eq(&self, other: &Self) -> bool {
+        self.0.as_bytes().ct_eq(other.0.as_bytes()).into()
+    }
+}
+
+impl std::fmt::Debug for PasswordHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{WkekEpoch, WkekEpochStatus};
@@ -252,5 +381,64 @@ mod tests {
         };
         assert_eq!(epoch.epoch, 7);
         assert_eq!(epoch.status, WkekEpochStatus::Active);
+    }
+
+    #[test]
+    fn account_handle_normalizes_and_rejects_invalid() -> Result<(), crate::error::ServerError> {
+        use super::AccountHandle;
+        let handle = AccountHandle::normalize("  Alice@Example.COM ")?;
+        assert_eq!(handle.as_str(), "alice@example.com");
+        for bad in [
+            "",
+            "   ",
+            "a\u{7f}b",
+            &"a".repeat(AccountHandle::MAX_LEN + 1),
+        ] {
+            assert_eq!(
+                AccountHandle::normalize(bad).err().map(|e| e.code()),
+                Some(crate::error::ErrorCode::InvalidInput)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn session_token_hash_validates_and_redacts() -> Result<(), crate::error::ServerError> {
+        use super::SessionTokenHash;
+        // 64 lowercase hex characters (mixed digits + letters).
+        let good = format!("{}{}", "0".repeat(63), "a");
+        let hash = SessionTokenHash::new(&good)?;
+        assert_eq!(hash.as_str(), good);
+        assert!(hash.constant_time_eq(&SessionTokenHash::new(&good)?));
+        assert!(!hash.constant_time_eq(&SessionTokenHash::new(&format!("{:02x}", 1u8).repeat(32))?));
+        assert_eq!(format!("{hash:?}"), "[REDACTED]");
+        for bad in [
+            "",
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"A".repeat(64),
+            &format!("{good}0"),
+        ] {
+            assert_eq!(
+                SessionTokenHash::new(bad).err().map(|e| e.code()),
+                Some(crate::error::ErrorCode::InvalidInput)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn password_hash_redacts_debug() -> Result<(), crate::error::ServerError> {
+        use super::PasswordHash;
+        let hash = PasswordHash::new("secret-hash")?;
+        assert_eq!(hash.as_str(), "secret-hash");
+        assert_eq!(format!("{hash:?}"), "[REDACTED]");
+        assert!(hash.constant_time_eq(&PasswordHash::new("secret-hash")?));
+        assert!(!hash.constant_time_eq(&PasswordHash::new("other")?));
+        assert_eq!(
+            PasswordHash::new("").err().map(|e| e.code()),
+            Some(crate::error::ErrorCode::InvalidInput)
+        );
+        Ok(())
     }
 }
