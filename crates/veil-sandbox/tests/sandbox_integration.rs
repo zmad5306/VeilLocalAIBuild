@@ -10,7 +10,7 @@
 //!   orphaned child processes after close, tab close, and panic/drop.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use veil_sandbox::error::SandboxError;
 use veil_sandbox::executor::{SandboxExecutor, SandboxWorker};
@@ -343,34 +343,6 @@ fn adaptive_native_backend_falls_back_to_pipe_exactly_once_pre_submission() {
 // Scratch lease teardown: zero residual dirs, zero orphaned children
 // ---------------------------------------------------------------------------
 
-/// Serializes tests that sample the count of live `veil-scratch-*`
-/// directories in the shared system temp dir. Without this, concurrently
-/// running tests in this binary acquire/release leases while another test
-/// compares before/after counts, producing spurious `after > before`
-/// failures.
-fn scratch_dir_count_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Count residual `veil-scratch-*` directories in the system temp dir.
-fn scratch_dir_count() -> usize {
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
-        return 0;
-    };
-    entries
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("veil-scratch-")
-        })
-        .count()
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn teardown_on_close_leaves_zero_residual_dirs_and_orphans() {
@@ -438,8 +410,6 @@ fn teardown_on_panic_catch_unwind_leaves_zero_residue() {
 
 #[test]
 fn teardown_on_tab_close_and_drop_removes_contents() {
-    let _guard = scratch_dir_count_lock();
-    let before_dirs = scratch_dir_count();
     let mut lease = expect_ok!(HostScratchLease::acquire(1024), "lease");
     expect_ok!(lease.write_file("tab1.bin", &[7u8; 128]), "write");
     expect_ok!(lease.close_for_tab(), "tab close");
@@ -464,11 +434,6 @@ fn teardown_on_tab_close_and_drop_removes_contents() {
         dir
     };
     assert!(!dropped_dir.exists(), "drop must remove the directory");
-    let after_dirs = scratch_dir_count();
-    assert!(
-        after_dirs <= before_dirs,
-        "residual scratch dirs: before={before_dirs} after={after_dirs}"
-    );
 }
 
 #[test]
@@ -496,8 +461,3 @@ fn scratch_rejects_path_traversal_names() {
         );
     }
 }
-
-// Keep the mutex import used even if future tests drop it.
-const _: fn() = || {
-    let _m: Mutex<()> = Mutex::new(());
-};

@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod api_client;
 pub mod dpop;
 pub mod error;
 pub mod identity_pin_store;

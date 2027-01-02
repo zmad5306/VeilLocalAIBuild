@@ -74,6 +74,30 @@ pub enum CliError {
     /// unwrapped capability) failed to zeroize or a sealed capability failed
     /// to authenticate. Fails closed; the secret bytes are NEVER included.
     VaultSecretZeroizationFailed,
+    /// The [`VeilApiClient`](crate::api_client::VeilApiClient) was configured
+    /// with an invalid base URL or CA bundle (empty, non-`http`/`https` scheme,
+    /// embedded userinfo, or invalid/empty PEM). Fails closed at construction;
+    /// the offending value is NEVER included.
+    InvalidConfig(&'static str),
+    /// The HTTP transport failed before a typed API response was received
+    /// (DNS, connect, TLS handshake, timeout, or body decode). The raw
+    /// transport error payload is never surfaced; only the error kind context.
+    TransportFailed,
+    /// The server returned a typed API error response. Only the stable
+    /// machine-readable error code and HTTP status are carried — never the raw
+    /// response body, request payload, token, or URL.
+    ApiError {
+        /// HTTP status code returned by the server.
+        status: u16,
+        /// Stable machine-readable error code (never raw body/payload).
+        code: String,
+    },
+    /// The server rejected a session whose DPoP proof was bound to a different
+    /// device (HTTP 403 + `DPOP_DEVICE_MISMATCH`). The local
+    /// [`VaultSession`](crate::vault_session::VaultSession) is transitioned to
+    /// locked and the cached access token is zeroized; the client never retries,
+    /// downgrades, or falls back to an unsigned bearer request.
+    DpopDeviceMismatch,
 }
 
 /// Which bounded pin-store cap was violated.
@@ -126,6 +150,13 @@ impl Clone for CliError {
             Self::VaultSessionLocked => Self::VaultSessionLocked,
             Self::VaultSessionExpired => Self::VaultSessionExpired,
             Self::VaultSecretZeroizationFailed => Self::VaultSecretZeroizationFailed,
+            Self::InvalidConfig(reason) => Self::InvalidConfig(reason),
+            Self::TransportFailed => Self::TransportFailed,
+            Self::ApiError { status, code } => Self::ApiError {
+                status: *status,
+                code: code.clone(),
+            },
+            Self::DpopDeviceMismatch => Self::DpopDeviceMismatch,
         }
     }
 }
@@ -150,6 +181,12 @@ impl PartialEq for CliError {
             (Self::VaultSessionLocked, Self::VaultSessionLocked) => true,
             (Self::VaultSessionExpired, Self::VaultSessionExpired) => true,
             (Self::VaultSecretZeroizationFailed, Self::VaultSecretZeroizationFailed) => true,
+            (Self::InvalidConfig(a), Self::InvalidConfig(b)) => a == b,
+            (Self::TransportFailed, Self::TransportFailed) => true,
+            (Self::ApiError { status: a, code: x }, Self::ApiError { status: b, code: y }) => {
+                a == b && x == y
+            }
+            (Self::DpopDeviceMismatch, Self::DpopDeviceMismatch) => true,
             _ => false,
         }
     }
@@ -185,6 +222,15 @@ impl fmt::Debug for CliError {
             Self::VaultSecretZeroizationFailed => {
                 f.write_str("CliError::VaultSecretZeroizationFailed")
             }
+            Self::InvalidConfig(reason) => write!(f, "CliError::InvalidConfig({reason:?})"),
+            Self::TransportFailed => f.write_str("CliError::TransportFailed"),
+            Self::ApiError { status, code } => {
+                write!(
+                    f,
+                    "CliError::ApiError {{ status: {status}, code: {code:?} }}"
+                )
+            }
+            Self::DpopDeviceMismatch => f.write_str("CliError::DpopDeviceMismatch"),
         }
     }
 }
@@ -220,6 +266,18 @@ impl fmt::Display for CliError {
             Self::VaultSecretZeroizationFailed => {
                 f.write_str("vault secret zeroization failed (fail-closed)")
             }
+            Self::InvalidConfig(reason) => {
+                write!(f, "invalid client configuration: {reason} (fail-closed)")
+            }
+            Self::TransportFailed => {
+                f.write_str("HTTP transport failed before a response was received (fail-closed)")
+            }
+            Self::ApiError { status, code } => {
+                write!(f, "server API error: HTTP {status} ({code})")
+            }
+            Self::DpopDeviceMismatch => f.write_str(
+                "DPoP device mismatch: session bound to a different device (fail-closed)",
+            ),
         }
     }
 }

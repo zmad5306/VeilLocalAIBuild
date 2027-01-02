@@ -903,7 +903,7 @@ fn require_probe_binary() -> (std::path::PathBuf, HostScratchLease) {
             #[allow(clippy::panic)]
             {
                 panic!(
-                    "probe compilation failed: no working C compiler (`cc`) available to build the macOS Seatbelt confinement probe"
+                    "probe compilation failed: the C compiler (`cc`) is unavailable or exited non-zero while building the macOS Seatbelt confinement probe"
                 );
             }
         }
