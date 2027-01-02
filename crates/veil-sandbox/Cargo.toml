@@ -17,6 +17,12 @@ getrandom = { workspace = true }
 subtle = { workspace = true }
 zeroize = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux-only direct syscall bindings (unshare, pivot_root, mount, umount2,
+# statfs, setrlimit, prctl, seccomp, fork, execve) confined to
+# crates/veil-sandbox/src/linux/ffi.rs (exact-file unsafe allowlist).
+libc = { workspace = true }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 # Windows-only Win32 surface for the AppContainer / Job Object / hidden
 # desktop sandbox backend (see docs/architecture/05 §2.2). Version pinned
