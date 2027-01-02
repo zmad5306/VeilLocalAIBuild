@@ -516,6 +516,118 @@ impl VeilApiClient {
         self.access_token = Zeroizing::new(String::new());
     }
 
+    /// Seal session-scoped key material (workspace/document keys) under the
+    /// unlocked session capability.
+    ///
+    /// Delegates to [`VaultSession::seal_session_key`] after
+    /// [`ensure_session_active`](Self::ensure_session_active), so a locked
+    /// session fails closed with [`CliError::VaultSessionLocked`] and an
+    /// expired session transitions to locked (zeroizing the cached access
+    /// token) with [`CliError::VaultSessionExpired`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from [`VaultSession::seal_session_key`].
+    pub fn seal_session_key(&mut self, key_bytes: &[u8]) -> Result<Vec<u8>> {
+        self.ensure_session_active()?;
+        self.session.seal_session_key(key_bytes)
+    }
+
+    /// Unwrap a sealed session-scoped key, handing the plaintext to `operation`
+    /// inside a locally scoped [`Zeroizing`] buffer that is zeroized when the
+    /// closure returns.
+    ///
+    /// The unwrap happens synchronously before the closure runs — no unwrapped
+    /// key material is ever held across an `.await` point.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from [`VaultSession::unwrap_session_key`].
+    pub fn unwrap_session_key<T>(
+        &mut self,
+        sealed: &[u8],
+        operation: impl FnOnce(Zeroizing<Vec<u8>>) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_session_active()?;
+        self.session.unwrap_session_key(sealed, operation)
+    }
+
+    /// Intentional alias of [`unwrap_session_key`](Self::unwrap_session_key):
+    /// both methods perform the identical session-scoped AES-256-GCM open and
+    /// are kept as a stable public pair for readability at call sites that
+    /// reason about sealed document/workspace blobs versus session keys.
+    ///
+    /// Sealed blob layout: `nonce (12) || ciphertext || tag (16)` with
+    /// `SEAL_AAD` as associated data (see [`seal_session_key`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed per [`ensure_active`](Self::ensure_active) or with
+    /// [`CliError::VaultSecretZeroizationFailed`] when the blob fails to
+    /// authenticate.
+    pub fn open_sealed_blob<T>(
+        &mut self,
+        sealed: &[u8],
+        operation: impl FnOnce(Zeroizing<Vec<u8>>) -> Result<T>,
+    ) -> Result<T> {
+        self.unwrap_session_key(sealed, operation)
+    }
+
+    /// Run `operation` with the session-scoped unwrap capability as a borrow
+    /// scoped to the closure. The capability is never held across an `.await`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from [`VaultSession::with_unwrapped_capability`].
+    pub fn with_unwrapped_capability<T>(
+        &mut self,
+        operation: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_session_active()?;
+        self.session.with_unwrapped_capability(operation)
+    }
+
+    /// Run `operation` with the session's device Ed25519 signing key unwrapped
+    /// into a locally scoped buffer, then zeroized on return.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from [`VaultSession::with_device_signing_key`].
+    pub fn with_device_signing_key<T>(
+        &mut self,
+        operation: impl FnOnce(&ed25519_dalek::SigningKey) -> Result<T>,
+    ) -> Result<T> {
+        self.ensure_session_active()?;
+        self.session.with_device_signing_key(operation)
+    }
+
+    /// Send an auto-DPoP authenticated request: exactly one `Authorization:
+    /// Bearer` header and exactly one `X-Veil-DPoP` proof signed by the
+    /// enrolled device key.
+    ///
+    /// The bootstrap bearer path is unreachable from this method — callers
+    /// cannot bypass `X-Veil-DPoP` signing or reuse the login bootstrap token.
+    /// A `403 DPOP_DEVICE_MISMATCH` locks the local session, zeroizes the
+    /// cached access token, and surfaces [`CliError::DpopDeviceMismatch`] with
+    /// no retry and no unsigned fallback.
+    ///
+    /// # Errors
+    ///
+    /// [`CliError::VaultSessionLocked`] / [`CliError::VaultSessionExpired`]
+    /// for terminal session states, [`CliError::DpopDeviceMismatch`] on a
+    /// device mismatch, [`CliError::ApiError`] on a typed server error, and
+    /// [`CliError::TransportFailed`] on a transport failure.
+    pub async fn send_authenticated_request(
+        &mut self,
+        method: reqwest::Method,
+        path: &str,
+        query: Option<&str>,
+        body: Zeroizing<Vec<u8>>,
+    ) -> Result<serde_json::Value> {
+        self.send_authenticated(method, path, query, body, false)
+            .await
+    }
+
     /// Store a session access token in a zeroizing buffer.
     pub fn set_access_token(&mut self, token: Zeroizing<String>) {
         self.access_token = token;
