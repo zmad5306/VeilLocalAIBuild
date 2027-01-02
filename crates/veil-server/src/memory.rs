@@ -29,18 +29,21 @@ use crate::error::{ErrorCode, Result};
 
 use crate::store::{
     check_authority_transition, check_blob_commitment, check_roster_monotonic,
-    check_roster_transition, conflict, epoch_is_stale, lock_identity_state, now_epoch_seconds,
-    read_identity_state, unauthorized, validate_device_key, validate_root_pk,
-    validate_roster_binding, validate_rotation_envelopes, validate_session_creation,
-    verify_authority_statement_input, verify_blob_freshness_input, verify_device_roster_input,
-    verify_roster_submission, AccountId, AccountIdentityStore, AccountRegistration,
-    DevicePublicKeyRecord, DeviceStatus, IdentityAccount, IdentitySessionState, KeyVaultStore,
-    RosterSubmission, SessionCreation, SessionId, SessionRecord, SessionStore, SessionTokenKey,
+    check_roster_transition, conflict, dpop_nonce_expiry_seconds, epoch_is_stale,
+    lock_identity_state, now_epoch_seconds, read_identity_state, unauthorized, validate_device_key,
+    validate_root_pk, validate_roster_binding, validate_rotation_envelopes,
+    validate_session_creation, validate_step_up_ttl, verify_authority_statement_input,
+    verify_blob_freshness_input, verify_device_roster_input, verify_roster_submission, AccountId,
+    AccountIdentityStore, AccountRegistration, DevicePublicKeyRecord, DeviceStatus, DpopNonceStore,
+    IdentityAccount, IdentitySessionState, KeyVaultStore, RosterSubmission, SessionCreation,
+    SessionId, SessionRecord, SessionStore, SessionTokenKey, StepUpTokenKey, StepUpTokenRecord,
+    TotpEnrollment, TotpStepAdvance, TotpStore, MAX_ACTIVE_STEP_UP_TOKENS_PER_USER,
 };
 use crate::types::{
     AccountHandle, AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
     DeviceRosterRecord, IdentityRootKey, OpaqueResource, RotationPolicy, SessionTokenHash,
-    WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus, WrappedKeyEnvelope,
+    StepUpTokenHash, TotpSeed, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation,
+    WkekEpochStatus, WrappedKeyEnvelope,
 };
 use crate::verify::{decode_wkek_epoch_version, verify_wkek_epoch_commitment};
 
@@ -1168,4 +1171,564 @@ pub fn in_memory_identity_session_pair() -> (InMemoryAccountIdentityStore, InMem
         InMemoryAccountIdentityStore::new_with_state(Arc::clone(&state)),
         InMemorySessionStore::new_with_state(state),
     )
+}
+
+// ---------------------------------------------------------------------------
+// InMemory TOTP & DPoP nonce stores (story #95)
+// ---------------------------------------------------------------------------
+
+/// In-memory [`TotpStore`] backend (story #95).
+///
+/// Shares its [`IdentitySessionState`] with the paired
+/// [`InMemoryAccountIdentityStore`] so every TOTP operation enforces L1 account
+/// existence parity with the PostgreSQL backend (`totp_enrollments.account_id`
+/// FK `ON DELETE CASCADE`).
+///
+/// Lock discipline: each mutating method performs its entire check-then-write
+/// sequence under a SINGLE `RwLock` write guard that is dropped before any
+/// `.await` point — never held across an await. Poisoned locks fail closed with
+/// [`ErrorCode::Internal`]; state is never silently rebuilt.
+pub struct InMemoryTotpStore {
+    state: Arc<RwLock<IdentitySessionState>>,
+    /// TOTP enrollment rows keyed by account (L1-scoped).
+    enrollments: RwLock<BTreeMap<AccountId, TotpEnrollment>>,
+    /// Step-up token rows keyed by the zeroizing digest wrapper.
+    step_up_tokens: RwLock<BTreeMap<StepUpTokenKey, StepUpTokenRecord>>,
+}
+
+impl Default for InMemoryTotpStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InMemoryTotpStore {
+    /// Construct a standalone in-memory TOTP store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(RwLock::new(IdentitySessionState::new())),
+            enrollments: RwLock::new(BTreeMap::new()),
+            step_up_tokens: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// Construct an in-memory TOTP store sharing an existing paired identity
+    /// state (see [`IdentitySessionState::new_pair`]).
+    #[must_use]
+    pub fn new_with_state(state: Arc<RwLock<IdentitySessionState>>) -> Self {
+        Self {
+            state,
+            enrollments: RwLock::new(BTreeMap::new()),
+            step_up_tokens: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// Borrow the shared identity state handle (used by conformance wiring).
+    #[must_use]
+    pub fn state(&self) -> &Arc<RwLock<IdentitySessionState>> {
+        &self.state
+    }
+
+    /// Acquire the exclusive enrollment guard. Poisoned locks fail closed with
+    /// [`ErrorCode::Internal`].
+    fn lock_enrollments(
+        &self,
+    ) -> Result<std::sync::RwLockWriteGuard<'_, BTreeMap<AccountId, TotpEnrollment>>> {
+        self.enrollments
+            .write()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))
+    }
+
+    /// Acquire the exclusive step-up token guard. Poisoned locks fail closed
+    /// with [`ErrorCode::Internal`].
+    fn lock_step_up_tokens(
+        &self,
+    ) -> Result<std::sync::RwLockWriteGuard<'_, BTreeMap<StepUpTokenKey, StepUpTokenRecord>>> {
+        self.step_up_tokens
+            .write()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))
+    }
+
+    /// L1 existence check against the shared identity state (parity with the
+    /// PostgreSQL `totp_enrollments.account_id` FK).
+    fn account_exists(&self, account_id: AccountId) -> Result<()> {
+        let state = read_identity_state(&self.state)?;
+        if state
+            .accounts
+            .values()
+            .any(|account| account.account_id == account_id)
+        {
+            Ok(())
+        } else {
+            Err(unauthorized())
+        }
+    }
+}
+
+impl TotpStore for InMemoryTotpStore {
+    async fn enroll(&self, account_id: AccountId, seed: &TotpSeed) -> Result<TotpEnrollment> {
+        // L1: the account must exist (parity with the Postgres FK).
+        self.account_exists(account_id)?;
+        // The seed length floor is enforced by `TotpSeed::new`; re-check the
+        // minimum here so a caller-constructed seed can never bypass it.
+        if seed.as_bytes().len() < crate::types::MIN_TOTP_SEED_LEN {
+            return Err(crate::store::invalid_input());
+        }
+        let mut enrollments = self.lock_enrollments()?;
+        // Re-enrolment replaces the seed and resets the replay floor: a fresh
+        // enrollment is unconfirmed with no accepted step yet.
+        let enrollment = TotpEnrollment {
+            account_id,
+            seed: seed.clone(),
+            confirmed: false,
+            last_accepted_step: None,
+        };
+        enrollments.insert(account_id, enrollment.clone());
+        Ok(enrollment)
+    }
+
+    async fn get_enrollment(&self, account_id: AccountId) -> Result<TotpEnrollment> {
+        let enrollments = self
+            .enrollments
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        enrollments
+            .get(&account_id)
+            .cloned()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn compare_and_advance_step(
+        &self,
+        account_id: AccountId,
+        seed: &TotpSeed,
+        code: &str,
+        time_seconds: u64,
+    ) -> Result<TotpStepAdvance> {
+        // Verify the 6-digit code (RFC 6238, ±1 window, constant-time) against
+        // the PASSED seed BEFORE acquiring any lock — identical pre-verification
+        // ordering to the PostgreSQL backend.
+        crate::verify::verify_totp_code(seed.as_bytes(), code, time_seconds)?;
+        // Persist the MATCHED RFC 6238 counter step as the replay floor, not the
+        // wall-clock step: a +1 drift-window code accepted at t=59 carries
+        // counter 2, and recording 1 would allow replay at t=60.
+        let accepted_step =
+            crate::verify::verify_totp_code_matched_step(seed.as_bytes(), code, time_seconds)?;
+
+        // L1: the account must exist (parity with the Postgres FOR UPDATE check).
+        self.account_exists(account_id)?;
+
+        // SINGLE atomic critical section: the entire check-then-advance sequence
+        // runs under one write guard, never held across an `.await`. This is
+        // the InMemory analogue of the PostgreSQL single guarded UPDATE
+        // (`WHERE last_accepted_step IS NULL OR last_accepted_step < $step`):
+        // a same-window code can never be replayed, including concurrent
+        // in-flight attempts.
+        let mut enrollments = self.lock_enrollments()?;
+        let enrollment = enrollments
+            .get(&account_id)
+            .ok_or_else(crate::store::not_found)?;
+        // The caller-supplied seed must constant-time-equal the stored seed:
+        // the stored seed is authoritative.
+        if !enrollment.seed.constant_time_eq(seed) {
+            return Err(crate::store::verification_failed());
+        }
+        // Atomic replay floor: a code whose time-step counter is at or below
+        // the stored floor is a same-window replay and fails closed.
+        if enrollment
+            .last_accepted_step
+            .is_some_and(|floor| floor >= accepted_step)
+        {
+            return Err(conflict());
+        }
+        let enrollment = enrollments
+            .get_mut(&account_id)
+            .ok_or_else(crate::store::not_found)?;
+        enrollment.last_accepted_step = Some(accepted_step);
+        enrollment.confirmed = true;
+        Ok(TotpStepAdvance {
+            account_id,
+            accepted_step,
+        })
+    }
+
+    async fn mint_step_up_token(
+        &self,
+        account_id: AccountId,
+        token_hash: &StepUpTokenHash,
+        ttl_seconds: u64,
+    ) -> Result<StepUpTokenRecord> {
+        // TTL hard cap (1..=300s) validated BEFORE any lock is acquired.
+        validate_step_up_ttl(ttl_seconds)?;
+        self.account_exists(account_id)?;
+        let now = now_epoch_seconds();
+        let mut step_up_tokens = self.lock_step_up_tokens()?;
+        // Expired tokens never occupy an active slot: prune first so expiry
+        // always frees per-user capacity. Unexpired consumed tokens remain
+        // retained so duplicate token hashes still fail with Conflict (parity
+        // with PostgreSQL's `DELETE ... WHERE expires_at <= now` and UNIQUE
+        // `token_hash` constraint).
+        step_up_tokens.retain(|_, record| record.expires_at > now);
+        // Bounded per-user active token count.
+        let active = step_up_tokens
+            .values()
+            .filter(|record| record.account_id == account_id && record.consumed_at.is_none())
+            .count();
+        if active >= MAX_ACTIVE_STEP_UP_TOKENS_PER_USER {
+            return Err(conflict());
+        }
+        // UNIQUE token_hash: a duplicate digest fails closed with Conflict.
+        let key = StepUpTokenKey::new(token_hash.clone());
+        if step_up_tokens.contains_key(&key) {
+            return Err(conflict());
+        }
+        // The store hard-caps the TTL at the caller-requested value (already
+        // validated <= 300s), so `expires_at` can never exceed the cap.
+        let record = StepUpTokenRecord {
+            account_id,
+            token_hash: token_hash.clone(),
+            expires_at: now.saturating_add(ttl_seconds),
+            consumed_at: None,
+        };
+        step_up_tokens.insert(key, record.clone());
+        Ok(record)
+    }
+
+    async fn consume_step_up_token(
+        &self,
+        account_id: AccountId,
+        token_hash: &StepUpTokenHash,
+    ) -> Result<StepUpTokenRecord> {
+        let now = now_epoch_seconds();
+        // SINGLE atomic critical section: the lookup + consume happen under one
+        // write guard (the InMemory analogue of the PostgreSQL single guarded
+        // UPDATE `WHERE consumed_at IS NULL AND expires_at > now` — never a
+        // separate read + revoke).
+        let mut step_up_tokens = self.lock_step_up_tokens()?;
+        let key = StepUpTokenKey::new(token_hash.clone());
+        let record = step_up_tokens
+            .get_mut(&key)
+            .ok_or_else(crate::store::not_found)?;
+        if record.account_id != account_id {
+            return Err(crate::store::not_found());
+        }
+        if record.consumed_at.is_some() {
+            // Double consumption fails exactly once.
+            return Err(crate::store::not_found());
+        }
+        if record.expires_at <= now {
+            // Expired tokens are not consumable; prune frees the slot.
+            step_up_tokens.remove(&key);
+            return Err(crate::store::not_found());
+        }
+        let record = step_up_tokens
+            .get_mut(&key)
+            .ok_or_else(crate::store::not_found)?;
+        record.consumed_at = Some(now);
+        Ok(record.clone())
+    }
+
+    async fn prune_expired_step_up_tokens(&self, now: u64) -> Result<u64> {
+        let mut step_up_tokens = self.lock_step_up_tokens()?;
+        let before = step_up_tokens.len();
+        step_up_tokens.retain(|_, record| record.expires_at > now);
+        Ok((before - step_up_tokens.len()) as u64)
+    }
+}
+
+/// In-memory [`DpopNonceStore`] backend (story #95).
+///
+/// Nonce rows are keyed by `(device_id, nonce)` with NO foreign key onto the
+/// device roster (03 §1.2): revoked/deleted devices never block or orphan
+/// nonce bookkeeping. Callers MUST invoke
+/// [`crate::verify::verify_dpop_proof_strict`] STRICTLY BEFORE
+/// [`DpopNonceStore::record_nonce`] (03 §2.4 critical order); a failed proof
+/// must never consume or shadow a nonce.
+#[derive(Default)]
+pub struct InMemoryDpopNonceStore {
+    /// Retained nonces keyed by (device, nonce) -> expiry instant.
+    nonces: RwLock<BTreeMap<(DeviceId, String), u64>>,
+}
+
+impl InMemoryDpopNonceStore {
+    /// Construct an empty in-memory DPoP nonce store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquire the exclusive state guard. Poisoned locks fail closed with
+    /// [`ErrorCode::Internal`].
+    fn lock_state(
+        &self,
+    ) -> Result<std::sync::RwLockWriteGuard<'_, BTreeMap<(DeviceId, String), u64>>> {
+        self.nonces
+            .write()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))
+    }
+}
+
+impl DpopNonceStore for InMemoryDpopNonceStore {
+    async fn record_nonce(&self, device_id: &DeviceId, nonce: &str, now: u64) -> Result<()> {
+        // Shared nonce shape gate runs BEFORE any lock acquisition (parity with
+        // the PostgreSQL backend).
+        crate::store::validate_dpop_nonce(nonce)?;
+        let mut state = self.lock_state()?;
+        // Expired nonces never shadow a replay: prune first.
+        state.retain(|_, expires_at| *expires_at > now);
+        let key = (device_id.clone(), nonce.to_owned());
+        if state.contains_key(&key) {
+            // Replay of a still-retained nonce fails closed.
+            return Err(conflict());
+        }
+        state.insert(key, dpop_nonce_expiry_seconds(now));
+        Ok(())
+    }
+
+    async fn has_nonce(&self, device_id: &DeviceId, nonce: &str, now: u64) -> Result<bool> {
+        // Shared nonce shape gate runs BEFORE any lock acquisition (parity with
+        // the PostgreSQL backend).
+        crate::store::validate_dpop_nonce(nonce)?;
+        let state = self
+            .nonces
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        Ok(state
+            .get(&(device_id.clone(), nonce.to_owned()))
+            .is_some_and(|expires_at| *expires_at > now))
+    }
+
+    async fn prune_expired_nonces(&self, now: u64) -> Result<u64> {
+        let mut state = self.lock_state()?;
+        let before = state.len();
+        state.retain(|_, expires_at| *expires_at > now);
+        Ok((before - state.len()) as u64)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod totp_dpop_tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use crate::store::{TotpStore, MAX_ACTIVE_STEP_UP_TOKENS_PER_USER};
+    use crate::types::{StepUpTokenHash, TotpSeed};
+
+    fn test_account_id() -> AccountId {
+        AccountId::new(1)
+    }
+
+    fn test_seed() -> TotpSeed {
+        TotpSeed::new(&[0xABu8; 16]).expect("16-byte seed is valid")
+    }
+
+    fn test_token_hash(seed_byte: u8) -> StepUpTokenHash {
+        // 64 lowercase hex characters (32 byte-pairs).
+        let raw: String = (0..32u8)
+            .map(|i| format!("{:02x}", seed_byte.wrapping_add(i)))
+            .collect();
+        assert_eq!(raw.len(), 64);
+        StepUpTokenHash::new(&raw).expect("64 hex chars is valid")
+    }
+
+    fn test_device_id() -> DeviceId {
+        DeviceId::new("device-totp-1").expect("valid device id")
+    }
+
+    async fn registered_store() -> (InMemoryAccountIdentityStore, InMemoryTotpStore) {
+        let (identity, _sessions) = in_memory_identity_session_pair();
+        let account = identity
+            .register_account(&AccountRegistration {
+                handle: "tester@example.com".to_owned(),
+                password_hash: crate::types::PasswordHash::new("hashed")
+                    .expect("valid password hash"),
+            })
+            .await
+            .expect("registration succeeds");
+        let totp = InMemoryTotpStore::new_with_state(Arc::clone(identity.state()));
+        // Rebind the store to the registered account id for the test body.
+        let _ = account;
+        (identity, totp)
+    }
+
+    #[tokio::test]
+    async fn enroll_requires_existing_account() {
+        let totp = InMemoryTotpStore::new();
+        let err = totp
+            .enroll(AccountId::new(999), &test_seed())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Unauthorized);
+    }
+
+    #[tokio::test]
+    async fn same_window_replay_is_rejected_and_cross_window_advances() {
+        let (_identity, totp) = registered_store().await;
+        let seed = test_seed();
+        totp.enroll(test_account_id(), &seed).await.expect("enroll");
+
+        let time = 1_700_000_000u64;
+        let code =
+            String::from_utf8(crate::verify::compute_totp_code(seed.as_bytes(), time).to_vec())
+                .expect("ascii digits");
+        let advance = totp
+            .compare_and_advance_step(test_account_id(), &seed, &code, time)
+            .await
+            .expect("first verification succeeds");
+        assert_eq!(advance.accepted_step, time / 30);
+
+        // Same-window replay fails closed.
+        let err = totp
+            .compare_and_advance_step(test_account_id(), &seed, &code, time)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Conflict);
+
+        // A later window advances the floor.
+        let later = time + 30;
+        let later_code =
+            String::from_utf8(crate::verify::compute_totp_code(seed.as_bytes(), later).to_vec())
+                .expect("ascii digits");
+        totp.compare_and_advance_step(test_account_id(), &seed, &later_code, later)
+            .await
+            .expect("cross-window advance succeeds");
+
+        // An earlier window is a replay of the past and fails closed.
+        let err = totp
+            .compare_and_advance_step(test_account_id(), &seed, &code, time)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Conflict);
+    }
+
+    #[tokio::test]
+    async fn invalid_code_and_wrong_seed_fail_closed() {
+        let (_identity, totp) = registered_store().await;
+        let seed = test_seed();
+        totp.enroll(test_account_id(), &seed).await.expect("enroll");
+        let time = 1_700_000_000u64;
+
+        let err = totp
+            .compare_and_advance_step(test_account_id(), &seed, "12345", time)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+
+        let wrong_seed = TotpSeed::new(&[0xCDu8; 16]).expect("valid seed");
+        let code = String::from_utf8(
+            crate::verify::compute_totp_code(wrong_seed.as_bytes(), time).to_vec(),
+        )
+        .expect("ascii digits");
+        let err = totp
+            .compare_and_advance_step(test_account_id(), &wrong_seed, &code, time)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+    }
+
+    #[tokio::test]
+    async fn step_up_token_double_consume_and_ttl_cap() {
+        let (_identity, totp) = registered_store().await;
+        let hash = test_token_hash(b'a');
+
+        // TTL hard cap: >300s is rejected.
+        let err = totp
+            .mint_step_up_token(test_account_id(), &hash, 301)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+        // TTL 0 is rejected.
+        let err = totp
+            .mint_step_up_token(test_account_id(), &hash, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidInput);
+
+        let record = totp
+            .mint_step_up_token(test_account_id(), &hash, 60)
+            .await
+            .expect("mint succeeds");
+        assert!(record.consumed_at.is_none());
+
+        // First consume succeeds.
+        totp.consume_step_up_token(test_account_id(), &hash)
+            .await
+            .expect("first consume succeeds");
+        // Double consume fails exactly once.
+        let err = totp
+            .consume_step_up_token(test_account_id(), &hash)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn per_user_active_token_bound_and_expiry_frees_slots() {
+        let (_identity, totp) = registered_store().await;
+        for i in 0..MAX_ACTIVE_STEP_UP_TOKENS_PER_USER as u8 {
+            let hash = test_token_hash(b'a' + i);
+            totp.mint_step_up_token(test_account_id(), &hash, 60)
+                .await
+                .expect("within bound");
+        }
+        // Bound exceeded.
+        let hash = test_token_hash(b'z');
+        let err = totp
+            .mint_step_up_token(test_account_id(), &hash, 60)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Conflict);
+
+        // Expiry pruning frees slots.
+        let pruned = totp
+            .prune_expired_step_up_tokens(u64::MAX)
+            .await
+            .expect("prune");
+        assert_eq!(pruned, MAX_ACTIVE_STEP_UP_TOKENS_PER_USER as u64);
+        totp.mint_step_up_token(test_account_id(), &hash, 60)
+            .await
+            .expect("slot freed after pruning");
+    }
+
+    #[tokio::test]
+    async fn dyn_adapter_routes_to_inmemory_backend() {
+        let (_identity, totp) = registered_store().await;
+        let dyn_store: &dyn crate::store::DynTotpStore = &totp;
+        dyn_store
+            .enroll(test_account_id(), &test_seed())
+            .await
+            .expect("enroll");
+        let enrollment = dyn_store
+            .get_enrollment(test_account_id())
+            .await
+            .expect("get enrollment");
+        assert!(enrollment.last_accepted_step.is_none());
+
+        let dyn_dpop: &dyn crate::store::DynDpopNonceStore = &InMemoryDpopNonceStore::new();
+        dyn_dpop
+            .record_nonce(&test_device_id(), "nonce-1", 1000)
+            .await
+            .expect("record");
+        assert!(dyn_dpop
+            .has_nonce(&test_device_id(), "nonce-1", 1000)
+            .await
+            .expect("has"));
+        // Replay fails.
+        let err = dyn_dpop
+            .record_nonce(&test_device_id(), "nonce-1", 1000)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn dpop_clock_skew_boundary_is_exact() {
+        assert!(crate::store::validate_dpop_clock_skew(1000, 1060).is_ok());
+        assert!(crate::store::validate_dpop_clock_skew(1000, 940).is_ok());
+        assert!(crate::store::validate_dpop_clock_skew(1000, 1061).is_err());
+        assert!(crate::store::validate_dpop_clock_skew(1000, 939).is_err());
+        // Skew helper retention window is 2 * 60s.
+        assert_eq!(crate::store::dpop_nonce_expiry_seconds(1000), 1120);
+    }
 }

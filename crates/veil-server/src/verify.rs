@@ -9,6 +9,7 @@
 //! Ed25519 verification are delegated to `veil_crypto::signing` (which uses
 //! `ed25519_dalek::VerifyingKey::verify_strict` internally).
 
+use subtle::ConstantTimeEq;
 use veil_crypto::signing::{
     BlobFreshnessCommitment, DeviceRosterStatement, SignedStatement, WkekEpochCommitment,
     WorkspaceAuthorityStatement,
@@ -162,6 +163,123 @@ pub fn verify_device_roster_statement(
         .verify(&verifying_key)
         .map_err(|_| verification_failed())?;
     Ok(signed.statement)
+}
+
+/// Compute the RFC 6238 TOTP code (HMAC-SHA1, 6 digits) for a seed at a given
+/// Unix time using the shared [`crate::types::TOTP_PERIOD_SECONDS`] step.
+///
+/// Returns the 6-digit code as ASCII decimal bytes (e.g. `b"042193"`).
+#[must_use]
+pub fn compute_totp_code(seed: &[u8], time_seconds: u64) -> [u8; 6] {
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+
+    let counter = time_seconds / crate::types::TOTP_PERIOD_SECONDS;
+    let mut mac = match Hmac::<Sha1>::new_from_slice(seed) {
+        Ok(mac) => mac,
+        Err(_) => return [0u8; 6],
+    };
+    mac.update(&counter.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+
+    // RFC 4226 §5.3 dynamic truncation.
+    let offset = usize::from(digest[digest.len() - 1] & 0x0f);
+    let binary = ((u32::from(digest[offset]) & 0x7f) << 24)
+        | (u32::from(digest[offset + 1]) << 16)
+        | (u32::from(digest[offset + 2]) << 8)
+        | u32::from(digest[offset + 3]);
+    let code = binary % 1_000_000;
+
+    // Render exactly 6 ASCII decimal digits, least-significant first.
+    let mut out = [b'0'; 6];
+    let mut remaining = code;
+    for slot in out.iter_mut().rev() {
+        *slot = b'0' + (remaining % 10) as u8;
+        remaining /= 10;
+    }
+    out
+}
+
+/// Verify a client-supplied 6-digit TOTP code against a seed, accepting the
+/// current RFC 6238 window plus ±[`crate::types::TOTP_WINDOW_DRIFT`] steps.
+///
+/// The candidate must be exactly 6 ASCII digits (leading zeros included);
+/// comparison against every accepted window code is constant-time via
+/// [`subtle::ConstantTimeEq`], so malleable, non-numeric, over/under-length,
+/// and out-of-window inputs all fail closed with the identical error.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::VerificationFailed`] when the code does not match any
+/// accepted window or violates the strict 6-ASCII-digit format.
+pub fn verify_totp_code(seed: &[u8], code: &str, time_seconds: u64) -> Result<(), ServerError> {
+    verify_totp_code_matched_step(seed, code, time_seconds).map(|_| ())
+}
+
+/// Verify a client-supplied 6-digit TOTP code and return the highest matched
+/// RFC 6238 counter step, accepting the current window plus ±[`crate::types::TOTP_WINDOW_DRIFT`]
+/// steps.
+///
+/// Identical format gate and constant-time comparison to [`verify_totp_code`],
+/// but the matched window counter is recorded so callers can persist it as the
+/// replay floor. Recording the wall-clock step (`time_seconds / period`) instead
+/// would let a +1 drift-window code accepted at `t=59` be replayed at `t=60`,
+/// because the floor would sit one step behind the code's real counter.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::VerificationFailed`] when the code does not match any
+/// accepted window or violates the strict 6-ASCII-digit format.
+pub fn verify_totp_code_matched_step(
+    seed: &[u8],
+    code: &str,
+    time_seconds: u64,
+) -> Result<u64, ServerError> {
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(verification_failed());
+    }
+    let candidate = code.as_bytes();
+    let counter = time_seconds / crate::types::TOTP_PERIOD_SECONDS;
+    let mut matched_step: Option<u64> = None;
+    for drift in -crate::types::TOTP_WINDOW_DRIFT..=crate::types::TOTP_WINDOW_DRIFT {
+        // Saturating so the earliest accepted window never panics on wrap.
+        let window = counter.saturating_add_signed(drift);
+        let expected = compute_totp_code(seed, window * crate::types::TOTP_PERIOD_SECONDS);
+        if candidate.ct_eq(&expected).into() {
+            // Highest matched window wins, so the replay floor never trails the
+            // code's real counter step.
+            matched_step = Some(match matched_step {
+                Some(prev) if prev >= window => prev,
+                _ => window,
+            });
+        }
+    }
+    matched_step.ok_or_else(verification_failed)
+}
+
+/// Verify a DPoP proof signature with strict Ed25519 verification.
+///
+/// Delegates to `ed25519_dalek::VerifyingKey::verify_strict`, which rejects
+/// malleable signatures (non-canonical `S` scalars) that plain `verify` would
+/// accept. Callers MUST invoke this strictly BEFORE inserting the proof nonce
+/// into the [`crate::store::DpopNonceStore`] (03 §2.4 critical order): a
+/// failed proof must never consume or shadow a nonce.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::VerificationFailed`] for malformed keys, invalid
+/// signatures, or malleable (high-`S`) signatures.
+pub fn verify_dpop_proof_strict(
+    public_key: &[u8; 32],
+    message: &[u8],
+    signature: &[u8; 64],
+) -> Result<(), ServerError> {
+    let verifying_key =
+        ed25519_dalek::VerifyingKey::from_bytes(public_key).map_err(|_| verification_failed())?;
+    let signature = ed25519_dalek::Signature::from_bytes(signature);
+    verifying_key
+        .verify_strict(message, &signature)
+        .map_err(|_| verification_failed())
 }
 
 #[cfg(test)]
@@ -780,6 +898,129 @@ mod tests {
         assert_eq!(decoded.root_generation, roster.root_generation);
         assert_eq!(decoded.roster_seq, roster.roster_seq);
         assert_eq!(decoded.devices.len(), roster.devices.len());
+        Ok(())
+    }
+
+    // ---- RFC 6238 TOTP verifiers -----------------------------------------
+
+    /// RFC 6238 Appendix B test vector for SHA-1: seed "12345678901234567890"
+    /// at T = 59 yields code 287082 (independently cross-verified against a
+    /// reference HMAC-SHA1 implementation; 942870 is not the SHA-1 value).
+    #[test]
+    fn totp_matches_rfc6238_sha1_test_vector() -> Result<(), ServerError> {
+        let seed = b"12345678901234567890";
+        let code = super::compute_totp_code(seed, 59);
+        assert_eq!(&code, b"287082");
+        assert!(super::verify_totp_code(seed, "287082", 59).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn totp_accepts_window_drift_and_rejects_out_of_window() -> Result<(), ServerError> {
+        let seed = [0xabu8; 16];
+        let t = 1_700_000_000u64;
+        let code = super::compute_totp_code(&seed, t);
+        let code_str =
+            std::str::from_utf8(&code).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        // Current window and both ±1 drift windows accept.
+        assert!(super::verify_totp_code(&seed, code_str, t).is_ok());
+        assert!(super::verify_totp_code(&seed, code_str, t + 29).is_ok());
+        // Two full periods away is outside the ±1 window.
+        let err =
+            super::verify_totp_code(&seed, code_str, t + 2 * crate::types::TOTP_PERIOD_SECONDS)
+                .err()
+                .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    #[test]
+    fn totp_rejects_malleable_and_malformed_codes() -> Result<(), ServerError> {
+        let seed = [0x01u8; 32];
+        let t = 1_700_000_000u64;
+        let code = super::compute_totp_code(&seed, t);
+        let code_str =
+            std::str::from_utf8(&code).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        for bad in [
+            "",
+            "12345",
+            "1234567",
+            "abcdef",
+            "12 456",
+            "-12345",
+            "１２３４５６", // fullwidth digits
+            &format!(" {code_str}"),
+        ] {
+            let err = super::verify_totp_code(&seed, bad, t)
+                .err()
+                .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+            assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        }
+        // One digit flipped is rejected.
+        let mut flipped = code_str.as_bytes().to_vec();
+        flipped[0] = if flipped[0] == b'0' { b'1' } else { b'0' };
+        let flipped =
+            std::str::from_utf8(&flipped).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+        let err = super::verify_totp_code(&seed, flipped, t)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+        Ok(())
+    }
+
+    // ---- Strict Ed25519 DPoP proof verifier ---------------------------------
+
+    #[test]
+    fn dpop_proof_strict_accepts_valid_signature() -> Result<(), ServerError> {
+        use ed25519_dalek::Signer as _;
+        let signing_key = test_signing_key();
+        let pk = signing_key.verifying_key().to_bytes();
+        let message = b"dpop-proof-payload";
+        let signature = signing_key
+            .try_sign(message)
+            .map_err(|_| ServerError::new(ErrorCode::VerificationFailed))?;
+        super::verify_dpop_proof_strict(&pk, message, &signature.to_bytes())?;
+        Ok(())
+    }
+
+    #[test]
+    fn dpop_proof_strict_rejects_forged_and_malleable_signatures() -> Result<(), ServerError> {
+        use ed25519_dalek::Signer as _;
+        let signing_key = test_signing_key();
+        let pk = signing_key.verifying_key().to_bytes();
+        let other_pk = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let message = b"dpop-proof-payload";
+        let signature = signing_key
+            .try_sign(message)
+            .map_err(|_| ServerError::new(ErrorCode::VerificationFailed))?;
+
+        // Wrong key.
+        let err = super::verify_dpop_proof_strict(&other_pk, message, &signature.to_bytes())
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+
+        // Tampered message.
+        let err = super::verify_dpop_proof_strict(&pk, b"tampered", &signature.to_bytes())
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+
+        // Flipped signature bit.
+        let mut forged = signature.to_bytes();
+        forged[0] ^= 0x01;
+        let err = super::verify_dpop_proof_strict(&pk, message, &forged)
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
+
+        // Invalid verifying key bytes.
+        let err = super::verify_dpop_proof_strict(&[0u8; 32], message, &signature.to_bytes())
+            .err()
+            .ok_or_else(|| ServerError::new(ErrorCode::Internal))?;
+        assert_eq!(err.code(), ErrorCode::VerificationFailed);
         Ok(())
     }
 }

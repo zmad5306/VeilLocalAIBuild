@@ -1814,6 +1814,454 @@ impl<T: AccountIdentityStore + 'static> DynAccountIdentityStore for T {
     }
 }
 
+// ---------------------------------------------------------------------------
+// TOTP MFA & DPoP nonce store contract (story #95)
+// ---------------------------------------------------------------------------
+
+use crate::types::{
+    StepUpTokenHash, TotpSeed, DPOP_MAX_CLOCK_SKEW_SECONDS, MAX_STEP_UP_TTL_SECONDS,
+};
+
+/// Hard cap on the number of simultaneously active (unconsumed, non-expired)
+/// step-up tokens per account (03 §1.3). Minting beyond this bound fails closed
+/// with [`ErrorCode::Conflict`] on both backends.
+pub const MAX_ACTIVE_STEP_UP_TOKENS_PER_USER: usize = 10;
+
+/// Validate a step-up token TTL request: must satisfy
+/// `1 <= ttl_seconds <= [`MAX_STEP_UP_TTL_SECONDS`]` (hard 300s cap).
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] when the TTL is `0` or exceeds the hard cap.
+pub fn validate_step_up_ttl(ttl_seconds: u64) -> Result<()> {
+    if ttl_seconds == 0 || ttl_seconds > MAX_STEP_UP_TTL_SECONDS as u64 {
+        return Err(invalid_input());
+    }
+    Ok(())
+}
+
+/// Enforce the shared DPoP ±[`DPOP_MAX_CLOCK_SKEW_SECONDS`] clock-skew
+/// boundary (exact boundary inclusive) identically on every backend.
+///
+/// Callers (DPoP middleware, story #76) MUST invoke this before accepting a
+/// proof whose `iat` timestamp diverges from server time by more than 60
+/// seconds; the store-level nonce bookkeeping itself is timestamp-agnostic.
+///
+/// # Errors
+///
+/// [`ErrorCode::Unauthorized`] when the absolute skew exceeds the bound. The
+/// error never carries the rejected timestamps.
+pub fn validate_dpop_clock_skew(now: u64, token_time: u64) -> Result<()> {
+    let diff = now.max(token_time) - now.min(token_time);
+    if diff > DPOP_MAX_CLOCK_SKEW_SECONDS as u64 {
+        return Err(unauthorized());
+    }
+    Ok(())
+}
+
+/// Hard bound (in bytes) on a DPoP proof nonce, enforced identically on every
+/// backend BEFORE any lock acquisition or SQL statement.
+pub const MAX_DPOP_NONCE_LEN: usize = 256;
+
+/// Validate a DPoP proof nonce: must be non-empty and at most
+/// [`MAX_DPOP_NONCE_LEN`] bytes.
+///
+/// Callers MUST invoke this strictly BEFORE any lock acquisition or SQL
+/// statement so malformed nonces never mutate store state on either backend.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] when the nonce is empty or over-length.
+pub fn validate_dpop_nonce(nonce: &str) -> Result<()> {
+    if nonce.is_empty() || nonce.len() > MAX_DPOP_NONCE_LEN {
+        return Err(invalid_input());
+    }
+    Ok(())
+}
+
+/// Compute the retention expiry (seconds since the Unix epoch) for a DPoP nonce
+/// recorded at `now`.
+///
+/// A nonce must outlive the full ±[`DPOP_MAX_CLOCK_SKEW_SECONDS`] acceptance
+/// window (both the early-clock and late-clock directions), so it is retained
+/// for `2 * DPOP_MAX_CLOCK_SKEW_SECONDS` seconds. Both backends route through
+/// this helper so they can never diverge on the boundary.
+#[must_use]
+pub fn dpop_nonce_expiry_seconds(now: u64) -> u64 {
+    now.saturating_add((DPOP_MAX_CLOCK_SKEW_SECONDS as u64) * 2)
+}
+
+/// A TOTP enrollment row: one per account, holding the zeroizing secret seed.
+///
+/// `seed` is held in a [`TotpSeed`] (`Zeroizing<Vec<u8>>`); `Debug` is
+/// redacted so the secret never appears in logs or error output.
+#[derive(Clone)]
+pub struct TotpEnrollment {
+    /// Owning account.
+    pub account_id: AccountId,
+    /// The TOTP secret seed (>= 16 bytes), held zeroizing.
+    pub seed: TotpSeed,
+    /// Whether a successful first verification has confirmed the enrollment.
+    pub confirmed: bool,
+    /// Highest RFC 6238 time-step counter accepted so far (replay floor).
+    pub last_accepted_step: Option<u64>,
+}
+
+impl std::fmt::Debug for TotpEnrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpEnrollment")
+            .field("account_id", &self.account_id)
+            .field("confirmed", &self.confirmed)
+            .field("last_accepted_step", &self.last_accepted_step)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The outcome of a successful [`TotpStore::compare_and_advance_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TotpStepAdvance {
+    /// Owning account.
+    pub account_id: AccountId,
+    /// The accepted RFC 6238 time-step counter (`time_seconds / 30`).
+    pub accepted_step: u64,
+}
+
+/// A minted step-up token row: only the SHA-256 digest of the token is ever
+/// stored, held in a [`StepUpTokenHash`] (`Zeroizing<String>`).
+#[derive(Debug, Clone)]
+pub struct StepUpTokenRecord {
+    /// Owning account.
+    pub account_id: AccountId,
+    /// SHA-256 digest of the step-up token, held zeroizing.
+    pub token_hash: StepUpTokenHash,
+    /// Expiry instant (seconds since the Unix epoch), hard-capped at a 300s
+    /// TTL from minting by the store contract.
+    pub expires_at: u64,
+    /// Consumption instant, set exactly once by
+    /// [`TotpStore::consume_step_up_token`].
+    pub consumed_at: Option<u64>,
+}
+
+/// Ordered/Hash map-key wrapper around [`StepUpTokenHash`] so step-up token
+/// digests can key the InMemory step-up token map.
+///
+/// `StepUpTokenHash` itself lives in `crate::types` and only implements
+/// `PartialEq`/`Eq` (constant-time). This wrapper adds a total order over the
+/// raw digest bytes plus a SHA-256-folded `Hash` so raw digest material never
+/// appears in a hasher state (mirrors [`SessionTokenKey`]).
+#[derive(Clone)]
+pub(crate) struct StepUpTokenKey(StepUpTokenHash);
+
+impl StepUpTokenKey {
+    /// Wrap a digest for ordered-map use.
+    #[must_use]
+    pub(crate) fn new(hash: StepUpTokenHash) -> Self {
+        Self(hash)
+    }
+}
+
+impl std::fmt::Debug for StepUpTokenKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl PartialEq for StepUpTokenKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for StepUpTokenKey {}
+
+impl PartialOrd for StepUpTokenKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StepUpTokenKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.as_str().cmp(other.0.as_str())
+    }
+}
+
+impl std::hash::Hash for StepUpTokenKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        use sha2::{Digest as _, Sha256};
+        let digest = Sha256::digest(self.0.as_str().as_bytes());
+        digest.as_slice().hash(state);
+    }
+}
+
+/// The backend-neutral TOTP MFA contract (story #95).
+///
+/// Both `InMemoryTotpStore` and `PostgresTotpStore` implement this trait with
+/// identical observable semantics:
+///
+/// - [`TotpStore::compare_and_advance_step`] is a SINGLE atomic operation: a
+///   6-digit RFC 6238 code can never be replayed within the same 30s window,
+///   including concurrent in-flight attempts (InMemory: one `RwLock` write
+///   guard; PostgreSQL: a single guarded `UPDATE ... WHERE last_accepted_step
+///   IS NULL OR last_accepted_step < $step` — never a separate read + write).
+/// - [`TotpStore::consume_step_up_token`] is likewise a SINGLE atomic
+///   statement/guard: double consumption fails exactly once with
+///   [`ErrorCode::NotFound`].
+/// - Step-up token TTLs are hard-capped at [`MAX_STEP_UP_TTL_SECONDS`] (300s)
+///   and per-user active token counts are bounded by
+///   [`MAX_ACTIVE_STEP_UP_TOKENS_PER_USER`].
+pub trait TotpStore: Send + Sync {
+    /// Enrol (or re-enrol) an account's TOTP seed. Requires the L1 account to
+    /// exist. Re-enrolment replaces the seed and resets the replay floor.
+    fn enroll(
+        &self,
+        account_id: AccountId,
+        seed: &TotpSeed,
+    ) -> impl std::future::Future<Output = Result<TotpEnrollment>> + Send;
+
+    /// Read the account's enrollment row.
+    fn get_enrollment(
+        &self,
+        account_id: AccountId,
+    ) -> impl std::future::Future<Output = Result<TotpEnrollment>> + Send;
+
+    /// Verify a 6-digit TOTP code against the account's stored seed and
+    /// atomically advance the replay floor.
+    ///
+    /// The code is verified (RFC 6238, ±[`crate::types::TOTP_WINDOW_DRIFT`]
+    /// windows, constant-time) against the PASSED seed, which must also
+    /// constant-time-equal the stored enrollment seed. A code whose time-step
+    /// counter is `<= last_accepted_step` is a same-window replay and fails
+    /// closed with [`ErrorCode::Conflict`].
+    fn compare_and_advance_step(
+        &self,
+        account_id: AccountId,
+        seed: &TotpSeed,
+        code: &str,
+        time_seconds: u64,
+    ) -> impl std::future::Future<Output = Result<TotpStepAdvance>> + Send;
+
+    /// Mint a step-up token for an account. The TTL must satisfy
+    /// `1..=[`MAX_STEP_UP_TTL_SECONDS`]`; minting beyond
+    /// [`MAX_ACTIVE_STEP_UP_TOKENS_PER_USER`] active tokens fails closed with
+    /// [`ErrorCode::Conflict`].
+    fn mint_step_up_token(
+        &self,
+        account_id: AccountId,
+        token_hash: &StepUpTokenHash,
+        ttl_seconds: u64,
+    ) -> impl std::future::Future<Output = Result<StepUpTokenRecord>> + Send;
+
+    /// Atomically consume a step-up token exactly once. Double consumption
+    /// fails with [`ErrorCode::NotFound`].
+    fn consume_step_up_token(
+        &self,
+        account_id: AccountId,
+        token_hash: &StepUpTokenHash,
+    ) -> impl std::future::Future<Output = Result<StepUpTokenRecord>> + Send;
+
+    /// Delete expired step-up tokens (freeing per-user active slots),
+    /// returning the number pruned.
+    fn prune_expired_step_up_tokens(
+        &self,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+}
+
+/// The backend-neutral DPoP replay-protection contract (story #95, 03 §2.4).
+///
+/// CRITICAL ORDER: callers MUST invoke
+/// [`crate::verify::verify_dpop_proof_strict`] (strict Ed25519
+/// `verify_strict`) STRICTLY BEFORE calling
+/// [`DpopNonceStore::record_nonce`] — a failed proof must never consume or
+/// shadow a nonce. Both backends document and rely on this order; the store
+/// itself is a pure replay bookkeeping primitive.
+///
+/// `dpop_seen_nonces` carries NO foreign key onto `device_public_keys`
+/// (03 §1.2): revoked/deleted devices never block or orphan nonce
+/// bookkeeping.
+pub trait DpopNonceStore: Send + Sync {
+    /// Record a seen nonce for a device. A replay of a still-retained nonce
+    /// fails closed with [`ErrorCode::Conflict`]. Nonces are retained for
+    /// `2 * [`DPOP_MAX_CLOCK_SKEW_SECONDS`]` seconds (see
+    /// [`dpop_nonce_expiry_seconds`]).
+    fn record_nonce(
+        &self,
+        device_id: &DeviceId,
+        nonce: &str,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// Whether a still-retained (non-expired) nonce exists for a device.
+    fn has_nonce(
+        &self,
+        device_id: &DeviceId,
+        nonce: &str,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+
+    /// Delete expired nonces, returning the number pruned.
+    fn prune_expired_nonces(
+        &self,
+        now: u64,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+}
+
+/// Object-safe adapter over the RPITIT [`TotpStore`] trait (mirrors
+/// [`DynSessionStore`]).
+pub trait DynTotpStore: Send + Sync + 'static {
+    /// Boxed `enroll`.
+    fn enroll<'a>(
+        &'a self,
+        account_id: AccountId,
+        seed: &'a TotpSeed,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TotpEnrollment>> + Send + 'a>>;
+    /// Boxed `get_enrollment`.
+    fn get_enrollment<'a>(
+        &'a self,
+        account_id: AccountId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TotpEnrollment>> + Send + 'a>>;
+    /// Boxed `compare_and_advance_step`.
+    fn compare_and_advance_step<'a>(
+        &'a self,
+        account_id: AccountId,
+        seed: &'a TotpSeed,
+        code: &'a str,
+        time_seconds: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TotpStepAdvance>> + Send + 'a>>;
+    /// Boxed `mint_step_up_token`.
+    fn mint_step_up_token<'a>(
+        &'a self,
+        account_id: AccountId,
+        token_hash: &'a StepUpTokenHash,
+        ttl_seconds: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<StepUpTokenRecord>> + Send + 'a>>;
+    /// Boxed `consume_step_up_token`.
+    fn consume_step_up_token<'a>(
+        &'a self,
+        account_id: AccountId,
+        token_hash: &'a StepUpTokenHash,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<StepUpTokenRecord>> + Send + 'a>>;
+    /// Boxed `prune_expired_step_up_tokens`.
+    fn prune_expired_step_up_tokens<'a>(
+        &'a self,
+        now: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>>;
+}
+
+/// Object-safe adapter over the RPITIT [`DpopNonceStore`] trait (mirrors
+/// [`DynSessionStore`]).
+pub trait DynDpopNonceStore: Send + Sync + 'static {
+    /// Boxed `record_nonce`.
+    fn record_nonce<'a>(
+        &'a self,
+        device_id: &'a DeviceId,
+        nonce: &'a str,
+        now: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+    /// Boxed `has_nonce`.
+    fn has_nonce<'a>(
+        &'a self,
+        device_id: &'a DeviceId,
+        nonce: &'a str,
+        now: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>>;
+    /// Boxed `prune_expired_nonces`.
+    fn prune_expired_nonces<'a>(
+        &'a self,
+        now: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>>;
+}
+
+impl<T: TotpStore + 'static> DynTotpStore for T {
+    fn enroll<'a>(
+        &'a self,
+        account_id: AccountId,
+        seed: &'a TotpSeed,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TotpEnrollment>> + Send + 'a>>
+    {
+        Box::pin(TotpStore::enroll(self, account_id, seed))
+    }
+    fn get_enrollment<'a>(
+        &'a self,
+        account_id: AccountId,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TotpEnrollment>> + Send + 'a>>
+    {
+        Box::pin(TotpStore::get_enrollment(self, account_id))
+    }
+    fn compare_and_advance_step<'a>(
+        &'a self,
+        account_id: AccountId,
+        seed: &'a TotpSeed,
+        code: &'a str,
+        time_seconds: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TotpStepAdvance>> + Send + 'a>>
+    {
+        Box::pin(TotpStore::compare_and_advance_step(
+            self,
+            account_id,
+            seed,
+            code,
+            time_seconds,
+        ))
+    }
+    fn mint_step_up_token<'a>(
+        &'a self,
+        account_id: AccountId,
+        token_hash: &'a StepUpTokenHash,
+        ttl_seconds: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<StepUpTokenRecord>> + Send + 'a>>
+    {
+        Box::pin(TotpStore::mint_step_up_token(
+            self,
+            account_id,
+            token_hash,
+            ttl_seconds,
+        ))
+    }
+    fn consume_step_up_token<'a>(
+        &'a self,
+        account_id: AccountId,
+        token_hash: &'a StepUpTokenHash,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<StepUpTokenRecord>> + Send + 'a>>
+    {
+        Box::pin(TotpStore::consume_step_up_token(
+            self, account_id, token_hash,
+        ))
+    }
+    fn prune_expired_step_up_tokens<'a>(
+        &'a self,
+        now: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
+        Box::pin(TotpStore::prune_expired_step_up_tokens(self, now))
+    }
+}
+
+impl<T: DpopNonceStore + 'static> DynDpopNonceStore for T {
+    fn record_nonce<'a>(
+        &'a self,
+        device_id: &'a DeviceId,
+        nonce: &'a str,
+        now: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(DpopNonceStore::record_nonce(self, device_id, nonce, now))
+    }
+    fn has_nonce<'a>(
+        &'a self,
+        device_id: &'a DeviceId,
+        nonce: &'a str,
+        now: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(DpopNonceStore::has_nonce(self, device_id, nonce, now))
+    }
+    fn prune_expired_nonces<'a>(
+        &'a self,
+        now: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send + 'a>> {
+        Box::pin(DpopNonceStore::prune_expired_nonces(self, now))
+    }
+}
+
 impl<T: SessionStore + 'static> DynSessionStore for T {
     fn create_session<'a>(
         &'a self,
