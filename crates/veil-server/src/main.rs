@@ -34,8 +34,8 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> veil_server::error::Result<()> {
     let config = ServerConfig::from_env()?;
     // Extract only the non-secret listen address; the config (which owns the
-    // bearer token, connection string, and signer key) is dropped immediately
-    // after the store/state are constructed so no secret value survives across
+    // bearer token and connection string) is dropped immediately after the
+    // store/state are constructed so no secret value survives across
     // `TcpListener::bind` / `axum::serve`.
     let bind_addr = config.bind_addr.clone();
     let state = if let Some(database_url) = config.database_url.as_deref() {

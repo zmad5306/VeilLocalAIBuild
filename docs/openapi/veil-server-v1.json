@@ -288,7 +288,7 @@
     "/v1/workspaces/{id}/authority": {
       "post": {
         "summary": "Persist a WorkspaceAuthorityStatement",
-        "description": "Verifies the canonical signed WorkspaceAuthorityStatement with strict Ed25519 against the server-configured authority signer public key (never a caller-supplied key), enforces strictly monotonic authority_seq and immutable genesis_wk_version, and persists the exact verified canonical bytes.",
+        "description": "Verifies the canonical signed WorkspaceAuthorityStatement with strict Ed25519 against the trusted unique workspace Owner's pinned identity root key (RSK_u) resolved from the verified DeviceRosterStatement (never a caller-supplied or process-global key), enforces strictly monotonic authority_seq and immutable genesis_wk_version, and persists the exact verified canonical bytes.",
         "operationId": "postWorkspaceAuthority",
         "parameters": [
           {
@@ -335,7 +335,7 @@
     "/v1/workspaces/{id}/wkek-commitment": {
       "post": {
         "summary": "Persist a WkekEpochCommitment",
-        "description": "Verifies the canonical signed WkekEpochCommitment with strict Ed25519 against the server-configured authority signer public key and binds it to the workspace's CURRENT WKEK epoch (stale or superseded epochs fail closed with WKEK_EPOCH_STALE).",
+        "description": "Verifies the canonical signed WkekEpochCommitment with strict Ed25519 against the unique Active Owner|Admin rotator device key (DPK_d) resolved from verified DeviceRosterStatement entries authorized by the verified WorkspaceAuthorityStatement, and binds it to the workspace's CURRENT WKEK epoch (stale or superseded epochs fail closed with WKEK_EPOCH_STALE).",
         "operationId": "postWkekEpochCommitment",
         "parameters": [
           {
@@ -1271,7 +1271,7 @@
           },
           "statement_hex": {
             "type": "string",
-            "description": "Hex-encoded canonical signed BlobFreshnessCommitment wire bytes. Strict Ed25519 verification against the server-configured authority signer public key runs before any lock; every commitment field (revision chaining, blob digests, key version, authority sequence, opaque blob id) comes exclusively from the verified signed transcript. Legacy unsigned JSON bodies are rejected with 400 INVALID_INPUT."
+            "description": "Hex-encoded canonical signed BlobFreshnessCommitment wire bytes. Strict Ed25519 verification against the write-capable writer device key (DPK_d) named by the commitment's signer coordinates (signer_user_id, signer_root_generation, signer_roster_seq, signer_device_id) runs before any lock; every commitment field (revision chaining, blob digests, key version, authority sequence, opaque blob id) comes exclusively from the verified signed transcript. Legacy unsigned JSON bodies are rejected with 400 INVALID_INPUT."
           }
         }
       },
