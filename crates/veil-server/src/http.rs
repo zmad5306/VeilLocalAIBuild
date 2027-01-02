@@ -32,12 +32,17 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use veil_core::{ResourceId, UserId, WorkspaceId};
 
+use crate::auth::{client_ip_from_extensions, Argon2idHasher, AuthConfig, AuthRateLimiter};
 use crate::config::ServerConfig;
 use crate::error::{ErrorCode, ServerError};
-use crate::store::{DynAccountIdentityStore, DynIdentityStore, KeyVaultStore};
+use crate::store::{
+    DynAccountIdentityStore, DynDpopNonceStore, DynIdentityStore, DynSessionStore, DynTotpStore,
+    KeyVaultStore,
+};
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WrappedKeyEnvelope,
+    OpaqueResource, SessionTokenHash, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation,
+    WrappedKeyEnvelope,
 };
 
 /// Hard cap on a single request body (bytes). Oversized payloads are rejected
@@ -449,6 +454,16 @@ pub struct AppState {
     /// comparison never leaks length or plaintext).
     token_digest: Arc<zeroize::Zeroizing<[u8; 32]>>,
     authority_signer_pk: Arc<zeroize::Zeroizing<[u8; 32]>>,
+    /// Auth session store (story #76).
+    session_store: Arc<dyn DynSessionStore>,
+    /// TOTP MFA store (story #76).
+    totp_store: Arc<dyn DynTotpStore>,
+    /// DPoP nonce replay store (story #76).
+    dpop_nonce_store: Arc<dyn DynDpopNonceStore>,
+    /// Auth rate limiter (bounded TTL + LRU).
+    auth_rate_limiter: Arc<AuthRateLimiter>,
+    /// Bounded-concurrency Argon2id hasher.
+    argon2_hasher: Arc<Argon2idHasher>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -485,10 +500,16 @@ impl AppState {
         store: Arc<dyn DynKeyVaultStore>,
         config: &ServerConfig,
     ) -> Result<Self, ServerError> {
-        Self::with_identity_store(
+        let (account_identity_store, session_store) = crate::in_memory_identity_session_pair();
+        let totp_store =
+            crate::InMemoryTotpStore::new_with_state(Arc::clone(account_identity_store.state()));
+        Self::with_auth_stores(
             store,
             Arc::new(crate::InMemoryIdentityStore::new()),
-            Arc::new(crate::InMemoryAccountIdentityStore::new()),
+            Arc::new(account_identity_store),
+            Arc::new(session_store),
+            Arc::new(totp_store),
+            Arc::new(crate::InMemoryDpopNonceStore::new()),
             config,
         )
     }
@@ -507,18 +528,58 @@ impl AppState {
         account_identity_store: Arc<dyn DynAccountIdentityStore>,
         config: &ServerConfig,
     ) -> Result<Self, ServerError> {
+        Self::with_auth_stores(
+            store,
+            identity_store,
+            account_identity_store,
+            Arc::new(crate::InMemorySessionStore::new()),
+            Arc::new(crate::InMemoryTotpStore::new()),
+            Arc::new(crate::InMemoryDpopNonceStore::new()),
+            config,
+        )
+    }
+
+    /// Construct the shared state with explicit auth stores (session, TOTP,
+    /// DPoP nonce), re-validating the config invariants fail-closed exactly
+    /// like [`AppState::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
+    /// empty/whitespace-only or the signer key is not a valid, non-weak
+    /// Ed25519 verifying key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_auth_stores(
+        store: Arc<dyn DynKeyVaultStore>,
+        identity_store: Arc<dyn DynIdentityStore>,
+        account_identity_store: Arc<dyn DynAccountIdentityStore>,
+        session_store: Arc<dyn DynSessionStore>,
+        totp_store: Arc<dyn DynTotpStore>,
+        dpop_nonce_store: Arc<dyn DynDpopNonceStore>,
+        config: &ServerConfig,
+    ) -> Result<Self, ServerError> {
         // Re-validate at the state seam so programmatic ServerConfig
         // construction cannot enable empty-token auth or a weak signer key.
         let bearer_token = crate::config::validate_secret(&config.bearer_token)?;
         let authority_signer_pk =
             crate::config::validate_signer_pk(&hex::encode(&config.authority_signer_pk))?;
         let token_digest = sha256_digest(&bearer_token);
+        let auth_config = AuthConfig::default();
+        let argon2_hasher = Arc::new(Argon2idHasher::new(
+            auth_config.argon2_params,
+            auth_config.max_concurrent_hashes,
+        )?);
         Ok(Self {
             store,
             identity_store,
             account_identity_store,
             token_digest: Arc::new(token_digest),
             authority_signer_pk: Arc::new(authority_signer_pk),
+            session_store,
+            totp_store,
+            dpop_nonce_store,
+            auth_rate_limiter: Arc::new(AuthRateLimiter::from_config(&auth_config)),
+            argon2_hasher,
         })
     }
 
@@ -538,6 +599,36 @@ impl AppState {
     #[must_use]
     pub fn account_identity_store(&self) -> Arc<dyn DynAccountIdentityStore> {
         Arc::clone(&self.account_identity_store)
+    }
+
+    /// The object-safe session store.
+    #[must_use]
+    pub fn session_store(&self) -> Arc<dyn DynSessionStore> {
+        Arc::clone(&self.session_store)
+    }
+
+    /// The object-safe TOTP store.
+    #[must_use]
+    pub fn totp_store(&self) -> Arc<dyn DynTotpStore> {
+        Arc::clone(&self.totp_store)
+    }
+
+    /// The object-safe DPoP nonce store.
+    #[must_use]
+    pub fn dpop_nonce_store(&self) -> Arc<dyn DynDpopNonceStore> {
+        Arc::clone(&self.dpop_nonce_store)
+    }
+
+    /// The auth rate limiter.
+    #[must_use]
+    pub fn auth_rate_limiter(&self) -> Arc<AuthRateLimiter> {
+        Arc::clone(&self.auth_rate_limiter)
+    }
+
+    /// The Argon2id hasher.
+    #[must_use]
+    pub fn argon2_hasher(&self) -> Arc<Argon2idHasher> {
+        Arc::clone(&self.argon2_hasher)
     }
 
     fn token_digest(&self) -> &[u8; 32] {
@@ -564,6 +655,8 @@ pub const fn http_status(code: ErrorCode) -> StatusCode {
         ErrorCode::NotFound => StatusCode::NOT_FOUND,
         ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
         ErrorCode::VerificationFailed => StatusCode::FORBIDDEN,
+        ErrorCode::DpopDeviceMismatch => StatusCode::FORBIDDEN,
+        ErrorCode::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
         ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -626,6 +719,20 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<(), ServerError
     Ok(())
 }
 
+/// Returns whether `path` authenticates with a per-session Bearer token
+/// (validated against `session_store` inside the handler) rather than the
+/// server-wide static Bearer token.
+fn is_session_auth_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/auth/refresh"
+            | "/v1/auth/logout"
+            | "/v1/auth/totp/enroll"
+            | "/v1/auth/totp/confirm"
+            | "/v1/auth/totp/step-up"
+    )
+}
+
 /// Router-level bearer authentication middleware: runs BEFORE any
 /// `Path`/body extractor so unauthenticated requests never reach path
 /// parsing (no Axum plaintext `PathRejection` bodies for unauthenticated
@@ -635,6 +742,14 @@ async fn require_bearer(
     request: axum::http::Request<axum::body::Body>,
     next: middleware::Next,
 ) -> Result<Response, ServerError> {
+    if is_session_auth_path(request.uri().path()) {
+        // Still reject missing, malformed, empty, or duplicate Authorization
+        // headers with 401 UNAUTHORIZED before any extractor/handler runs; the
+        // session token itself is validated against `session_store` inside the
+        // handler (and bound by `require_dpop` when `X-Veil-DPoP` is present).
+        extract_bearer_token(request.headers())?;
+        return Ok(next.run(request).await);
+    }
     authenticate(&state, request.headers())?;
     Ok(next.run(request).await)
 }
@@ -666,7 +781,7 @@ impl From<PathRejection> for ServerError {
 
 /// Read at most [`MAX_BODY_BYTES`] from the request body; oversized payloads
 /// fail closed with `400 INVALID_INPUT` (never echoed in the error body).
-async fn read_bounded_body(mut body: axum::body::Body) -> Result<Vec<u8>, ServerError> {
+pub(crate) async fn read_bounded_body(mut body: axum::body::Body) -> Result<Vec<u8>, ServerError> {
     use http_body_util::BodyExt as _;
     let mut buf = Vec::new();
     while let Some(frame) = body.frame().await {
@@ -1592,6 +1707,28 @@ async fn get_identity_roster(
 type RouteFactory = fn(AppState) -> MethodRouter<()>;
 
 const ROUTE_TABLE: &[(&str, &str, RouteFactory)] = &[
+    // ---- Story #76: Argon2id auth, mandatory TOTP MFA & DPoP device binding.
+    ("POST", "/v1/auth/register", |state: AppState| {
+        post(post_auth_register).with_state(state)
+    }),
+    ("POST", "/v1/auth/login", |state: AppState| {
+        post(post_auth_login).with_state(state)
+    }),
+    ("POST", "/v1/auth/refresh", |state: AppState| {
+        post(post_auth_refresh).with_state(state)
+    }),
+    ("POST", "/v1/auth/logout", |state: AppState| {
+        post(post_auth_logout).with_state(state)
+    }),
+    ("POST", "/v1/auth/totp/enroll", |state: AppState| {
+        post(post_auth_totp_enroll).with_state(state)
+    }),
+    ("POST", "/v1/auth/totp/confirm", |state: AppState| {
+        post(post_auth_totp_confirm).with_state(state)
+    }),
+    ("POST", "/v1/auth/totp/step-up", |state: AppState| {
+        post(post_auth_totp_step_up).with_state(state)
+    }),
     ("POST", "/v1/keys/rotate", |state: AppState| {
         post(post_keys_rotate).with_state(state)
     }),
@@ -1690,17 +1827,583 @@ pub fn mounted_routes() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Auth handlers (story #76): POST /v1/auth/*
+// ---------------------------------------------------------------------------
+
+/// Default session lifetime in seconds (24 hours) for freshly minted
+/// session tokens on `/v1/auth/login` and `/v1/auth/refresh`.
+const SESSION_TTL_SECONDS: u64 = 24 * 60 * 60;
+
+/// A fixed, non-secret dummy password used ONLY to equalize response timing on
+/// unknown handles: the decoy PHC hash runs with the SAME production
+/// m_cost/t_cost/parallelism as real hashes so latency cannot reveal account
+/// existence. It is never stored, logged, or returned.
+const DECOY_PASSWORD: &str = "veil-decoy-timing-equalizer-v1";
+
+/// Hard cap on any `/v1/auth/*` request body (8 KiB).
+const MAX_AUTH_BODY_BYTES: usize = 8 * 1024;
+
+/// Current Unix time in seconds (single clock source for auth handlers).
+fn auth_now_seconds() -> u64 {
+    crate::store::now_epoch_seconds()
+}
+
+/// Enforce the 8 KiB auth body cap BEFORE parsing (step invariant).
+pub(crate) fn check_auth_body_len(len: usize) -> crate::error::Result<()> {
+    if len > MAX_AUTH_BODY_BYTES {
+        return Err(ServerError::new(ErrorCode::InvalidInput));
+    }
+    Ok(())
+}
+
+/// Parse an auth JSON request body: must be a single JSON object.
+fn parse_auth_json(bytes: &[u8]) -> crate::error::Result<serde_json::Value> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| crate::store::invalid_input())?;
+    if !value.is_object() {
+        return Err(crate::store::invalid_input());
+    }
+    Ok(value)
+}
+
+/// Extract a required non-empty string field.
+fn auth_str_field<'a>(value: &'a serde_json::Value, key: &str) -> crate::error::Result<&'a str> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(crate::store::invalid_input)
+}
+
+/// Extract a required unsigned-integer field.
+fn auth_u64_field(value: &serde_json::Value, key: &str) -> crate::error::Result<u64> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(crate::store::invalid_input)
+}
+
+/// Extract the single `Authorization: Bearer <token>` header value.
+fn extract_bearer_token(headers: &axum::http::HeaderMap) -> crate::error::Result<&str> {
+    let values: Vec<_> = headers
+        .get_all(axum::http::header::AUTHORIZATION)
+        .into_iter()
+        .collect();
+    let [value] = values.as_slice() else {
+        return Err(crate::store::unauthorized());
+    };
+    let value = value.to_str().map_err(|_| crate::store::unauthorized())?;
+    let Some(token) = value.strip_prefix("Bearer ") else {
+        return Err(crate::store::unauthorized());
+    };
+    if token.is_empty() {
+        return Err(crate::store::unauthorized());
+    }
+    Ok(token)
+}
+
+/// POST /v1/auth/register — Argon2id password registration.
+///
+/// The duplicate-handle check and per-IP rate limit run BEFORE any Argon2id
+/// hashing (step invariant: no expensive hashing for rejected inputs).
+async fn post_auth_register(
+    State(state): State<AppState>,
+    extensions: axum::http::Extensions,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let ip = client_ip_from_extensions(&extensions);
+    match register_inner(&state, ip, body).await {
+        Ok(account) => (
+            axum::http::StatusCode::CREATED,
+            axum::Json(serde_json::json!({
+                "account_id": account.account_id.get(),
+                "handle": account.handle.as_str(),
+            })),
+        )
+            .into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn register_inner(
+    state: &AppState,
+    ip: std::net::IpAddr,
+    body: axum::body::Bytes,
+) -> crate::error::Result<crate::store::IdentityAccount> {
+    check_auth_body_len(body.len())?;
+    let value = parse_auth_json(&body)?;
+    let raw_handle = auth_str_field(&value, "handle")?;
+    let password = auth_str_field(&value, "password")?;
+
+    // Normalize the handle BEFORE any expensive work.
+    let handle = crate::store::validate_account_handle(raw_handle)?;
+
+    // Fail-closed gates BEFORE Argon2id: lockout, then duplicate handle.
+    // The locked-out branch returns 429 WITHOUT an additional failure
+    // reservation: the budget was already reserved by the request(s) that
+    // exhausted it, and re-reserving here would double-count a single
+    // request's failure budget.
+    if state.auth_rate_limiter().is_locked_out(ip, &handle) {
+        return Err(ServerError::new(ErrorCode::TooManyRequests));
+    }
+    // Duplicate-handle existence check BEFORE hashing (step invariant).
+    // The identity backends signal "no such account" with either NOT_FOUND or
+    // UNAUTHORIZED (the no-existence-oracle code); both mean the handle is
+    // free, so the registration proceeds.
+    match state
+        .account_identity_store()
+        .get_account_by_handle(&handle)
+        .await
+    {
+        Ok(_) => {
+            state.auth_rate_limiter().register_failure(ip, &handle)?;
+            return Err(crate::store::conflict());
+        }
+        Err(e) if matches!(e.code(), ErrorCode::NotFound | ErrorCode::Unauthorized) => {}
+        Err(e) => return Err(e),
+    }
+
+    let password_hash = state.argon2_hasher().hash_password(password).await?;
+    let account = state
+        .account_identity_store()
+        .register_account(&crate::store::AccountRegistration {
+            // Pass the NORMALIZED handle so the rate-limiter key and the
+            // persisted identity are provably the same value.
+            handle: handle.as_str().to_owned(),
+            password_hash,
+        })
+        .await?;
+    state.auth_rate_limiter().register_success(ip, &handle);
+    Ok(account)
+}
+
+/// POST /v1/auth/login — Argon2id password verification + session mint.
+async fn post_auth_login(
+    State(state): State<AppState>,
+    extensions: axum::http::Extensions,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let ip = client_ip_from_extensions(&extensions);
+    match login_inner(&state, ip, body).await {
+        Ok(payload) => (axum::http::StatusCode::OK, axum::Json(payload)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn login_inner(
+    state: &AppState,
+    ip: std::net::IpAddr,
+    body: axum::body::Bytes,
+) -> crate::error::Result<serde_json::Value> {
+    check_auth_body_len(body.len())?;
+    let value = parse_auth_json(&body)?;
+    let raw_handle = auth_str_field(&value, "handle")?;
+    let password = auth_str_field(&value, "password")?;
+    let handle = crate::store::validate_account_handle(raw_handle)?;
+
+    // Fail-closed gate BEFORE Argon2id: an exhausted/locked-out budget is
+    // rejected with 429 without an additional failure reservation (the budget
+    // was already reserved by the request that exhausted it).
+    if state.auth_rate_limiter().is_locked_out(ip, &handle) {
+        return Err(ServerError::new(ErrorCode::TooManyRequests));
+    }
+
+    // Resolve the account's STORED PHC hash first. The submitted RAW password
+    // is verified against it with the real Argon2id KDF — a freshly salted
+    // hash is never compared for string equality.
+    let account = match state
+        .account_identity_store()
+        .get_account_by_handle(&handle)
+        .await
+    {
+        Ok(account) => account,
+        Err(e) if matches!(e.code(), ErrorCode::NotFound | ErrorCode::Unauthorized) => {
+            // Timing equalization: unknown handles still pay the FULL
+            // production-cost Argon2id work (a decoy PHC hash with identical
+            // m_cost/t_cost/parallelism under a semaphore permit) before the
+            // not-found error is returned, so response latency is
+            // indistinguishable from a wrong-password response.
+            crate::auth::decoy_hash_verify(&state.argon2_hasher(), DECOY_PASSWORD).await?;
+            state.auth_rate_limiter().register_failure(ip, &handle)?;
+            return Err(ServerError::new(ErrorCode::NotFound));
+        }
+        Err(e) => return Err(e),
+    };
+
+    // Real Argon2id verification of the RAW submitted password against the
+    // stored PHC hash (constant-time inside the argon2 crate, bounded by the
+    // hashing semaphore). Fail closed on any error.
+    if let Err(err) = state
+        .argon2_hasher()
+        .verify_password(password, account.password_hash.as_str())
+        .await
+    {
+        if err.code() == ErrorCode::Unauthorized {
+            state.auth_rate_limiter().register_failure(ip, &handle)?;
+        }
+        return Err(err);
+    }
+
+    // Mint a fresh 32-byte session token; only its SHA-256 digest is stored.
+    let token = crate::auth::SecretBytes::generate(crate::auth::SESSION_TOKEN_BYTES)?;
+    let token_hex: String = token
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let token_hash = SessionTokenHash::new(&crate::dpop::session_token_hash_hex(&token_hex))?;
+    let now = auth_now_seconds();
+    let ttl = SESSION_TTL_SECONDS;
+    state
+        .session_store()
+        .create_session(&crate::store::SessionCreation {
+            account_id: account.account_id,
+            device_id: None,
+            token_hash,
+            expires_at: now.saturating_add(ttl),
+        })
+        .await?;
+    state.auth_rate_limiter().register_success(ip, &handle);
+    Ok(serde_json::json!({
+        "access_token": token_hex,
+        "account_id": account.account_id.get(),
+        "handle": account.handle.as_str(),
+    }))
+}
+
+/// Enforce mandatory TOTP on a session-authenticated auth route.
+///
+/// Accepts EITHER a verified current RFC 6238 code (replay-protected via the
+/// store's atomic `compare_and_advance_step`) OR a single-use step-up token
+/// consumed atomically via `TotpStore::consume_step_up_token`. A replayed or
+/// already-consumed code/token fails closed.
+async fn require_mfa(
+    state: &AppState,
+    account_id: crate::store::AccountId,
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> crate::error::Result<()> {
+    if let Some(token) = headers
+        .get(crate::dpop::STEP_UP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let token_hash =
+            crate::types::StepUpTokenHash::new(&crate::dpop::session_token_hash_hex(token))?;
+        state
+            .totp_store()
+            .consume_step_up_token(account_id, &token_hash)
+            .await?;
+        return Ok(());
+    }
+    let value = parse_auth_json(body)?;
+    let code = auth_str_field(&value, "code")?;
+    let enrollment = state.totp_store().get_enrollment(account_id).await?;
+    state
+        .totp_store()
+        .compare_and_advance_step(account_id, &enrollment.seed, code, auth_now_seconds())
+        .await?;
+    Ok(())
+}
+
+/// POST /v1/auth/refresh — rotate a session token for a live session.
+async fn post_auth_refresh(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match refresh_inner(&state, &headers, body).await {
+        Ok(payload) => (axum::http::StatusCode::OK, axum::Json(payload)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn refresh_inner(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> crate::error::Result<serde_json::Value> {
+    check_auth_body_len(body.len())?;
+    let _value = parse_auth_json(&body)?;
+    let bearer = extract_bearer_token(headers)?;
+    let old_hash = SessionTokenHash::new(&crate::dpop::session_token_hash_hex(bearer))?;
+    let session = state.session_store().get_session(&old_hash).await?;
+    // Mandatory TOTP: refresh requires a verified current TOTP code or a
+    // single-use step-up token (replay-protected atomically by the store).
+    require_mfa(state, session.account_id, headers, &body).await?;
+    state.session_store().revoke_session(&old_hash).await?;
+
+    let token = crate::auth::SecretBytes::generate(crate::auth::SESSION_TOKEN_BYTES)?;
+    let token_hex: String = token
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let token_hash = SessionTokenHash::new(&crate::dpop::session_token_hash_hex(&token_hex))?;
+    let now = auth_now_seconds();
+    state
+        .session_store()
+        .create_session(&crate::store::SessionCreation {
+            account_id: session.account_id,
+            device_id: session.device_id,
+            token_hash,
+            expires_at: now.saturating_add(SESSION_TTL_SECONDS),
+        })
+        .await?;
+    Ok(serde_json::json!({
+        "access_token": token_hex,
+        "account_id": session.account_id.get(),
+    }))
+}
+
+/// POST /v1/auth/logout — revoke the caller's session.
+async fn post_auth_logout(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match logout_inner(&state, &headers, body).await {
+        Ok(()) => axum::http::StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// POST /v1/auth/logout — revoke the caller's session.
+///
+/// Fail-closed: every failure (oversized body, malformed JSON, missing or
+/// duplicate `Authorization` header, revoked/expired/unknown session, backend
+/// outage) propagates its typed error response; 204 is emitted only on a
+/// successful revocation.
+async fn logout_inner(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> crate::error::Result<()> {
+    check_auth_body_len(body.len())?;
+    let _value = parse_auth_json(&body)?;
+    let bearer = extract_bearer_token(headers)?;
+    let token_hash = SessionTokenHash::new(&crate::dpop::session_token_hash_hex(bearer))?;
+    let session = state.session_store().get_session(&token_hash).await?;
+    // Mandatory TOTP: logout requires a verified current TOTP code or a
+    // single-use step-up token (replay-protected atomically by the store).
+    require_mfa(state, session.account_id, headers, &body).await?;
+    state.session_store().revoke_session(&token_hash).await?;
+    Ok(())
+}
+
+/// POST /v1/auth/totp/enroll — mint a TOTP seed for the caller's account.
+async fn post_auth_totp_enroll(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match totp_enroll_route(&state, &headers, body).await {
+        Ok(payload) => (axum::http::StatusCode::OK, axum::Json(payload)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn totp_enroll_route(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> crate::error::Result<serde_json::Value> {
+    check_auth_body_len(body.len())?;
+    let _value = parse_auth_json(&body)?;
+    totp_enroll_inner(state, headers, &body).await
+}
+
+async fn totp_enroll_inner(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> crate::error::Result<serde_json::Value> {
+    let bearer = extract_bearer_token(headers)?;
+    let token_hash = SessionTokenHash::new(&crate::dpop::session_token_hash_hex(bearer))?;
+    let session = state.session_store().get_session(&token_hash).await?;
+    // Mandatory TOTP: first-time enrollment (no existing confirmed seed) is
+    // bootstrapped by the session bearer token alone — requiring a prior TOTP
+    // code here would be a chicken-and-egg impossibility for un-enrolled
+    // accounts. Replacement of an already-confirmed seed still requires a
+    // verified current code or a single-use step-up token.
+    match state.totp_store().get_enrollment(session.account_id).await {
+        Ok(existing) if existing.confirmed => {
+            require_mfa(state, session.account_id, headers, body).await?;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            // Only tolerate "no enrollment yet" (NotFound); any other backend
+            // failure propagates fail-closed.
+            if error.code() != ErrorCode::NotFound {
+                return Err(error);
+            }
+        }
+    }
+    let seed = crate::auth::SecretBytes::generate(crate::types::MIN_TOTP_SEED_LEN)?;
+    let enrollment = state
+        .totp_store()
+        .enroll(
+            session.account_id,
+            &crate::types::TotpSeed::new(seed.as_bytes())?,
+        )
+        .await?;
+    // The seed is returned exactly once for authenticator-app provisioning;
+    // it is never logged.
+    let seed_b64: String = seed.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(serde_json::json!({
+        "account_id": enrollment.account_id.get(),
+        "seed": seed_b64,
+        "confirmed": enrollment.confirmed,
+    }))
+}
+
+/// POST /v1/auth/totp/confirm — verify the first TOTP code, confirming
+/// enrollment and minting a step-up token.
+async fn post_auth_totp_confirm(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match totp_confirm_route(&state, &headers, body).await {
+        Ok(payload) => (axum::http::StatusCode::OK, axum::Json(payload)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn totp_confirm_route(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> crate::error::Result<serde_json::Value> {
+    check_auth_body_len(body.len())?;
+    let value = parse_auth_json(&body)?;
+    let code = auth_str_field(&value, "code")?;
+    totp_confirm_inner(state, headers, code, &body).await
+}
+
+async fn totp_confirm_inner(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    code: &str,
+    _body: &[u8],
+) -> crate::error::Result<serde_json::Value> {
+    let bearer = extract_bearer_token(headers)?;
+    let token_hash = SessionTokenHash::new(&crate::dpop::session_token_hash_hex(bearer))?;
+    let session = state.session_store().get_session(&token_hash).await?;
+    // Mandatory TOTP: confirming an enrollment executes the atomic
+    // `compare_and_advance_step` exactly once — no additional `require_mfa`
+    // call, which would replay-reject the very same code a second time.
+    let enrollment = state
+        .totp_store()
+        .get_enrollment(session.account_id)
+        .await?;
+    let now = auth_now_seconds();
+    let advance = state
+        .totp_store()
+        .compare_and_advance_step(session.account_id, &enrollment.seed, code, now)
+        .await?;
+    Ok(serde_json::json!({
+        "account_id": advance.account_id.get(),
+        "accepted_step": advance.accepted_step,
+        "confirmed": true,
+    }))
+}
+
+/// POST /v1/auth/totp/step-up — mint a step-up token for a verified TOTP
+/// code. The TTL is hard-capped at 300s by the store contract.
+async fn post_auth_totp_step_up(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    match totp_step_up_route(&state, &headers, body).await {
+        Ok(payload) => (axum::http::StatusCode::OK, axum::Json(payload)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn totp_step_up_route(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> crate::error::Result<serde_json::Value> {
+    check_auth_body_len(body.len())?;
+    let value = parse_auth_json(&body)?;
+    let code = auth_str_field(&value, "code")?;
+    let ttl = auth_u64_field(&value, "ttl_seconds")?;
+    totp_step_up_inner(state, headers, code, ttl, &body).await
+}
+
+async fn totp_step_up_inner(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    code: &str,
+    ttl_seconds: u64,
+    _body: &[u8],
+) -> crate::error::Result<serde_json::Value> {
+    crate::store::validate_step_up_ttl(ttl_seconds)?;
+    let bearer = extract_bearer_token(headers)?;
+    let token_hash = SessionTokenHash::new(&crate::dpop::session_token_hash_hex(bearer))?;
+    let session = state.session_store().get_session(&token_hash).await?;
+    // Mandatory TOTP: step-up executes the atomic `compare_and_advance_step`
+    // exactly once — no additional `require_mfa` call, which would replay-
+    // reject the very same code a second time.
+    let enrollment = state
+        .totp_store()
+        .get_enrollment(session.account_id)
+        .await?;
+    let now = auth_now_seconds();
+    let advance = state
+        .totp_store()
+        .compare_and_advance_step(session.account_id, &enrollment.seed, code, now)
+        .await?;
+    let step_up_token = crate::auth::SecretBytes::generate(crate::auth::STEP_UP_TOKEN_BYTES)?;
+    let step_up_hex: String = step_up_token
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let step_up_hash =
+        crate::types::StepUpTokenHash::new(&crate::dpop::session_token_hash_hex(&step_up_hex))?;
+    let record = state
+        .totp_store()
+        .mint_step_up_token(session.account_id, &step_up_hash, ttl_seconds)
+        .await?;
+    Ok(serde_json::json!({
+        "account_id": advance.account_id.get(),
+        "step_up_token": step_up_hex,
+        "expires_at": record.expires_at,
+    }))
+}
+
 /// Build the Axum router from the canonical [`ROUTE_TABLE`].
 ///
 /// Bearer authentication runs as a router-level middleware layer BEFORE any
 /// `Path`/body extractor, so unauthenticated requests are rejected with a
 /// JSON `401` before path parsing can emit Axum's plaintext rejections.
+///
+/// On top of bearer authentication, every route carries the DPoP device-binding
+/// layer ([`crate::dpop::require_dpop`]): requests that present an
+/// `Authorization: Bearer` session token AND an `X-Veil-DPoP` proof header are
+/// verified strictly (duplicate-header rejection, RFC 3986 canonicalization,
+/// +/-60s clock skew, Ed25519 `verify_strict` before nonce recording, and
+/// `DPOP_DEVICE_MISMATCH` on device-bound session mismatch) and the verified
+/// [`VerifiedDevice`](crate::dpop::VerifiedDevice) is inserted into request
+/// extensions for downstream ABAC policy sites. Requests without a DPoP proof
+/// header pass through unchanged (static-bearer compatibility).
 pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new();
     for (_, path, route) in ROUTE_TABLE {
         router = router.route(path, route(state.clone()));
     }
-    router.layer(middleware::from_fn_with_state(state, require_bearer))
+    router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::dpop::require_dpop,
+        ))
+        .layer(middleware::from_fn_with_state(state, require_bearer))
 }
 
 #[cfg(test)]
@@ -1766,8 +2469,15 @@ mod tests {
     #[test]
     fn mounted_routes_match_the_documented_key_vault_surface() {
         let routes = mounted_routes();
-        assert_eq!(routes.len(), 19);
+        assert_eq!(routes.len(), 26);
         assert!(routes.contains(&("POST", "/v1/keys/rotate")));
+        assert!(routes.contains(&("POST", "/v1/auth/register")));
+        assert!(routes.contains(&("POST", "/v1/auth/login")));
+        assert!(routes.contains(&("POST", "/v1/auth/refresh")));
+        assert!(routes.contains(&("POST", "/v1/auth/logout")));
+        assert!(routes.contains(&("POST", "/v1/auth/totp/enroll")));
+        assert!(routes.contains(&("POST", "/v1/auth/totp/confirm")));
+        assert!(routes.contains(&("POST", "/v1/auth/totp/step-up")));
         assert!(routes.contains(&("POST", "/v1/identity/root")));
         assert!(routes.contains(&("POST", "/v1/identity/roster")));
         assert!(routes.contains(&("GET", "/v1/identity/roster/{user}")));
