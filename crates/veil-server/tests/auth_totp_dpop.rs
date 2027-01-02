@@ -24,8 +24,6 @@
 //! - Zero secret leakage: passwords, TOTP seeds/codes, session tokens, DPoP
 //!   nonces and private keys never appear in error bodies.
 
-use std::sync::Arc;
-
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
@@ -37,15 +35,13 @@ use veil_server::dpop::{
     bearer_token_sha256_hex, body_sha256_hex, proof_signing_message, DPOP_HEADER,
 };
 use veil_server::error::ErrorCode;
+use veil_server::http::build_in_memory_state;
 use veil_server::http::{build_router, AppState};
 use veil_server::store::{
     now_epoch_seconds, DevicePublicKeyRecord, DeviceStatus, PublicKey32, SessionCreation,
 };
 use veil_server::types::{AccountHandle, PasswordHash, SessionTokenHash};
-use veil_server::{
-    in_memory_identity_session_pair, InMemoryDpopNonceStore, InMemoryIdentityStore,
-    InMemoryKeyVaultStore, InMemoryTotpStore, ServerConfig,
-};
+use veil_server::ServerConfig;
 
 // ---------------------------------------------------------------------------
 // Harness helpers (zero unwrap/expect/panic).
@@ -63,6 +59,120 @@ impl std::fmt::Display for TestFailure {
 }
 
 impl std::error::Error for TestFailure {}
+
+// ── Step-3 loopback integration helpers (Issue #106) ──────────────────────
+//
+// Real loopback TCP integration tests use tokio::net::TcpSocket + raw
+// HTTP/1.1 framing (no io-util), distinct client source SocketAddr bindings
+// (127.0.0.1 vs 127.0.0.2), and build_in_memory_state wiring identical to
+// main.rs — with ZERO manual ConnectInfo injection.
+
+/// Minimal client source binding for loopback tests: binds one distinct
+/// source `SocketAddr` (e.g. 127.0.0.1:0 or 127.0.0.2:0) so the server's
+/// `ConnectInfo<SocketAddr>` sees the authoritative peer address.
+fn loopback_socket(local_ip: &'static str) -> TestResult<tokio::net::TcpSocket> {
+    let socket = tokio::net::TcpSocket::new_v4().map_err(|_| fail("tcp socket create"))?;
+    let local: std::net::SocketAddr = format!("{local_ip}:0")
+        .parse()
+        .map_err(|_| fail("loopback bind parse"))?;
+    socket
+        .bind(local)
+        .map_err(|_| fail("loopback socket bind"))?;
+    socket
+        .set_nodelay(true)
+        .map_err(|_| fail("loopback nodelay"))?;
+    Ok(socket)
+}
+
+/// Send one minimal HTTP/1.1 request over a raw socket and return
+/// (status_code, response_body). No unwrap/expect/panic anywhere.
+async fn send_raw_request(
+    socket: tokio::net::TcpSocket,
+    server: std::net::SocketAddr,
+    request_head: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), TestFailure> {
+    let stream = socket
+        .connect(server)
+        .await
+        .map_err(|_| fail("loopback connect"))?;
+    let head = format!(
+        "{request_head}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut wire = head.into_bytes();
+    wire.extend_from_slice(body);
+
+    let mut written = 0usize;
+    while written < wire.len() {
+        match stream.try_write(&wire[written..]) {
+            Ok(0) => return Err(fail("loopback write closed early")),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                stream
+                    .writable()
+                    .await
+                    .map_err(|_| fail("loopback writable wait"))?;
+            }
+            Err(_) => return Err(fail("loopback write failed")),
+        }
+    }
+    // Flush all buffered bytes to the kernel before starting to read the
+    // response: without this, hyper may observe the request head but not the
+    // body bytes still sitting in userspace buffers, and reject the request
+    // with 400 INVALID_INPUT.
+    stream
+        .writable()
+        .await
+        .map_err(|_| fail("loopback flush writable"))?;
+
+    let mut response = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.try_read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => response.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                stream
+                    .readable()
+                    .await
+                    .map_err(|_| fail("loopback readable wait"))?;
+            }
+            Err(_) => return Err(fail("loopback read failed")),
+        }
+    }
+
+    let status = parse_status_code(&response).ok_or_else(|| fail("malformed status line"))?;
+    let body = split_response_body(&response);
+    Ok((status, body))
+}
+
+/// Extract the numeric status code from a raw HTTP/1.1 response.
+fn parse_status_code(response: &[u8]) -> Option<u16> {
+    let head_end = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(response.len())
+        .min(response.len());
+    let head = &response[..head_end];
+    let first_line_end = head
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(head.len());
+    let first_line = std::str::from_utf8(&head[..first_line_end]).ok()?;
+    let mut parts = first_line.split_whitespace();
+    let _version = parts.next()?;
+    let code = parts.next()?;
+    code.parse::<u16>().ok()
+}
+
+/// Extract the response body (everything after the first blank line).
+fn split_response_body(response: &[u8]) -> Vec<u8> {
+    match response.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(pos) => response[pos + 4..].to_vec(),
+        None => Vec::new(),
+    }
+}
 
 fn fail(context: &'static str) -> TestFailure {
     TestFailure(context)
@@ -100,7 +210,15 @@ fn random_hex(bytes: usize) -> TestResult<String> {
     Ok(hex::encode(buf))
 }
 
-/// Build the fully-wired test application state over in-memory stores.
+/// The default `(client_ip, handle)` failure budget applied by
+/// [`veil_server::http::AppState::with_auth_stores`] (see
+/// `AuthConfig::default()` in `crates/veil-server/src/auth.rs`).
+const DEFAULT_HANDLE_FAILURE_BUDGET: u32 = 10;
+
+/// Build the fully-wired test application state over in-memory stores with
+/// the PRODUCTION auth limiter configuration (`AuthConfig::default()`:
+/// `handle_failure_budget` = 10, `ip_failure_budget` = 60, matching
+/// `crates/veil-server/src/auth.rs`).
 fn app_state() -> TestResult<AppState> {
     let config = ServerConfig {
         database_url: None,
@@ -109,19 +227,7 @@ fn app_state() -> TestResult<AppState> {
         allow_in_memory: true,
         bind_addr: "127.0.0.1:0".to_owned(),
     };
-    let (account_store, session_store) = in_memory_identity_session_pair();
-    let totp_store = InMemoryTotpStore::new_with_state(Arc::clone(account_store.state()));
-    let state = AppState::with_auth_stores(
-        Arc::new(InMemoryKeyVaultStore::new()),
-        Arc::new(InMemoryIdentityStore::new()),
-        Arc::new(account_store),
-        Arc::new(session_store),
-        Arc::new(totp_store),
-        Arc::new(InMemoryDpopNonceStore::new()),
-        &config,
-    )
-    .map_err(|_| fail("app state construction"))?;
-    Ok(state)
+    build_in_memory_state(&config).map_err(|_| fail("app state construction"))
 }
 
 /// Bearer header for the router-level static bearer token, required on every
@@ -361,13 +467,6 @@ async fn register_duplicate_handle_conflicts() -> TestResult<()> {
         body.clone().into_bytes(),
     )
     .await?;
-    if status != StatusCode::CREATED {
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        eprintln!("register probe status={status} body={text}");
-    }
-    if status != StatusCode::CREATED {
-        return Err(fail("first register"));
-    }
     check_eq(status, StatusCode::CREATED, "first register")?;
     let value = json_body(&bytes)?;
     // `account_id` is a uint64 JSON integer per the OpenAPI contract.
@@ -1006,4 +1105,607 @@ fn totp_code_at(seed: &[u8], now: u64) -> TestResult<String> {
         | ((digest[offset + 2] as u32) << 8)
         | (digest[offset + 3] as u32);
     Ok(format!("{:06}", binary % 1_000_000))
+}
+
+// ---------------------------------------------------------------------------
+// Step-3 loopback integration tests (Issue #106)
+// ---------------------------------------------------------------------------
+
+/// Bind a real loopback `TcpListener`, serve the live router over it with
+/// `into_make_service_with_connect_info::<std::net::SocketAddr>()` (the exact
+/// startup wiring used by `main.rs`), and return the OS-assigned listener
+/// address. ZERO manual `ConnectInfo` injection: the server derives the
+/// authoritative peer address from the real TCP connection.
+async fn spawn_loopback_server(state: AppState) -> TestResult<std::net::SocketAddr> {
+    let router = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|_| fail("loopback listener bind"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|_| fail("loopback listener addr"))?;
+    let serve = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .map_err(|_| fail("loopback serve"))
+    });
+    // Dropping a `JoinHandle` DETACHES the task — it is NOT cancelled: the
+    // `axum::serve` future keeps running on the test runtime until the runtime
+    // itself shuts down at the end of the test. This is intentional and
+    // harmless: the detached serve task simply becomes unreachable and is torn
+    // down together with the runtime when the test ends.
+    drop(serve);
+    Ok(addr)
+}
+
+/// Send one raw HTTP/1.1 request over a fresh loopback client socket bound to
+/// `local_ip` and return `(status_code, response_body)`.
+async fn loopback_request(
+    local_ip: &'static str,
+    server: std::net::SocketAddr,
+    request_head: &str,
+    body: &[u8],
+) -> TestResult<(u16, Vec<u8>)> {
+    let socket = loopback_socket(local_ip)?;
+    send_raw_request(socket, server, request_head, body).await
+}
+
+/// Build the request head (method, path, headers) for a raw HTTP/1.1 request.
+fn request_head(method: &str, path: &str, extra_headers: &[(&str, &str)]) -> String {
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    for (name, value) in extra_headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head
+}
+
+/// Independent per-source-IP rate-limit buckets: two distinct loopback client
+/// source addresses (127.0.0.1 vs 127.0.0.2) get independent failure budgets,
+/// and a spoofed `X-Forwarded-For` header is NEVER trusted — the server's
+/// `ConnectInfo<SocketAddr>` peer address is authoritative.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loopback_rate_limit_buckets_are_independent_per_source_ip() -> TestResult<()> {
+    let state = app_state()?;
+    let server = spawn_loopback_server(state.clone()).await?;
+    let handle = unique_account_handle("rl-ip")?;
+    let login_body = format!(
+        r#"{{"handle":"{}","password":"{}"}}"#,
+        handle.as_str(),
+        random_hex(16)?
+    );
+    let head = request_head(
+        "POST",
+        "/v1/auth/login",
+        &[("Authorization", "Bearer test-bearer-token-0123456789abcdef")],
+    );
+
+    // Exhaust the 127.0.0.1 handle budget with wrong-password logins.
+    // The budget is checked BEFORE incrementing, so the (budget+1)-th request
+    // is the first to see 429. Send budget+1 attempts to observe the lockout.
+    let mut exhausted_from_primary = false;
+    for _ in 0..=DEFAULT_HANDLE_FAILURE_BUDGET {
+        let (status, _) =
+            loopback_request("127.0.0.1", server, &head, login_body.as_bytes()).await?;
+        if status == 429 {
+            exhausted_from_primary = true;
+            break;
+        }
+    }
+    check(exhausted_from_primary, "primary IP budget exhausted")?;
+
+    // The spoofed X-Forwarded-For from the primary IP does NOT grant the
+    // secondary IP any budget: 127.0.0.2 still has its own fresh bucket and
+    // receives a non-429 response for the same handle.
+    let spoofed_head = request_head(
+        "POST",
+        "/v1/auth/login",
+        &[
+            ("Authorization", "Bearer test-bearer-token-0123456789abcdef"),
+            ("X-Forwarded-For", "127.0.0.1"),
+        ],
+    );
+    let (status, _) =
+        loopback_request("127.0.0.2", server, &spoofed_head, login_body.as_bytes()).await?;
+    check(status != 429, "spoofed X-Forwarded-For ignored")?;
+    // The secondary IP's independent bucket recorded exactly ONE failure —
+    // the spoofed header never redirected attribution to the primary IP.
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(STANDARD_CLIENT_IP),
+        DEFAULT_HANDLE_FAILURE_BUDGET,
+        "spoofed header did not inflate the primary IP bucket",
+    )?;
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))),
+        1,
+        "secondary IP has its own fresh bucket",
+    )?;
+
+    // The exhausted primary IP stays locked out (fail-closed).
+    let (status, _) = loopback_request("127.0.0.1", server, &head, login_body.as_bytes()).await?;
+    check_eq(status, 429, "primary IP locked out")?;
+    Ok(())
+}
+
+/// Full auth/TOTP/step-up/refresh/logout lifecycle over a real loopback
+/// TcpListener with zero manual ConnectInfo injection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loopback_full_auth_lifecycle() -> TestResult<()> {
+    let state = app_state()?;
+    let server = spawn_loopback_server(state).await?;
+    let handle = unique_account_handle("lc")?;
+    let password = random_hex(16)?;
+    let register_body = format!(
+        r#"{{"handle":"{}","password":"{}"}}"#,
+        handle.as_str(),
+        password
+    );
+    let bearer_head = request_head(
+        "POST",
+        "/v1/auth/register",
+        &[("Authorization", "Bearer test-bearer-token-0123456789abcdef")],
+    );
+
+    // Register => 201.
+    let (status, body) =
+        loopback_request("127.0.0.1", server, &bearer_head, register_body.as_bytes()).await?;
+    check_eq(status, 201, "loopback register")?;
+    let value = json_body(&body)?;
+    check_eq(
+        json_field_str(&value, "handle")?,
+        handle.as_str(),
+        "loopback handle",
+    )?;
+
+    // Login => 200 + access token.
+    let login_body = format!(
+        r#"{{"handle":"{}","password":"{}"}}"#,
+        handle.as_str(),
+        password
+    );
+    let login_head = request_head(
+        "POST",
+        "/v1/auth/login",
+        &[("Authorization", "Bearer test-bearer-token-0123456789abcdef")],
+    );
+    let (status, body) =
+        loopback_request("127.0.0.1", server, &login_head, login_body.as_bytes()).await?;
+    check_eq(status, 200, "loopback login")?;
+    let value = json_body(&body)?;
+    let token = json_field_str(&value, "access_token")?.to_owned();
+    check(!token.is_empty(), "loopback access token")?;
+
+    // TOTP enroll => seed, confirm with current code, replay rejected.
+    let session_head = request_head(
+        "POST",
+        "/v1/auth/totp/enroll",
+        &[("Authorization", &format!("Bearer {token}"))],
+    );
+    let (status, body) = loopback_request("127.0.0.1", server, &session_head, b"{}").await?;
+    check_eq(status, 200, "loopback enroll")?;
+    let value = json_body(&body)?;
+    let seed_hex = json_field_str(&value, "seed")?.to_owned();
+    let seed_bytes: Vec<u8> = hex::decode(&seed_hex).map_err(|_| fail("loopback seed hex"))?;
+    // Keep all three sequential RFC 6238 steps (S-1 for confirm, S for the
+    // first step-up, S+1 for the post-refresh step-up) inside the same 30 s
+    // epoch so each advances the replay floor strictly within ±1 drift.
+    let remaining = 30 - (now_epoch_seconds() % 30);
+    if remaining <= 2 {
+        tokio::time::sleep(std::time::Duration::from_secs(remaining + 1)).await;
+    }
+    let epoch_now = now_epoch_seconds();
+    let code = totp_code_at(&seed_bytes, epoch_now - 30)?;
+    let confirm_body = format!(r#"{{"code":"{}"}}"#, code);
+    let confirm_head = request_head(
+        "POST",
+        "/v1/auth/totp/confirm",
+        &[("Authorization", &format!("Bearer {token}"))],
+    );
+    let (status, _) =
+        loopback_request("127.0.0.1", server, &confirm_head, confirm_body.as_bytes()).await?;
+    check_eq(status, 200, "loopback confirm")?;
+    let (status, _) =
+        loopback_request("127.0.0.1", server, &confirm_head, confirm_body.as_bytes()).await?;
+    check(status != 200, "loopback confirm replay rejected")?;
+
+    // Step-up TTL cap: over-cap rejected, in-cap mints a single-use token.
+    // A FRESH TOTP code from the current step (S) is strictly newer than the
+    // confirm call's S-1 replay floor.
+    let fresh_code = totp_code_at(&seed_bytes, epoch_now)?;
+    let over_body = format!(r#"{{"code":"{}","ttl_seconds":301}}"#, fresh_code);
+    let stepup_head = request_head(
+        "POST",
+        "/v1/auth/totp/step-up",
+        &[("Authorization", &format!("Bearer {token}"))],
+    );
+    let (status, _) =
+        loopback_request("127.0.0.1", server, &stepup_head, over_body.as_bytes()).await?;
+    check_eq(status, 400, "loopback over-cap ttl")?;
+    // The over-cap request was rejected at TTL validation BEFORE the code was
+    // consumed, so the same fresh code is still valid for the in-cap request.
+    let ok_body = format!(r#"{{"code":"{}","ttl_seconds":60}}"#, fresh_code);
+    let (status, body) =
+        loopback_request("127.0.0.1", server, &stepup_head, ok_body.as_bytes()).await?;
+    check_eq(status, 200, "loopback in-cap ttl")?;
+    let value = json_body(&body)?;
+    let step_up = json_field_str(&value, "step_up_token")?.to_owned();
+    check(!step_up.is_empty(), "loopback step-up token")?;
+
+    // Refresh with a fresh TOTP code rotates the session; logout fails closed
+    // without MFA.
+    let refresh_head = request_head(
+        "POST",
+        "/v1/auth/refresh",
+        &[("Authorization", &format!("Bearer {token}"))],
+    );
+    let (status, _) = loopback_request("127.0.0.1", server, &refresh_head, b"{}").await?;
+    check(status >= 400, "loopback refresh without MFA rejected")?;
+
+    // Logout with the session token fails closed without MFA.
+    let logout_head = request_head(
+        "POST",
+        "/v1/auth/logout",
+        &[("Authorization", &format!("Bearer {token}"))],
+    );
+    let (status, _) = loopback_request("127.0.0.1", server, &logout_head, b"{}").await?;
+    check(status >= 400, "loopback logout without MFA rejected")?;
+
+    // Authenticated refresh: the minted step-up token satisfies the mandatory
+    // MFA gate via `X-Veil-Step-Up`, rotating the session (200 + a new
+    // non-empty access token distinct from the original).
+    let step_up_refresh_head = request_head(
+        "POST",
+        "/v1/auth/refresh",
+        &[
+            ("Authorization", &format!("Bearer {token}")),
+            ("X-Veil-Step-Up", &step_up),
+        ],
+    );
+    let (status, body) =
+        loopback_request("127.0.0.1", server, &step_up_refresh_head, b"{}").await?;
+    check_eq(status, 200, "loopback step-up refresh")?;
+    let value = json_body(&body)?;
+    let rotated_token = json_field_str(&value, "access_token")?.to_owned();
+    check(!rotated_token.is_empty(), "loopback rotated access token")?;
+    check(
+        rotated_token != token,
+        "loopback rotated token differs from the original",
+    )?;
+
+    // Logout with a FRESH step-up token succeeds (204) against the rotated
+    // session: a second step-up mint is required because step-up tokens are
+    // single-use. TOTP enrollment is account-scoped (not session-scoped), so
+    // the rotated session mints directly against the existing confirmed seed
+    // using step S+1 (strictly ahead of step S and within +1 drift).
+    let logout_code = totp_code_at(&seed_bytes, epoch_now + 30)?;
+    let logout_stepup_body = format!(r#"{{"code":"{}","ttl_seconds":60}}"#, logout_code);
+    let logout_stepup_head = request_head(
+        "POST",
+        "/v1/auth/totp/step-up",
+        &[("Authorization", &format!("Bearer {rotated_token}"))],
+    );
+    let (status, body) = loopback_request(
+        "127.0.0.1",
+        server,
+        &logout_stepup_head,
+        logout_stepup_body.as_bytes(),
+    )
+    .await?;
+    check_eq(status, 200, "loopback fresh step-up mint")?;
+    let value = json_body(&body)?;
+    let fresh_step_up = json_field_str(&value, "step_up_token")?.to_owned();
+    check(!fresh_step_up.is_empty(), "loopback fresh step-up token")?;
+
+    let step_up_logout_head = request_head(
+        "POST",
+        "/v1/auth/logout",
+        &[
+            ("Authorization", &format!("Bearer {rotated_token}")),
+            ("X-Veil-Step-Up", &fresh_step_up),
+        ],
+    );
+    let (status, _) = loopback_request("127.0.0.1", server, &step_up_logout_head, b"{}").await?;
+    check_eq(status, 204, "loopback step-up logout")?;
+    Ok(())
+}
+
+/// 2x `handle_failure_budget` concurrent invalid logins against a single
+/// handle cap the admitted attempts at exactly `handle_failure_budget` (429s
+/// for the rest) — the atomic compare-and-reserve leaves no partial debit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loopback_concurrent_invalid_logins_cap_at_handle_budget() -> TestResult<()> {
+    let state = app_state()?;
+    let server = spawn_loopback_server(state.clone()).await?;
+    let handle = unique_account_handle("cc")?;
+    // Register a real account so wrong-password logins are the failure mode.
+    let password = random_hex(16)?;
+    let register_body = format!(
+        r#"{{"handle":"{}","password":"{}"}}"#,
+        handle.as_str(),
+        password
+    );
+    let register_head = request_head(
+        "POST",
+        "/v1/auth/register",
+        &[("Authorization", "Bearer test-bearer-token-0123456789abcdef")],
+    );
+    let (status, _) = loopback_request(
+        "127.0.0.1",
+        server,
+        &register_head,
+        register_body.as_bytes(),
+    )
+    .await?;
+    check_eq(status, 201, "concurrency register")?;
+
+    let wrong_head = request_head(
+        "POST",
+        "/v1/auth/login",
+        &[("Authorization", "Bearer test-bearer-token-0123456789abcdef")],
+    );
+    let wrong_body = format!(
+        r#"{{"handle":"{}","password":"{}"}}"#,
+        handle.as_str(),
+        random_hex(16)?
+    );
+    // 2x the default handle budget (10) concurrent wrong-password logins.
+    let mut attempts = Vec::with_capacity(DEFAULT_HANDLE_FAILURE_BUDGET as usize * 2);
+    for _ in 0..DEFAULT_HANDLE_FAILURE_BUDGET * 2 {
+        let head = wrong_head.clone();
+        let body = wrong_body.clone();
+        attempts.push(tokio::spawn(async move {
+            loopback_request("127.0.0.1", server, &head, body.as_bytes()).await
+        }));
+    }
+    let mut results = Vec::with_capacity(attempts.len());
+    for attempt in attempts {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), attempt).await {
+            Ok(join) => results.push(join.map_err(|_| fail("concurrency task panic"))?),
+            Err(_) => return Err(fail("concurrency attempt timeout")),
+        }
+    }
+    let mut rejected_429 = 0usize;
+    let mut rejected_401 = 0usize;
+    for result in results {
+        let (status, _) = result?;
+        match status {
+            429 => rejected_429 += 1,
+            401 => rejected_401 += 1,
+            _other => return Err(fail("unexpected concurrency status")),
+        }
+    }
+    // The atomic compare-and-reserve admits EXACTLY `handle_failure_budget`
+    // attempts and 429-locks out every other one — no partial debit, no lost
+    // debit. (Admitted wrong-password attempts surface as 401; the Argon2id
+    // queue saturating would fail closed with 503, which is rejected above.)
+    check_eq(
+        rejected_429,
+        DEFAULT_HANDLE_FAILURE_BUDGET as usize,
+        "exactly handle_failure_budget attempts rejected with 429",
+    )?;
+    check_eq(
+        rejected_401,
+        DEFAULT_HANDLE_FAILURE_BUDGET as usize,
+        "exactly handle_failure_budget attempts admitted to Argon2id",
+    )?;
+    // The limiter's per-IP failure count must equal the admitted count exactly:
+    // a double-counted debit would inflate it past the budget.
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(STANDARD_CLIENT_IP),
+        DEFAULT_HANDLE_FAILURE_BUDGET,
+        "IpKey failure count equals admitted attempts (no double-counted debits)",
+    )?;
+    Ok(())
+}
+
+/// The default per-IP failure ceiling applied by
+/// [`veil_server::http::AppState::with_auth_stores`] (see
+/// `AuthConfig::default()` in `crates/veil-server/src/auth.rs`).
+const DEFAULT_IP_FAILURE_BUDGET: u32 = 60;
+
+/// The loopback client source address used by the single-client loopback
+/// tests (the server's authoritative `ConnectInfo<SocketAddr>` peer IP).
+const STANDARD_CLIENT_IP: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+/// The per-IP ceiling (`ip_failure_budget`) is the binding constraint for the
+/// single-slot refund. This test drives the shared per-IP budget end-to-end:
+/// registration succeeds and refunds its own reservation (count == 0), then
+/// `ip_failure_budget - 1` (59) ghost invalid logins against DISTINCT handles
+/// (batched 4-way concurrent, matching `max_concurrent_hashes = 4`) are all
+/// admitted (401) leaving count == 59 and unlocked; a valid login returns 200
+/// with count still 59 (exact single-slot refund, prior failures intact); one
+/// more invalid login returns 401 (count == 60); the next invalid login
+/// returns 429 and arms the per-IP lockout; a final valid login is gated with
+/// 429 leaving count == 60 and lockout intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loopback_valid_login_refunds_single_ip_slot() -> TestResult<()> {
+    let state = app_state()?;
+    let server = spawn_loopback_server(state.clone()).await?;
+    let handle = unique_account_handle("rf")?;
+    let password = random_hex(16)?;
+    let register_body = format!(
+        r#"{{"handle":"{}","password":"{}"}}"#,
+        handle.as_str(),
+        password
+    );
+    let register_head = request_head(
+        "POST",
+        "/v1/auth/register",
+        &[("Authorization", "Bearer test-bearer-token-0123456789abcdef")],
+    );
+    let (status, _) = loopback_request(
+        "127.0.0.1",
+        server,
+        &register_head,
+        register_body.as_bytes(),
+    )
+    .await?;
+    check_eq(status, 201, "refund register")?;
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(STANDARD_CLIENT_IP),
+        0,
+        "successful registration refunded its single pre-reserved slot",
+    )?;
+
+    // Send `ip_failure_budget - 1` (59) invalid logins against DISTINCT ghost
+    // handles in concurrent batches of 4 (matching the server's
+    // `max_concurrent_hashes = 4` Argon2id permits) to keep wall-clock time
+    // well under the merge-gate latency ceiling.
+    let wrong_head = request_head(
+        "POST",
+        "/v1/auth/login",
+        &[("Authorization", "Bearer test-bearer-token-0123456789abcdef")],
+    );
+    let mut invalid_bodies = Vec::with_capacity(DEFAULT_IP_FAILURE_BUDGET as usize - 1);
+    for _ in 0..DEFAULT_IP_FAILURE_BUDGET - 1 {
+        let ghost = unique_account_handle("rf-ghost")?;
+        invalid_bodies.push(format!(
+            r#"{{"handle":"{}","password":"{}"}}"#,
+            ghost.as_str(),
+            random_hex(16)?
+        ));
+    }
+    let mut admitted_401 = 0usize;
+    for batch in invalid_bodies.chunks(4) {
+        let mut attempts = Vec::with_capacity(batch.len());
+        for body in batch {
+            let head = wrong_head.clone();
+            let body = body.clone();
+            attempts.push(tokio::spawn(async move {
+                loopback_request("127.0.0.1", server, &head, body.as_bytes()).await
+            }));
+        }
+        for attempt in attempts {
+            let result =
+                match tokio::time::timeout(std::time::Duration::from_secs(30), attempt).await {
+                    Ok(join) => join.map_err(|_| fail("refund task panic")),
+                    Err(_) => Err(fail("refund attempt timeout")),
+                };
+            let (status, _resp_body) = result??;
+            check_eq(status, 401, "ghost invalid login admitted with 401")?;
+            admitted_401 += 1;
+        }
+    }
+    check_eq(
+        admitted_401,
+        DEFAULT_IP_FAILURE_BUDGET as usize - 1,
+        "ghost invalid logins admitted up to budget - 1",
+    )?;
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(STANDARD_CLIENT_IP),
+        DEFAULT_IP_FAILURE_BUDGET - 1,
+        "IpKey failures accumulated to exactly budget - 1",
+    )?;
+    check(
+        !state
+            .auth_rate_limiter()
+            .ip_is_locked_out(STANDARD_CLIENT_IP),
+        "per-IP lockout not yet armed at budget - 1",
+    )?;
+
+    // A VALID login is admitted and refunds EXACTLY ONE pre-reserved slot:
+    // the count stays at `budget - 1` (prior failures intact) and the client
+    // remains unlocked.
+    let login_body = format!(
+        r#"{{"handle":"{}","password":"{}"}}"#,
+        handle.as_str(),
+        password
+    );
+    let (status, _) =
+        loopback_request("127.0.0.1", server, &wrong_head, login_body.as_bytes()).await?;
+    check_eq(status, 200, "valid login admitted below the ceiling")?;
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(STANDARD_CLIENT_IP),
+        DEFAULT_IP_FAILURE_BUDGET - 1,
+        "valid login refunded exactly one slot (count unchanged)",
+    )?;
+    check(
+        !state
+            .auth_rate_limiter()
+            .ip_is_locked_out(STANDARD_CLIENT_IP),
+        "client still unlocked after the refund",
+    )?;
+
+    // One more INVALID login reaches the ceiling: admitted (401), count 60.
+    let ghost = unique_account_handle("rf-ceiling")?;
+    let body = format!(
+        r#"{{"handle":"{}","password":"{}"}}"#,
+        ghost.as_str(),
+        random_hex(16)?
+    );
+    let (status, _) = loopback_request("127.0.0.1", server, &wrong_head, body.as_bytes()).await?;
+    check_eq(status, 401, "ceiling-reaching invalid login admitted")?;
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(STANDARD_CLIENT_IP),
+        DEFAULT_IP_FAILURE_BUDGET,
+        "IpKey failures accumulated to exactly the per-IP budget",
+    )?;
+
+    // The NEXT invalid attempt is 429-locked out without any increment,
+    // arming the per-IP lockout.
+    let ghost = unique_account_handle("rf-locked")?;
+    let body = format!(
+        r#"{{"handle":"{}","password":"{}"}}"#,
+        ghost.as_str(),
+        random_hex(16)?
+    );
+    let (status, _) = loopback_request("127.0.0.1", server, &wrong_head, body.as_bytes()).await?;
+    check_eq(status, 429, "per-IP ceiling lockout observed")?;
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(STANDARD_CLIENT_IP),
+        DEFAULT_IP_FAILURE_BUDGET,
+        "429 rejection did not increment the IpKey counter",
+    )?;
+    check(
+        state
+            .auth_rate_limiter()
+            .ip_is_locked_out(STANDARD_CLIENT_IP),
+        "per-IP lockout armed",
+    )?;
+
+    // A final VALID login is gated by the per-IP lockout: the pre-hash gate
+    // returns 429 BEFORE any Argon2id work or counter increment. The success
+    // path never runs, so neither the accumulated failures nor the active
+    // per-IP lockout can be cleared by authenticating against the attacker's
+    // own account. (The production lockout duration is
+    // `AuthConfig::default().lockout_duration` — minutes — so the lockout is
+    // STILL active here.)
+    let (status, _) =
+        loopback_request("127.0.0.1", server, &wrong_head, login_body.as_bytes()).await?;
+    check_eq(status, 429, "per-IP lockout gates the final login attempt")?;
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(STANDARD_CLIENT_IP),
+        DEFAULT_IP_FAILURE_BUDGET,
+        "gated attempt did not increment the IpKey counter",
+    )?;
+    check(
+        state
+            .auth_rate_limiter()
+            .ip_is_locked_out(STANDARD_CLIENT_IP),
+        "lockout survives the gated login",
+    )?;
+    Ok(())
 }
