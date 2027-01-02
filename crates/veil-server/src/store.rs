@@ -1043,6 +1043,11 @@ pub fn validate_roster_binding(
     if statement.roster_seq < 1 {
         return Err(invalid_input());
     }
+    // Root generation floor: generation 0 is reserved for "unpinned"; a
+    // signed roster must bind to a real root chain (generation >= 1).
+    if statement.root_generation < 1 {
+        return Err(invalid_input());
+    }
     if statement.user_id.as_str() != handle.as_str() {
         return Err(invalid_input());
     }

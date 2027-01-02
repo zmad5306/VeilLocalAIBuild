@@ -78,7 +78,8 @@ impl SandboxPostureManager {
 
     /// The executor the posture manager would consult for this policy's
     /// backend: the injected executor when one is installed (test builds),
-    /// otherwise the internal `NoNativeBackend` / `OsPipeSandboxExecutor`.
+    /// otherwise the internal `NoNativeBackend` / `SeatbeltSandboxExecutor`
+    /// (macOS) / `OsPipeSandboxExecutor`.
     fn executor_for(&self, backend: BackendKind) -> Box<dyn SandboxExecutor> {
         #[cfg(any(test, feature = "__test-injection"))]
         {
@@ -87,16 +88,31 @@ impl SandboxPostureManager {
             }
         }
         match backend {
-            #[cfg(target_os = "windows")]
             BackendKind::Native => {
-                if self.native_available {
-                    Box::new(crate::windows::AppContainerSandboxExecutor::new())
-                } else {
+                #[cfg(target_os = "macos")]
+                {
+                    if self.native_available {
+                        Box::new(crate::macos::SeatbeltSandboxExecutor::new())
+                    } else {
+                        Box::new(NoNativeBackend)
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    if self.native_available {
+                        Box::new(crate::windows::AppContainerSandboxExecutor::new())
+                    } else {
+                        Box::new(NoNativeBackend)
+                    }
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    // The Linux native backend lands in a sibling story;
+                    // until it lands, Strict + Native fails closed rather
+                    // than silently downgrading.
                     Box::new(NoNativeBackend)
                 }
             }
-            #[cfg(not(target_os = "windows"))]
-            BackendKind::Native => Box::new(NoNativeBackend),
             BackendKind::OsPipe => Box::new(OsPipeSandboxExecutor::new()),
         }
     }
@@ -125,20 +141,12 @@ impl SandboxPostureManager {
                 if !self.native_available {
                     return Err(SandboxError::NativeBackendUnavailable);
                 }
-                if policy.backend() == BackendKind::Native {
-                    #[cfg(target_os = "windows")]
-                    {
-                        let worker = self.executor_for(policy.backend()).spawn(policy)?;
-                        return Ok(WorkerSession::new(worker, policy));
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        // The Linux/macOS native backends land in sibling
-                        // stories; until they land, Strict + Native fails
-                        // closed rather than silently downgrading.
-                        return Err(SandboxError::NativeBackendUnavailable);
-                    }
-                }
+                // Single fail-closed spawn path: `executor_for` already
+                // selects the real Seatbelt executor on macOS and the real
+                // AppContainer executor on Windows for `BackendKind::Native`
+                // (and the always-failing `NoNativeBackend` elsewhere), so a
+                // failing native backend propagates its typed error — zero
+                // silent downgrade.
                 let worker = self.executor_for(policy.backend()).spawn(policy)?;
                 Ok(WorkerSession::new(worker, policy))
             }
@@ -193,9 +201,13 @@ impl SandboxExecutor for SharedExecutor {
 }
 
 /// Placeholder executor used when a `PlatformAdaptive` policy requests the
-/// native backend but no native backend exists yet (sibling stories). Its
+/// native backend but the host reports no native backend available (or the
+/// platform has no native backend implemented yet, e.g. Linux today). Its
 /// `spawn` always fails, which the posture manager treats as the
 /// pre-submission startup failure that licenses the pipe fallback.
+/// macOS and Windows builds route the native backend through the real
+/// Seatbelt / AppContainer executors instead; this placeholder is only
+/// consulted when `native_available` is false.
 #[derive(Debug, Clone, Copy)]
 struct NoNativeBackend;
 

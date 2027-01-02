@@ -24,12 +24,12 @@ use zeroize::Zeroizing;
 use crate::error::{ErrorCode, Result, ServerError};
 use crate::store::{
     check_authority_transition, check_blob_commitment, check_roster_monotonic,
-    check_roster_transition, epoch_is_stale, gate_workspace_epoch, now_epoch_seconds, unauthorized,
-    validate_device_key, validate_root_pk, validate_roster_binding, validate_session_creation,
-    verify_authority_statement_input, verify_blob_freshness_input, verify_device_roster_input,
-    verify_roster_submission, AccountId, AccountIdentityStore, AccountRegistration,
-    DevicePublicKeyRecord, DeviceStatus, IdentityAccount, KeyVaultStore, PublicKey32,
-    RosterSubmission, SessionCreation, SessionId, SessionRecord, SessionStore,
+    check_roster_transition, conflict, epoch_is_stale, gate_workspace_epoch, now_epoch_seconds,
+    unauthorized, validate_device_key, validate_root_pk, validate_roster_binding,
+    validate_session_creation, verify_authority_statement_input, verify_blob_freshness_input,
+    verify_device_roster_input, verify_roster_submission, AccountId, AccountIdentityStore,
+    AccountRegistration, DevicePublicKeyRecord, DeviceStatus, IdentityAccount, KeyVaultStore,
+    PublicKey32, RosterSubmission, SessionCreation, SessionId, SessionRecord, SessionStore,
 };
 use crate::types::{
     AccountHandle, AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
@@ -1319,18 +1319,26 @@ impl AccountIdentityStore for PostgresAccountIdentityStore {
         }
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
         // L1: lock the owning account row FOR UPDATE (strict ascending order).
-        let locked: Option<(Option<Vec<u8>>,)> =
-            sqlx::query_as("SELECT root_public_key FROM accounts WHERE id = $1 FOR UPDATE")
-                .bind(i64_try(account_id.get())?)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx)?;
-        let (locked_pk_bytes,) = locked.ok_or_else(unauthorized)?;
+        let locked: Option<(Option<Vec<u8>>, i64)> = sqlx::query_as(
+            "SELECT root_public_key, root_generation FROM accounts WHERE id = $1 FOR UPDATE",
+        )
+        .bind(i64_try(account_id.get())?)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let (locked_pk_bytes, locked_generation) = locked.ok_or_else(unauthorized)?;
         if let Some(bytes) = locked_pk_bytes {
             let existing_pk = to_sha256(bytes)?;
             if existing_pk != submission.expected_signer_pk {
                 return Err(crate::store::verification_failed());
             }
+        }
+        // L1 ratchet: a signed roster may never regress the stored account
+        // root_generation (identical fail-closed rule to the in-memory
+        // backend).
+        let stored_generation = u64_try(locked_generation)?;
+        if statement.root_generation < stored_generation {
+            return Err(conflict());
         }
         // L2: monotonic roster_seq ratchet, enforced inside the critical
         // section against the LIVE stored row (identical rule to the
@@ -1348,7 +1356,9 @@ impl AccountIdentityStore for PostgresAccountIdentityStore {
             statement.roster_seq,
         )?;
         // L1 write: pin the root public key on first roster and advance the
-        // root generation ratchet (we already hold the L1 row lock).
+        // root generation ratchet (we already hold the L1 row lock; the
+        // regression check above guarantees `statement.root_generation >=
+        // stored_generation`, so this write is monotonic).
         sqlx::query(
             "UPDATE accounts \
              SET root_public_key = COALESCE(root_public_key, $2), \
@@ -1417,6 +1427,28 @@ impl AccountIdentityStore for PostgresAccountIdentityStore {
             .map_err(map_sqlx)?;
         if owned.is_none() {
             return Err(unauthorized());
+        }
+        // Monotonic revocation: an incoming Revoked status is rejected outright
+        // (revocation happens ONLY via `revoke_device`, which atomically
+        // cascades L3 session revocation), and a stored Revoked row can never
+        // be resurrected by an upsert — identical fail-closed rule to the
+        // in-memory backend.
+        if record.status == DeviceStatus::Revoked {
+            return Err(conflict());
+        }
+        let existing_status: Option<(String,)> = sqlx::query_as(
+            "SELECT status FROM device_public_keys WHERE account_id = $1 AND device_id = $2 \
+             FOR SHARE",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(record.device_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if let Some((status,)) = existing_status {
+            if device_status_from_db(&status)? == DeviceStatus::Revoked {
+                return Err(conflict());
+            }
         }
         // L2: enrol or refresh the device key row (upsert on the account/device
         // UNIQUE constraint).
@@ -1621,7 +1653,7 @@ impl SessionStore for PostgresSessionStore {
             .await
             .map_err(map_sqlx)?;
             match device {
-                Some((status,)) if device_status_from_db(&status)? != DeviceStatus::Revoked => {}
+                Some((status,)) if device_status_from_db(&status)? == DeviceStatus::Active => {}
                 _ => return Err(unauthorized()),
             }
         }

@@ -836,8 +836,9 @@ impl AccountIdentityStore for InMemoryAccountIdentityStore {
             state.rosters.get(&account_id).map(|r| r.roster_seq),
             statement.roster_seq,
         )?;
-        // L1 write: pin the root public key on first roster and advance the
-        // root generation ratchet.
+        // L1 write: pin the root public key on first roster and enforce the
+        // monotonic root_generation floor (a statement may never regress the
+        // stored account generation).
         if let Some(account) = state
             .accounts
             .values_mut()
@@ -848,7 +849,10 @@ impl AccountIdentityStore for InMemoryAccountIdentityStore {
                     submission.expected_signer_pk,
                 ));
             }
-            account.root_generation = account.root_generation.max(statement.root_generation);
+            if statement.root_generation < account.root_generation {
+                return Err(conflict());
+            }
+            account.root_generation = statement.root_generation;
         } else {
             return Err(unauthorized());
         }
@@ -882,6 +886,21 @@ impl AccountIdentityStore for InMemoryAccountIdentityStore {
             .any(|account| account.account_id == account_id)
         {
             return Err(unauthorized());
+        }
+        // Monotonic revocation: an incoming Revoked status is rejected outright
+        // (revocation happens ONLY via `revoke_device`, which atomically
+        // cascades L3 session revocation), and a stored Revoked row can never
+        // be resurrected by an upsert.
+        if record.status == DeviceStatus::Revoked {
+            return Err(conflict());
+        }
+        if let Some(existing) = state
+            .device_keys
+            .get(&(account_id, record.device_id.clone()))
+        {
+            if existing.status == DeviceStatus::Revoked {
+                return Err(conflict());
+            }
         }
         // `BTreeMap::insert` returns `None` when the key was NEW; refreshing an
         // existing device row is an intentional upsert (returns `Some(prev)`),
@@ -1013,13 +1032,14 @@ impl SessionStore for InMemorySessionStore {
         {
             return Err(unauthorized());
         }
-        // L2: a device-bound session requires an existing, non-revoked device.
+        // L2: a device-bound session requires an existing, ACTIVE device:
+        // PendingApproval and Revoked devices can never mint sessions.
         if let Some(device_id) = creation.device_id.as_ref() {
             match state
                 .device_keys
                 .get(&(creation.account_id, device_id.clone()))
             {
-                Some(record) if record.status != DeviceStatus::Revoked => {}
+                Some(record) if record.status == DeviceStatus::Active => {}
                 _ => return Err(unauthorized()),
             }
         }

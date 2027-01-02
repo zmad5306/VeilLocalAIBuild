@@ -713,6 +713,28 @@ async fn conf_device_bound_session_requires_active_device<
         err.code() == ErrorCode::Unauthorized,
         "unknown device must map to UNAUTHORIZED",
     )?;
+    // PendingApproval device: fail closed (only Active devices mint sessions).
+    let pending_device = device_id("bound-pending")?;
+    identity
+        .put_device_public_key(
+            account.account_id,
+            &device_record(2, &pending_device, DeviceStatus::PendingApproval)?,
+        )
+        .await?;
+    let err = session
+        .create_session(&SessionCreation {
+            account_id: account.account_id,
+            device_id: Some(pending_device.clone()),
+            token_hash: token_hash(0x77)?,
+            expires_at: now + 3600,
+        })
+        .await
+        .err()
+        .ok_or_else(|| contract_fail("pending-approval device must be rejected"))?;
+    check(
+        err.code() == ErrorCode::Unauthorized,
+        "pending-approval device must map to UNAUTHORIZED",
+    )?;
     // Enrolled device: accepted.
     identity
         .put_device_public_key(
@@ -769,6 +791,22 @@ async fn conf_roster_monotonicity<I: AccountIdentityStore, S: SessionStore>(
             expected_signer_pk: pk,
         })
     };
+    // root_generation = 0 is rejected as INVALID_INPUT (generation floor).
+    let err = identity
+        .put_device_roster(
+            account.account_id,
+            &RosterSubmission {
+                raw_bytes: signed_roster_bytes(&signing_key, &user, 0, 1, devices.clone())?,
+                expected_signer_pk: pk,
+            },
+        )
+        .await
+        .err()
+        .ok_or_else(|| contract_fail("root_generation = 0 must be rejected"))?;
+    check(
+        err.code() == ErrorCode::InvalidInput,
+        "root_generation = 0 must map to INVALID_INPUT",
+    )?;
     // roster_seq = 0 is rejected as INVALID_INPUT.
     let err = identity
         .put_device_roster(account.account_id, &submission(0)?)
@@ -805,6 +843,143 @@ async fn conf_roster_monotonicity<I: AccountIdentityStore, S: SessionStore>(
     check(
         read_back.roster_seq == 2,
         "stored roster must be the latest accepted sequence",
+    )?;
+    // A signed roster with a regressing root_generation is CONFLICT (the
+    // account generation ratchet never rolls back), even when the roster_seq
+    // advances.
+    let err = identity
+        .put_device_roster(
+            account.account_id,
+            &RosterSubmission {
+                raw_bytes: signed_roster_bytes(&signing_key, &user, 0, 3, devices.clone())?,
+                expected_signer_pk: pk,
+            },
+        )
+        .await
+        .err()
+        .ok_or_else(|| contract_fail("regressing root_generation must be rejected"))?;
+    check(
+        err.code() == ErrorCode::InvalidInput,
+        "regressing root_generation below the floor must map to INVALID_INPUT",
+    )?;
+    // root_generation = 0 is rejected as INVALID_INPUT regardless of any
+    // previously stored generation (the floor is unconditional).
+    let err = identity
+        .put_device_roster(
+            account.account_id,
+            &RosterSubmission {
+                raw_bytes: signed_roster_bytes(&signing_key, &user, 0, 4, devices.clone())?,
+                expected_signer_pk: pk,
+            },
+        )
+        .await
+        .err()
+        .ok_or_else(|| contract_fail("root_generation = 0 must always be rejected"))?;
+    check(
+        err.code() == ErrorCode::InvalidInput,
+        "root_generation = 0 must map to INVALID_INPUT even after a stored generation",
+    )?;
+    // An equal root_generation with an advancing roster_seq is accepted: the
+    // ratchet rejects only regressions, never equal-generation rotations.
+    let stored = identity
+        .put_device_roster(account.account_id, &submission(3)?)
+        .await?;
+    check(
+        stored.roster_seq == 3,
+        "equal root_generation with an advancing roster_seq must be accepted",
+    )?;
+    let read_back = identity.get_device_roster(account.account_id).await?;
+    check(
+        read_back.roster_seq == 3,
+        "stored roster must reflect the accepted equal-generation rotation",
+    )?;
+    Ok(())
+}
+
+/// Monotonic revocation: `put_device_public_key` may never transition a device
+/// to `Revoked` (revocation happens ONLY via `revoke_device`, which cascades
+/// live-session revocation) and may never resurrect an already-`Revoked` row.
+async fn conf_device_revocation_is_monotonic<I: AccountIdentityStore, S: SessionStore>(
+    pair: BackendPair<I, S>,
+) -> TestResult {
+    let BackendPair(identity, session) = pair;
+    let account = register_account(&identity, "monotonic-revocation").await?;
+    let device = device_id("monotonic")?;
+    let now = veil_server::store::now_epoch_seconds();
+    // Enrol an Active device and mint a live session bound to it.
+    identity
+        .put_device_public_key(
+            account.account_id,
+            &device_record(1, &device, DeviceStatus::Active)?,
+        )
+        .await?;
+    let created = session
+        .create_session(&SessionCreation {
+            account_id: account.account_id,
+            device_id: Some(device.clone()),
+            token_hash: token_hash(0x88)?,
+            expires_at: now + 3600,
+        })
+        .await?;
+    check(
+        created.device_id.as_ref() == Some(&device),
+        "active device must mint its session",
+    )?;
+    // Upsert with status = Revoked is rejected with CONFLICT (identical on
+    // both backends): revocation is one-way via `revoke_device` only.
+    let err = identity
+        .put_device_public_key(
+            account.account_id,
+            &device_record(1, &device, DeviceStatus::Revoked)?,
+        )
+        .await
+        .err()
+        .ok_or_else(|| contract_fail("revoked-status upsert must be rejected"))?;
+    check(
+        err.code() == ErrorCode::Conflict,
+        "revoked-status upsert must map to CONFLICT",
+    )?;
+    // The device stays Active: sessions still resolve.
+    let live = session.get_session(&created.token_hash).await?;
+    check(
+        live.revoked_at.is_none(),
+        "upsert rejection must not revoke live sessions",
+    )?;
+    // `revoke_device` is the only revocation path and cascades live sessions.
+    let revoked = identity.revoke_device(account.account_id, &device).await?;
+    check(
+        revoked.status == DeviceStatus::Revoked,
+        "revoke_device must transition the device to REVOKED",
+    )?;
+    let err = session
+        .get_session(&created.token_hash)
+        .await
+        .err()
+        .ok_or_else(|| contract_fail("revoked device session must be revoked"))?;
+    check(
+        err.code() == ErrorCode::Unauthorized,
+        "revoked device session must map to UNAUTHORIZED",
+    )?;
+    // Upserting an Active status onto the Revoked row cannot resurrect it.
+    let err = identity
+        .put_device_public_key(
+            account.account_id,
+            &device_record(1, &device, DeviceStatus::Active)?,
+        )
+        .await
+        .err()
+        .ok_or_else(|| contract_fail("resurrection upsert must be rejected"))?;
+    check(
+        err.code() == ErrorCode::Conflict,
+        "resurrection upsert must map to CONFLICT",
+    )?;
+    // The stored row remains REVOKED.
+    let stored = identity
+        .get_device_public_key(account.account_id, &device)
+        .await?;
+    check(
+        stored.status == DeviceStatus::Revoked,
+        "revoked device row must never be resurrected",
     )?;
     Ok(())
 }
@@ -1185,6 +1360,14 @@ fn conf_roster_monotonicity_entry() -> TestResult {
     run_dual(
         |pair| Box::pin(conf_roster_monotonicity(pair)),
         |pair| Box::pin(conf_roster_monotonicity(pair)),
+    )
+}
+
+#[test]
+fn conf_device_revocation_is_monotonic_entry() -> TestResult {
+    run_dual(
+        |pair| Box::pin(conf_device_revocation_is_monotonic(pair)),
+        |pair| Box::pin(conf_device_revocation_is_monotonic(pair)),
     )
 }
 
