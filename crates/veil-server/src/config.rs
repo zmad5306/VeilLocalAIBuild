@@ -5,8 +5,6 @@
 //!
 //! - `VEIL_API_BEARER_TOKEN` — the single `Authorization: Bearer` token the
 //!   HTTP surface accepts (whitespace-only values are rejected).
-//! - `VEIL_AUTHORITY_SIGNER_PK` — 32-byte Ed25519 authority signer public key
-//!   as lowercase/uppercase hex (all-zero keys are rejected).
 //! - `DATABASE_URL` — PostgreSQL connection string (required unless the
 //!   dev-only in-memory opt-in is used).
 //! - `VEIL_ALLOW_IN_MEMORY` — explicit dev-only opt-in for
@@ -91,8 +89,8 @@ pub fn validate_in_memory_opt_in(requested: bool) -> Result<()> {
 /// Validated, fail-closed server configuration.
 ///
 /// `Debug` is implemented manually and renders `[REDACTED]` for every secret
-/// value (`bearer_token`, `database_url`, `authority_signer_pk`) so a
-/// `{cfg:?}` in logs can never leak secrets.
+/// value (`bearer_token`, `database_url`) so a `{cfg:?}` in logs can never
+/// leak secrets.
 #[derive(Clone)]
 pub struct ServerConfig {
     /// PostgreSQL connection string (zeroized); `None` only when the explicit
@@ -100,9 +98,6 @@ pub struct ServerConfig {
     pub database_url: Option<Zeroizing<String>>,
     /// The single `Authorization: Bearer` token accepted by the HTTP surface.
     pub bearer_token: Zeroizing<String>,
-    /// Server-configured Ed25519 authority signer public key — the ONLY key
-    /// `WorkspaceAuthorityStatement` bytes are ever verified against.
-    pub authority_signer_pk: Zeroizing<[u8; 32]>,
     /// Whether the explicit dev-only in-memory opt-in is active.
     pub allow_in_memory: bool,
     /// Listen address for the Axum server.
@@ -118,7 +113,6 @@ impl fmt::Debug for ServerConfig {
                 &self.database_url.as_ref().map(|_| "[REDACTED]"),
             )
             .field("bearer_token", &"[REDACTED]")
-            .field("authority_signer_pk", &"[REDACTED]")
             .field("allow_in_memory", &self.allow_in_memory)
             .field("bind_addr", &self.bind_addr)
             .finish()
@@ -131,17 +125,13 @@ impl ServerConfig {
     /// # Errors
     ///
     /// Returns a typed [`ServerError`] (never carrying secret values) when a
-    /// required secret is missing, whitespace-only, all-zero, or when no
-    /// backend is configured (no `DATABASE_URL` and no dev in-memory opt-in).
+    /// required secret is missing, whitespace-only, or when no backend is
+    /// configured (no `DATABASE_URL` and no dev in-memory opt-in).
     pub fn from_env() -> Result<Self> {
         let bearer_token = std::env::var("VEIL_API_BEARER_TOKEN")
             .map(Zeroizing::new)
             .map_err(|_| config_invalid())
             .and_then(|raw| validate_secret(&raw))?;
-        let authority_signer_pk = std::env::var("VEIL_AUTHORITY_SIGNER_PK")
-            .map(Zeroizing::new)
-            .map_err(|_| config_invalid())
-            .and_then(|raw| validate_signer_pk(&raw))?;
         let database_url = match std::env::var("DATABASE_URL") {
             Ok(raw) => {
                 let raw = Zeroizing::new(raw);
@@ -174,7 +164,6 @@ impl ServerConfig {
         Ok(Self {
             database_url,
             bearer_token,
-            authority_signer_pk,
             allow_in_memory,
             bind_addr,
         })

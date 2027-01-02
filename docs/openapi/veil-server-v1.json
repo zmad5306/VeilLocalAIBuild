@@ -288,7 +288,7 @@
     "/v1/workspaces/{id}/authority": {
       "post": {
         "summary": "Persist a WorkspaceAuthorityStatement",
-        "description": "Verifies the canonical signed WorkspaceAuthorityStatement with strict Ed25519 against the server-configured authority signer public key (never a caller-supplied key), enforces strictly monotonic authority_seq and immutable genesis_wk_version, and persists the exact verified canonical bytes.",
+        "description": "Verifies the canonical signed WorkspaceAuthorityStatement with strict Ed25519 against the workspace Owner's pinned identity root public key (RSK_u) strictly before acquiring any write lock or DB transaction, enforces strictly monotonic authority_seq and immutable genesis_wk_version, and persists the exact verified canonical bytes.",
         "operationId": "postWorkspaceAuthority",
         "parameters": [
           {
@@ -335,7 +335,7 @@
     "/v1/workspaces/{id}/wkek-commitment": {
       "post": {
         "summary": "Persist a WkekEpochCommitment",
-        "description": "Verifies the canonical signed WkekEpochCommitment with strict Ed25519 against the server-configured authority signer public key and binds it to the workspace's CURRENT WKEK epoch (stale or superseded epochs fail closed with WKEK_EPOCH_STALE).",
+        "description": "Verifies the canonical signed WkekEpochCommitment with strict Ed25519 against an active Owner/Admin rotator device public key (DPK_d) authorized by the verified DeviceRosterStatement and WorkspaceAuthorityStatement strictly before any lock, and binds it to the workspace's CURRENT WKEK epoch (stale or superseded epochs fail closed with WKEK_EPOCH_STALE).",
         "operationId": "postWkekEpochCommitment",
         "parameters": [
           {
@@ -416,7 +416,7 @@
     "/v1/workspaces/{id}/rotate-wkek": {
       "post": {
         "summary": "Rotate the workspace WKEK to epoch v+1",
-        "description": "Requires a signed WkekEpochCommitment with wk_version == current_epoch + 1 plus a non-empty list of unique-device WKEK(v+1) wrapped key envelopes. Strict Ed25519 verification runs before any lock; epoch retirement (STALE), new epoch activation (ACTIVE), commitment persistence, and envelope inserts commit atomically. A STALE current epoch is accepted (recovery rotation) so a stale workspace is never bricked.",
+        "description": "Requires a signed WkekEpochCommitment verified against an active Owner/Admin rotator device public key (DPK_d) with wk_version == current_epoch + 1 plus a non-empty list of unique-device WKEK(v+1) wrapped key envelopes. Strict Ed25519 verification runs before any lock; epoch retirement (STALE), new epoch activation (ACTIVE), commitment persistence, and envelope inserts commit atomically. A STALE current epoch is accepted (recovery rotation) so a stale workspace is never bricked.",
         "operationId": "postRotateWkek",
         "parameters": [
           {
@@ -573,7 +573,7 @@
     "/v1/workspaces/{id}/resources/{res}/commitment": {
       "post": {
         "summary": "Apply a BlobFreshnessCommitment CAS",
-        "description": "Applies expected_revision -> revision + 1 with prev_blob_sha256 chaining and the one-way commitment ratchet. Strict Ed25519 verification of the canonical signed statement runs before any lock; the statement's key_version must equal the workspace's current WKEK epoch (stale or absent epochs reject uploads with WKEK_EPOCH_STALE). Legacy unsigned JSON bodies are rejected with 400 INVALID_INPUT.",
+        "description": "Applies expected_revision -> revision + 1 with prev_blob_sha256 chaining and the one-way commitment ratchet. Strict Ed25519 verification of the canonical signed statement against the active write-capable writer device public key (DPK_d) named in the transcript and authorized by the verified DeviceRosterStatement + WorkspaceAuthorityStatement runs before any lock; the statement's key_version must equal the workspace's current WKEK epoch (stale or absent epochs reject uploads with WKEK_EPOCH_STALE). Legacy unsigned JSON bodies are rejected with 400 INVALID_INPUT.",
         "operationId": "postBlobFreshnessCommitment",
         "parameters": [
           {
@@ -686,7 +686,7 @@
     "/v1/keys/rotate": {
       "post": {
         "summary": "Rotate the workspace WKEK (staleness enforced)",
-        "description": "Body-addressed rotation entry point. Fails closed with 409 WKEK_EPOCH_STALE when the workspace has no current WKEK epoch or the current epoch is STALE (unlike the recovery route POST /v1/workspaces/{id}/rotate-wkek, which accepts STALE epochs). Otherwise wraps WKEK(v+1) for every verified surviving device and returns the new epoch.",
+        "description": "Body-addressed rotation entry point. Verifies the signed WkekEpochCommitment against an active Owner/Admin rotator device public key (DPK_d) strictly before any lock, and fails closed with 409 WKEK_EPOCH_STALE when the workspace has no current WKEK epoch or the current epoch is STALE (unlike the recovery route POST /v1/workspaces/{id}/rotate-wkek, which accepts STALE epochs). Otherwise wraps WKEK(v+1) for every verified surviving device and returns the new epoch.",
         "operationId": "postKeysRotate",
         "parameters": [],
         "requestBody": {
@@ -1271,7 +1271,7 @@
           },
           "statement_hex": {
             "type": "string",
-            "description": "Hex-encoded canonical signed BlobFreshnessCommitment wire bytes. Strict Ed25519 verification against the server-configured authority signer public key runs before any lock; every commitment field (revision chaining, blob digests, key version, authority sequence, opaque blob id) comes exclusively from the verified signed transcript. Legacy unsigned JSON bodies are rejected with 400 INVALID_INPUT."
+            "description": "Hex-encoded canonical signed BlobFreshnessCommitment wire bytes. Strict Ed25519 verification against the active write-capable writer device public key (DPK_d) named in the transcript runs before any lock; every commitment field (revision chaining, blob digests, key version, authority sequence, opaque blob id) comes exclusively from the verified signed transcript. Legacy unsigned JSON bodies are rejected with 400 INVALID_INPUT."
           }
         }
       },

@@ -48,7 +48,10 @@ use veil_crypto::signing::{
     BlobFreshnessCommitment, DeviceRecord, DeviceRosterStatement, DeviceStatus, SignedStatement,
     WkekEpochCommitment, WorkspaceAuthorityStatement, WorkspaceMember, WorkspaceRole,
 };
-use veil_server::{InMemoryKeyVaultStore, PostgresKeyVaultStore};
+use veil_server::store::DynIdentityStore;
+use veil_server::{
+    InMemoryIdentityStore, InMemoryKeyVaultStore, PostgresIdentityStore, PostgresKeyVaultStore,
+};
 use veil_storage::{BlobAddress, LocalStorageBackend, StorageBackend, WriteCondition};
 
 // ---------------------------------------------------------------------------
@@ -172,20 +175,17 @@ struct HttpApp {
 }
 
 impl HttpApp {
-    fn new(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>) -> TestResult<Self> {
-        // Single test Ed25519 authority signer: the owner/writer/rotator
-        // signing key is aligned with `ServerConfig.authority_signer_pk` so
-        // server-side verification and the client pre-decrypt gate agree.
-        let authority_signer_pk =
-            zeroize::Zeroizing::new(signing_key(0x42).verifying_key().to_bytes());
+    fn new(
+        store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>,
+        identity_store: std::sync::Arc<dyn DynIdentityStore>,
+    ) -> TestResult<Self> {
         let config = veil_server::ServerConfig {
             database_url: None,
             bearer_token: zeroize::Zeroizing::new(BEARER.to_owned()),
-            authority_signer_pk,
             allow_in_memory: true,
             bind_addr: "127.0.0.1:0".to_owned(),
         };
-        let state = veil_server::http::AppState::new(store, &config)
+        let state = veil_server::http::AppState::with_stores(store, identity_store, &config)
             .map_err(|e| fail(format!("app state: {e}")))?;
         Ok(Self {
             router: veil_server::http::build_router(state),
@@ -247,24 +247,29 @@ async fn run_backend_matrix(
     tag: &str,
     body: impl Fn(
         std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>,
+        std::sync::Arc<dyn DynIdentityStore>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TestResult> + Send>>,
 ) -> TestResult {
     // InMemory backend (always).
     let store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore> =
         std::sync::Arc::new(InMemoryKeyVaultStore::new());
-    body(std::sync::Arc::clone(&store)).await?;
+    let identity_store: std::sync::Arc<dyn DynIdentityStore> =
+        std::sync::Arc::new(InMemoryIdentityStore::new());
+    body(std::sync::Arc::clone(&store), identity_store).await?;
 
     // PostgreSQL backend (when configured).
     let require = std::env::var("VEIL_REQUIRE_POSTGRES").ok().as_deref() == Some("1")
         || std::env::var("CI").ok().as_deref() == Some("true");
     match std::env::var("DATABASE_URL") {
         Ok(url) => {
-            let store = PostgresKeyVaultStore::connect(&url)
+            let pg = PostgresKeyVaultStore::connect(&url)
                 .await
                 .map_err(|e| fail(format!("postgres connect: {e}")))?;
+            let identity_store: std::sync::Arc<dyn DynIdentityStore> =
+                std::sync::Arc::new(PostgresIdentityStore::from_pool(pg.pool().clone()));
             let store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore> =
-                std::sync::Arc::new(store);
-            body(store).await?;
+                std::sync::Arc::new(pg);
+            body(store, identity_store).await?;
             Ok(())
         }
         Err(_) if require => Err(fail(format!(
@@ -278,18 +283,19 @@ async fn run_backend_matrix(
 }
 
 // ---------------------------------------------------------------------------
-// Signed statement builders (single test Ed25519 authority signer: 0x42)
+// Signed statement builders (distinct Owner RSK_u, Rotator DPK_d, Writer DPK_d)
 // ---------------------------------------------------------------------------
 
 fn sign_roster_statement(
-    signer: &SigningKey,
+    root_signer: &SigningKey,
+    user: &UserId,
     roster_seq: u64,
     devices: Vec<DeviceRecord>,
 ) -> TestResult<SignedStatement<DeviceRosterStatement>> {
     SignedStatement::sign(
-        signer,
+        root_signer,
         DeviceRosterStatement {
-            user_id: user_id("alice")?,
+            user_id: user.clone(),
             root_generation: 1,
             roster_seq,
             devices,
@@ -299,31 +305,44 @@ fn sign_roster_statement(
 }
 
 fn sign_authority_statement(
-    signer: &SigningKey,
+    owner_rsk: &SigningKey,
     workspace: &WorkspaceId,
+    owner: &UserId,
+    rotator: &UserId,
+    writer: &UserId,
 ) -> TestResult<SignedStatement<WorkspaceAuthorityStatement>> {
     SignedStatement::sign(
-        signer,
+        owner_rsk,
         WorkspaceAuthorityStatement {
             workspace_id: workspace.clone(),
             authority_seq: 1,
             genesis_wk_version: 1,
-            members: vec![WorkspaceMember {
-                user_id: user_id("alice")?,
-                role: WorkspaceRole::Owner,
-            }],
+            members: vec![
+                WorkspaceMember {
+                    user_id: owner.clone(),
+                    role: WorkspaceRole::Owner,
+                },
+                WorkspaceMember {
+                    user_id: rotator.clone(),
+                    role: WorkspaceRole::Admin,
+                },
+                WorkspaceMember {
+                    user_id: writer.clone(),
+                    role: WorkspaceRole::Editor,
+                },
+            ],
         },
     )
     .map_err(|e| fail(format!("sign authority: {e}")))
 }
 
 fn sign_wkek_commitment(
-    signer: &SigningKey,
+    rotator_dsk: &SigningKey,
     workspace: &WorkspaceId,
     wk_version: u64,
 ) -> TestResult<SignedStatement<WkekEpochCommitment>> {
     SignedStatement::sign(
-        signer,
+        rotator_dsk,
         WkekEpochCommitment {
             workspace_id: workspace.clone(),
             wk_version,
@@ -336,12 +355,13 @@ fn sign_wkek_commitment(
 }
 
 fn sign_freshness_commitment(
-    signer: &SigningKey,
+    writer_dsk: &SigningKey,
     commitment: BlobFreshnessCommitment,
 ) -> TestResult<SignedStatement<BlobFreshnessCommitment>> {
-    SignedStatement::sign(signer, commitment).map_err(|e| fail(format!("sign freshness: {e}")))
+    SignedStatement::sign(writer_dsk, commitment).map_err(|e| fail(format!("sign freshness: {e}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn freshness_commitment(
     workspace: &WorkspaceId,
     resource: &ResourceId,
@@ -350,8 +370,10 @@ fn freshness_commitment(
     blob_id: &OpaqueBlobName,
     blob_sha256: [u8; 32],
     prev_blob_sha256: [u8; 32],
-) -> TestResult<BlobFreshnessCommitment> {
-    Ok(BlobFreshnessCommitment {
+    writer_user: &UserId,
+    writer_device: &DeviceId,
+) -> BlobFreshnessCommitment {
+    BlobFreshnessCommitment {
         workspace_id: workspace.clone(),
         resource_id: resource.clone(),
         revision,
@@ -360,11 +382,11 @@ fn freshness_commitment(
         blob_sha256,
         prev_blob_sha256,
         authority_seq: 1,
-        signer_user_id: user_id("alice")?,
+        signer_user_id: writer_user.clone(),
         signer_root_generation: 1,
         signer_roster_seq: 1,
-        signer_device_id: device_id("device-laptop")?,
-    })
+        signer_device_id: writer_device.clone(),
+    }
 }
 
 fn device_record(signer: &SigningKey, dev: DeviceId) -> DeviceRecord {
@@ -410,25 +432,127 @@ fn e2e_http_storage_pre_decrypt_matrix() -> TestResult {
         .enable_all()
         .build()
         .map_err(|e| fail(format!("tokio runtime: {e}")))?;
-    rt.block_on(run_backend_matrix("e2e", |store| Box::pin(e2e_body(store))))
+    rt.block_on(run_backend_matrix("e2e", |store, identity_store| {
+        Box::pin(e2e_body(store, identity_store))
+    }))
 }
 
-async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>) -> TestResult {
-    let app = HttpApp::new(store)?;
+async fn e2e_body(
+    store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>,
+    server_identity_store: std::sync::Arc<dyn DynIdentityStore>,
+) -> TestResult {
+    let app = HttpApp::new(store, server_identity_store)?;
     let suffix = unique_suffix();
     let workspace = workspace_id(&format!("ws-e2e-{suffix}"))?;
     let resource = resource_id(&format!("res-e2e-{suffix}"))?;
-    let authority_signer = signing_key(0x42);
-    let authority_pk = authority_signer.verifying_key().to_bytes();
-    // Single-owner scenario: the owner and writer identities coincide with the
-    // fixture user ("alice") that the authority statement declares as Owner and
-    // the roster statement is signed under, so both carry the same root key.
-    let owner_root_vk = authority_signer.verifying_key();
-    let owner_user_id = user_id("alice")?;
-    let writer_user_id = owner_user_id.clone();
 
-    // 1. Bootstrap the workspace authority statement over HTTP.
-    let authority = sign_authority_statement(&authority_signer, &workspace)?;
+    // Distinct per-role Ed25519 keys per docs/architecture/02 §5.2:
+    //   owner_rsk  (Owner root key RSK_u)         -> WorkspaceAuthorityStatement
+    //   rotator_rsk + rotator_dsk (Admin DPK_d)   -> WkekEpochCommitment & rotate-wkek
+    //   writer_rsk  + writer_dsk  (Editor DPK_d)  -> BlobFreshnessCommitment
+    let owner_user_id = user_id(&format!("alice-owner-{suffix}"))?;
+    let rotator_user_id = user_id(&format!("bob-rotator-{suffix}"))?;
+    let writer_user_id = user_id(&format!("carol-writer-{suffix}"))?;
+    let rotator_dev = device_id(&format!("dev-rotator-{suffix}"))?;
+    let writer_dev = device_id(&format!("dev-writer-{suffix}"))?;
+
+    let owner_rsk = signing_key(0x41);
+    let rotator_rsk = signing_key(0x42);
+    let rotator_dsk = signing_key(0x43);
+    let writer_rsk = signing_key(0x44);
+    let writer_dsk = signing_key(0x45);
+
+    let owner_root_vk = owner_rsk.verifying_key();
+    let rotator_root_vk = rotator_rsk.verifying_key();
+    let writer_root_vk = writer_rsk.verifying_key();
+    let rotator_dpk_bytes = rotator_dsk.verifying_key().to_bytes();
+    let writer_dpk_bytes = writer_dsk.verifying_key().to_bytes();
+
+    // Prove all role signing keys are strictly distinct.
+    check(
+        owner_root_vk.to_bytes() != rotator_dpk_bytes
+            && owner_root_vk.to_bytes() != writer_dpk_bytes
+            && rotator_dpk_bytes != writer_dpk_bytes
+            && owner_root_vk.to_bytes() != rotator_root_vk.to_bytes()
+            && owner_root_vk.to_bytes() != writer_root_vk.to_bytes()
+            && rotator_root_vk.to_bytes() != writer_root_vk.to_bytes(),
+        "owner RSK_u, rotator DPK_d, and writer DPK_d must all be distinct",
+    )?;
+
+    // 0. Pin identity root keys and persist signed DeviceRosterStatements over HTTP.
+    for (uid, rsk) in [
+        (&owner_user_id, &owner_rsk),
+        (&rotator_user_id, &rotator_rsk),
+        (&writer_user_id, &writer_rsk),
+    ] {
+        let body = format!(
+            r#"{{"user_id":"{}","root_generation":1,"root_pk_hex":"{}"}}"#,
+            uid.as_str(),
+            hex_encode(&rsk.verifying_key().to_bytes()),
+        );
+        let (status, _) = app
+            .request("POST", "/v1/identity/root", body.into_bytes())
+            .await?;
+        check(status == 201, "identity root pin must return 201")?;
+    }
+    let rotator_roster_post = sign_roster_statement(
+        &rotator_rsk,
+        &rotator_user_id,
+        1,
+        vec![device_record(&rotator_dsk, rotator_dev.clone())],
+    )?;
+    let rotator_roster_hex = hex_encode(
+        &rotator_roster_post
+            .encode()
+            .map_err(|e| fail(format!("encode rotator roster: {e}")))?,
+    );
+    let (status, _) = app
+        .request(
+            "POST",
+            "/v1/identity/roster",
+            format!(
+                r#"{{"user_id":"{}","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+                rotator_user_id.as_str(),
+                rotator_roster_hex,
+            )
+            .into_bytes(),
+        )
+        .await?;
+    check(status == 201, "rotator roster post must return 201")?;
+
+    let writer_roster_post = sign_roster_statement(
+        &writer_rsk,
+        &writer_user_id,
+        1,
+        vec![device_record(&writer_dsk, writer_dev.clone())],
+    )?;
+    let writer_roster_hex = hex_encode(
+        &writer_roster_post
+            .encode()
+            .map_err(|e| fail(format!("encode writer roster: {e}")))?,
+    );
+    let (status, _) = app
+        .request(
+            "POST",
+            "/v1/identity/roster",
+            format!(
+                r#"{{"user_id":"{}","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+                writer_user_id.as_str(),
+                writer_roster_hex,
+            )
+            .into_bytes(),
+        )
+        .await?;
+    check(status == 201, "writer roster post must return 201")?;
+
+    // 1. Bootstrap the workspace authority statement over HTTP (signed by owner RSK_u).
+    let authority = sign_authority_statement(
+        &owner_rsk,
+        &workspace,
+        &owner_user_id,
+        &rotator_user_id,
+        &writer_user_id,
+    )?;
     let authority_wire = hex_encode(
         &authority
             .encode()
@@ -448,7 +572,8 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         "authority raw_bytes_hex must round-trip",
     )?;
 
-    // 2. Bootstrap the initial WKEK epoch and register the resource.
+    // 2. Bootstrap the initial WKEK epoch, persist its WkekEpochCommitment
+    //    (signed by rotator DPK_d), and register the resource.
     let (status, body) = app
         .request(
             "POST",
@@ -459,6 +584,21 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
     check(status == 201, "wkek epoch bootstrap must return 201")?;
     let body = parse_json(&body)?;
     check(json_u64(&body, "epoch")? == 1, "initial epoch must be 1")?;
+
+    let wkek_commit1 = sign_wkek_commitment(&rotator_dsk, &workspace, 1)?;
+    let wkek_commit1_wire = hex_encode(
+        &wkek_commit1
+            .encode()
+            .map_err(|e| fail(format!("encode wkek commitment 1: {e}")))?,
+    );
+    let (status, _) = app
+        .request(
+            "POST",
+            &format!("/v1/workspaces/{}/wkek-commitment", workspace.as_str()),
+            wkek_commit1_wire.as_bytes().to_vec(),
+        )
+        .await?;
+    check(status == 200, "wkek commitment 1 must return 200")?;
 
     let dek = [0x5Au8; DEK_LEN];
     let plaintext = b"confidential client contract v1".to_vec();
@@ -471,11 +611,11 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
     let recipient_pk = envelope
         .public_key()
         .map_err(|e| fail(format!("derive recipient public key: {e}")))?;
-    let wrapped =
-        wrap_key(&recipient_pk, &dek, &authority_pk).map_err(|e| fail(format!("wrap key: {e}")))?;
+    let wrapped = wrap_key(&recipient_pk, &dek, &writer_dpk_bytes)
+        .map_err(|e| fail(format!("wrap key: {e}")))?;
     let envelope_body = format!(
         r#"{{"epoch":1,"device_id_hex":"{}","envelope_bytes_hex":"{}"}}"#,
-        hex_encode(&authority_pk),
+        hex_encode(&writer_dpk_bytes),
         hex_encode(&wrapped.encode()),
     );
     let (status, _) = app
@@ -504,9 +644,10 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         .await?;
     check(status == 204, "envelope POST must return 204")?;
 
-    // 3. Commit blob freshness revision 1 (CAS from 0) over HTTP.
+    // 3. Commit blob freshness revision 1 (CAS from 0) over HTTP, signed by
+    //    the distinct Editor writer device key (writer DPK_d).
     let freshness1 = sign_freshness_commitment(
-        &authority_signer,
+        &writer_dsk,
         freshness_commitment(
             &workspace,
             &resource,
@@ -515,7 +656,9 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
             &blob_id,
             blob_sha256,
             [0u8; 32],
-        )?,
+            &writer_user_id,
+            &writer_dev,
+        ),
     )?;
     let freshness1_wire = hex_encode(
         &freshness1
@@ -545,8 +688,67 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         "commitment raw_bytes_hex must round-trip",
     )?;
 
-    // 3b. Serve the commitment chain back over HTTP and prove the wire bytes
-    //     round-trip through the canonical signed decoder byte-for-byte.
+    // 3b. Fetch EVERY signed statement solely from veil-server HTTP responses
+    //     (rosters, authority, WKEK epoch commitment, freshness commitment).
+    let (status, body) = app
+        .request(
+            "GET",
+            &format!("/v1/identity/roster/{}", rotator_user_id.as_str()),
+            Vec::new(),
+        )
+        .await?;
+    check(status == 200, "rotator roster GET must return 200")?;
+    let served_rotator_roster: SignedStatement<DeviceRosterStatement> = SignedStatement::decode(
+        &hex_decode(json_str(&parse_json(&body)?, "raw_bytes_hex")?)?,
+    )
+    .map_err(|e| fail(format!("decode served rotator roster: {e}")))?;
+
+    let (status, body) = app
+        .request(
+            "GET",
+            &format!("/v1/identity/roster/{}", writer_user_id.as_str()),
+            Vec::new(),
+        )
+        .await?;
+    check(status == 200, "writer roster GET must return 200")?;
+    let served_writer_roster: SignedStatement<DeviceRosterStatement> = SignedStatement::decode(
+        &hex_decode(json_str(&parse_json(&body)?, "raw_bytes_hex")?)?,
+    )
+    .map_err(|e| fail(format!("decode served writer roster: {e}")))?;
+
+    let (status, body) = app
+        .request(
+            "GET",
+            &format!("/v1/workspaces/{}/roles", workspace.as_str()),
+            Vec::new(),
+        )
+        .await?;
+    check(status == 200, "roles/authority GET must return 200")?;
+    let served_authority: SignedStatement<WorkspaceAuthorityStatement> = SignedStatement::decode(
+        &hex_decode(json_str(&parse_json(&body)?, "raw_bytes_hex")?)?,
+    )
+    .map_err(|e| fail(format!("decode served authority: {e}")))?;
+
+    let (status, body) = app
+        .request(
+            "GET",
+            &format!("/v1/workspaces/{}/wkek-commitment", workspace.as_str()),
+            Vec::new(),
+        )
+        .await?;
+    check(status == 200, "wkek-commitment GET must return 200")?;
+    let wkek_list_val = parse_json(&body)?;
+    let wkek_list = wkek_list_val
+        .as_array()
+        .ok_or_else(|| fail("wkek commitments array missing"))?;
+    check(
+        wkek_list.len() == 1,
+        "exactly one wkek commitment must be served",
+    )?;
+    let served_wkek_epoch: SignedStatement<WkekEpochCommitment> =
+        SignedStatement::decode(&hex_decode(json_str(&wkek_list[0], "raw_bytes_hex")?)?)
+            .map_err(|e| fail(format!("decode served wkek commitment: {e}")))?;
+
     let (status, body) = app.request("GET", &commitment_uri, Vec::new()).await?;
     check(status == 200, "commitment GET must return 200")?;
     let body = parse_json(&body)?;
@@ -557,6 +759,26 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         commitments.len() == 1,
         "exactly one commitment must be served",
     )?;
+    check(
+        json_str(&commitments[0], "opaque_blob_id")? == blob_id.as_str(),
+        "served commitment opaque_blob_id must match",
+    )?;
+    check(
+        json_str(&commitments[0], "blob_sha256_hex")? == hex_encode(&blob_sha256),
+        "served commitment blob_sha256_hex must match",
+    )?;
+    check(
+        json_str(&commitments[0], "prev_blob_sha256_hex")? == hex_encode(&[0u8; 32]),
+        "served commitment prev_blob_sha256_hex must match",
+    )?;
+    check(
+        json_u64(&commitments[0], "key_version")? == 1,
+        "served commitment key_version must be 1",
+    )?;
+    check(
+        json_u64(&commitments[0], "authority_seq")? == 1,
+        "served commitment authority_seq must be 1",
+    )?;
     let served = hex_decode(json_str(&commitments[0], "raw_bytes_hex")?)?;
     check(
         served
@@ -565,17 +787,17 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
                 .map_err(|e| fail(format!("encode: {e}")))?,
         "served commitment wire bytes must round-trip",
     )?;
-    let served_statement = SignedStatement::<BlobFreshnessCommitment>::decode(&served)
+    let served_freshness = SignedStatement::<BlobFreshnessCommitment>::decode(&served)
         .map_err(|e| fail(format!("decode served commitment: {e}")))?;
-    served_statement
-        .verify(&authority_signer.verifying_key())
+    served_freshness
+        .verify(&writer_dsk.verifying_key())
         .map_err(|e| fail(format!("verify served commitment: {e}")))?;
     check(
-        served_statement.statement.revision == 1,
+        served_freshness.statement.revision == 1,
         "served commitment revision must be 1",
     )?;
     check(
-        served_statement.statement.blob_sha256 == blob_sha256,
+        served_freshness.statement.blob_sha256 == blob_sha256,
         "served commitment blob digest must match",
     )?;
 
@@ -604,43 +826,28 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         "storage round-trip must return identical sealed bytes",
     )?;
 
-    // 5. Pre-decrypt gate opens the document ONLY when the server-served
-    //    commitment chain verifies; the real decryptor yields the plaintext.
+    // 5. Pre-decrypt gate opens the document SOLELY from HTTP-served statements
+    //    using distinct Owner RSK_u, Admin Rotator DPK_d, and Editor Writer
+    //    DPK_d; the real decryptor yields the plaintext.
     let identity_store =
         IdentityPinStore::open(&dir.join("identity.json")).map_err(|e| fail(format!("{e}")))?;
     let workspace_store =
         WorkspaceStateStore::open(&dir.join("workspace.json")).map_err(|e| fail(format!("{e}")))?;
-    let roster = sign_roster_statement(
-        &authority_signer,
-        1,
-        vec![device_record(
-            &authority_signer,
-            device_id("device-laptop")?,
-        )],
-    )?;
-    let epoch = sign_wkek_commitment(&authority_signer, &workspace, 1)?;
     let counter = CountingDecryptor::new();
     let real = RealBlobDecryptor::new(&workspace, &resource, &dek);
     let inputs = GateInputs {
         workspace_id: &workspace,
         resource_id: &resource,
-        roster,
-        rotator: sign_roster_statement(
-            &authority_signer,
-            1,
-            vec![device_record(
-                &authority_signer,
-                device_id("device-laptop")?,
-            )],
-        )?,
-        signer_root_key: &owner_root_vk,
-        rotator_root_key: &owner_root_vk,
+        roster: served_writer_roster,
+        rotator: served_rotator_roster,
+        signer_root_key: &writer_root_vk,
+        rotator_root_key: &rotator_root_vk,
         owner_root_key: &owner_root_vk,
         owner_user_id: &owner_user_id,
         writer_user_id: &writer_user_id,
-        authority,
-        wkek_epoch: epoch,
-        freshness: freshness1.clone(),
+        authority: served_authority,
+        wkek_epoch: served_wkek_epoch,
+        freshness: served_freshness.clone(),
         sealed_blob: &stored_blob,
         pre_revocation_document: false,
         historical_roster: None,
@@ -752,7 +959,7 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
     let sealed_blob2 = seal_document(&dek, &workspace, &resource, &plaintext2)?;
     let blob2_sha256 = sha256_bytes(&sealed_blob2);
     let freshness2 = sign_freshness_commitment(
-        &authority_signer,
+        &writer_dsk,
         freshness_commitment(
             &workspace,
             &resource,
@@ -761,7 +968,9 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
             &blob2_id,
             blob2_sha256,
             blob_sha256,
-        )?,
+            &writer_user_id,
+            &writer_dev,
+        ),
     )?;
     let freshness2_wire = hex_encode(
         &freshness2
@@ -827,9 +1036,11 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         "served rev-2 raw_bytes_hex must match the POST response",
     )?;
 
-    // 6b. The rev-2 gate path succeeds end-to-end over the storage-read bytes
-    //     and advances the persisted resource pin to revision 2.
-    let epoch2 = sign_wkek_commitment(&authority_signer, &workspace, 1)?;
+    // 6b. The rev-2 gate path succeeds end-to-end over the HTTP-served rev-2
+    //     commitment and storage-read bytes, advancing the persisted pin to 2.
+    let served_freshness2: SignedStatement<BlobFreshnessCommitment> =
+        SignedStatement::decode(&hex_decode(json_str(&commitments[1], "raw_bytes_hex")?)?)
+            .map_err(|e| fail(format!("decode served rev-2 commitment: {e}")))?;
     let rev2_inputs = GateInputs {
         workspace_id: inputs.workspace_id,
         resource_id: inputs.resource_id,
@@ -841,8 +1052,8 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         owner_user_id: inputs.owner_user_id,
         writer_user_id: inputs.writer_user_id,
         authority: inputs.authority.clone(),
-        wkek_epoch: epoch2,
-        freshness: freshness2,
+        wkek_epoch: inputs.wkek_epoch.clone(),
+        freshness: served_freshness2,
         sealed_blob: &stored_blob2,
         pre_revocation_document: inputs.pre_revocation_document,
         historical_roster: None,
@@ -876,7 +1087,7 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         writer_user_id: inputs.writer_user_id,
         authority: inputs.authority.clone(),
         wkek_epoch: inputs.wkek_epoch.clone(),
-        freshness: freshness1,
+        freshness: served_freshness,
         sealed_blob: &stored_blob,
         pre_revocation_document: inputs.pre_revocation_document,
         historical_roster: None,
@@ -904,7 +1115,7 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
                 "/v1/workspaces/{}/resources/{}/envelopes/1/{}",
                 workspace.as_str(),
                 resource.as_str(),
-                hex_encode(&authority_pk)
+                hex_encode(&writer_dpk_bytes)
             ),
             Vec::new(),
         )
@@ -918,7 +1129,7 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
     let recovered = veil_crypto::kem_wrap::unwrap_key(
         &envelope,
         &served_envelope,
-        &authority_pk,
+        &writer_dpk_bytes,
         veil_crypto::kem_wrap::UnwrapPolicy::HybridOnly,
     )
     .map_err(|e| fail(format!("unwrap served envelope: {e}")))?;
@@ -927,8 +1138,9 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         "unwrapped DEK must equal the wrapped DEK",
     )?;
 
-    // 8. WKEK rotation: mark the epoch stale, rotate to epoch 2 with a fresh
-    //    hybrid envelope, and prove the rotated epoch is served over HTTP.
+    // 8. WKEK rotation: mark the epoch stale, rotate to epoch 2 (signed by
+    //    the distinct Admin rotator DPK_d) with a fresh hybrid envelope, fetch
+    //    the rotated commitment back over HTTP, and verify it!
     let (status, _) = app
         .request(
             "POST",
@@ -937,16 +1149,16 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
         )
         .await?;
     check(status == 200, "wkek stale must return 200")?;
-    let rotated = wrap_key(&recipient_pk, &dek, &authority_pk)
+    let rotated = wrap_key(&recipient_pk, &dek, &writer_dpk_bytes)
         .map_err(|e| fail(format!("wrap rotated key: {e}")))?;
     let rotate_body = format!(
         r#"{{"commitment_hex":"{}","envelopes":[{{"epoch":2,"device_id_hex":"{}","envelope_bytes_hex":"{}"}}]}}"#,
         hex_encode(
-            &sign_wkek_commitment(&authority_signer, &workspace, 2)?
+            &sign_wkek_commitment(&rotator_dsk, &workspace, 2)?
                 .encode()
                 .map_err(|e| fail(format!("encode wkek commitment: {e}")))?
         ),
-        hex_encode(&authority_pk),
+        hex_encode(&writer_dpk_bytes),
         hex_encode(&rotated.encode()),
     );
     let (status, body) = app

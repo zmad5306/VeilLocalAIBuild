@@ -223,7 +223,6 @@ fn app_state() -> TestResult<AppState> {
     let config = ServerConfig {
         database_url: None,
         bearer_token: zeroize::Zeroizing::new("test-bearer-token-0123456789abcdef".to_owned()),
-        authority_signer_pk: zeroize::Zeroizing::new([0x11u8; 32]),
         allow_in_memory: true,
         bind_addr: "127.0.0.1:0".to_owned(),
     };

@@ -17,8 +17,13 @@
 //! - Bearer authentication runs in an Axum middleware layer BEFORE any
 //!   `Path`/body extractor, and `PathRejection` is mapped to a JSON
 //!   `400 {"error":"INVALID_INPUT"}` body — never Axum's plaintext rejection.
-//! - Ed25519 statements are verified EXCLUSIVELY against the
-//!   server-configured [`crate::config::ServerConfig::authority_signer_pk`].
+//! - Ed25519 statements are verified per role strictly before any write lock
+//!   or DB transaction (`docs/architecture/02-cryptography-and-key-lifecycle.md`
+//!   §5.2): `WorkspaceAuthorityStatement` against the workspace Owner's pinned
+//!   root key (`RSK_u`), `WkekEpochCommitment` / rotation routes against an
+//!   active `Owner|Admin` rotator device key (`DPK_d`), and
+//!   `BlobFreshnessCommitment` against the active write-capable writer device
+//!   key (`DPK_d`) named in the signed transcript.
 
 use std::sync::Arc;
 
@@ -442,7 +447,7 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
 /// Shared application state: the object-safe store plus validated config.
 ///
 /// `Debug` is implemented manually and renders `[REDACTED]` for the bearer
-/// token and signer key so a `{state:?}` in logs can never leak secrets.
+/// token digest so a `{state:?}` in logs can never leak secrets.
 #[derive(Clone)]
 pub struct AppState {
     store: Arc<dyn DynKeyVaultStore>,
@@ -453,7 +458,6 @@ pub struct AppState {
     /// SHA-256 digest of the expected bearer token (fixed width — token
     /// comparison never leaks length or plaintext).
     token_digest: Arc<zeroize::Zeroizing<[u8; 32]>>,
-    authority_signer_pk: Arc<zeroize::Zeroizing<[u8; 32]>>,
     /// Auth session store (story #76).
     session_store: Arc<dyn DynSessionStore>,
     /// TOTP MFA store (story #76).
@@ -471,7 +475,6 @@ impl std::fmt::Debug for AppState {
         // Redacted Debug: secret values are NEVER rendered.
         f.debug_struct("AppState")
             .field("token_digest", &"[REDACTED]")
-            .field("authority_signer_pk", &"[REDACTED]")
             .finish()
     }
 }
@@ -487,17 +490,32 @@ fn sha256_digest(value: &str) -> zeroize::Zeroizing<[u8; 32]> {
 
 impl AppState {
     /// Construct the shared state from a store and config, re-validating the
-    /// config invariants fail-closed: an empty/whitespace bearer token or an
-    /// invalid/weak authority signer key is rejected even when the
-    /// [`ServerConfig`] was constructed programmatically.
+    /// config invariants fail-closed: an empty/whitespace bearer token is
+    /// rejected even when the [`ServerConfig`] was constructed
+    /// programmatically.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
-    /// empty/whitespace-only or the signer key is not a valid, non-weak
-    /// Ed25519 verifying key.
+    /// empty/whitespace-only.
     pub fn new(
         store: Arc<dyn DynKeyVaultStore>,
+        config: &ServerConfig,
+    ) -> Result<Self, ServerError> {
+        Self::with_stores(store, Arc::new(crate::InMemoryIdentityStore::new()), config)
+    }
+
+    /// Construct the shared state from explicit KeyVault and user-identity
+    /// stores (wiring paired in-memory account/session/TOTP/DPoP stores),
+    /// re-validating the config invariants fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
+    /// empty/whitespace-only.
+    pub fn with_stores(
+        store: Arc<dyn DynKeyVaultStore>,
+        identity_store: Arc<dyn DynIdentityStore>,
         config: &ServerConfig,
     ) -> Result<Self, ServerError> {
         let (account_identity_store, session_store) = crate::in_memory_identity_session_pair();
@@ -505,7 +523,7 @@ impl AppState {
             crate::InMemoryTotpStore::new_with_state(Arc::clone(account_identity_store.state()));
         Self::with_auth_stores(
             store,
-            Arc::new(crate::InMemoryIdentityStore::new()),
+            identity_store,
             Arc::new(account_identity_store),
             Arc::new(session_store),
             Arc::new(totp_store),
@@ -525,8 +543,7 @@ impl AppState {
     /// # Errors
     ///
     /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
-    /// empty/whitespace-only or the signer key is not a valid, non-weak
-    /// Ed25519 verifying key.
+    /// empty/whitespace-only.
     #[cfg(test)]
     pub fn with_identity_store(
         store: Arc<dyn DynKeyVaultStore>,
@@ -552,8 +569,7 @@ impl AppState {
     /// # Errors
     ///
     /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
-    /// empty/whitespace-only or the signer key is not a valid, non-weak
-    /// Ed25519 verifying key.
+    /// empty/whitespace-only.
     #[allow(clippy::too_many_arguments)]
     pub fn with_auth_stores(
         store: Arc<dyn DynKeyVaultStore>,
@@ -565,10 +581,8 @@ impl AppState {
         config: &ServerConfig,
     ) -> Result<Self, ServerError> {
         // Re-validate at the state seam so programmatic ServerConfig
-        // construction cannot enable empty-token auth or a weak signer key.
+        // construction cannot enable empty-token auth.
         let bearer_token = crate::config::validate_secret(&config.bearer_token)?;
-        let authority_signer_pk =
-            crate::config::validate_signer_pk(&hex::encode(&config.authority_signer_pk))?;
         let token_digest = sha256_digest(&bearer_token);
         let auth_config = AuthConfig::default();
         let argon2_hasher = Arc::new(
@@ -582,7 +596,6 @@ impl AppState {
             identity_store,
             account_identity_store,
             token_digest: Arc::new(token_digest),
-            authority_signer_pk: Arc::new(authority_signer_pk),
             session_store,
             totp_store,
             dpop_nonce_store,
@@ -641,10 +654,6 @@ impl AppState {
 
     fn token_digest(&self) -> &[u8; 32] {
         &self.token_digest
-    }
-
-    fn authority_signer_pk(&self) -> &[u8; 32] {
-        &self.authority_signer_pk
     }
 }
 
@@ -848,8 +857,300 @@ fn decode_hex_body(raw: &[u8]) -> Result<Vec<u8>, ServerError> {
     hex::decode(text.trim()).map_err(|_| ServerError::new(ErrorCode::InvalidInput))
 }
 
+/// Verify that a member list has no duplicate `user_id` entries.
+fn check_unique_authority_members(
+    members: &[veil_crypto::signing::WorkspaceMember],
+) -> Result<(), ServerError> {
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for member in members {
+        if !seen.insert(member.user_id.as_str()) {
+            return Err(ServerError::new(ErrorCode::VerificationFailed));
+        }
+    }
+    Ok(())
+}
+
+/// Verify that a device roster has no duplicate `device_id` entries.
+fn check_unique_roster_devices(
+    devices: &[veil_crypto::signing::DeviceRecord],
+) -> Result<(), ServerError> {
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for device in devices {
+        if !seen.insert(device.device_id.as_str()) {
+            return Err(ServerError::new(ErrorCode::VerificationFailed));
+        }
+    }
+    Ok(())
+}
+
+/// Load and strictly verify a user's latest persisted `DeviceRosterStatement`
+/// against that user's pinned identity root key (`RSK_u`) for the roster's
+/// `root_generation`.
+async fn load_verified_latest_roster(
+    state: &AppState,
+    user_id: &UserId,
+) -> Result<Option<veil_crypto::signing::DeviceRosterStatement>, ServerError> {
+    let roster_record = match state
+        .identity_store()
+        .get_latest_device_roster(user_id)
+        .await
+    {
+        Ok(record) => record,
+        Err(err) if err.code() == ErrorCode::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let pinned_root = state
+        .identity_store()
+        .get_identity_root(user_id, roster_record.root_generation)
+        .await
+        .map_err(|err| match err.code() {
+            ErrorCode::NotFound => ServerError::new(ErrorCode::VerificationFailed),
+            _ => err,
+        })?;
+    let roster = crate::verify::verify_device_roster_statement(
+        &roster_record.statement_raw_bytes,
+        &pinned_root.root_pk,
+    )?;
+    if roster.user_id != *user_id {
+        return Err(ServerError::new(ErrorCode::VerificationFailed));
+    }
+    check_unique_roster_devices(&roster.devices)?;
+    Ok(Some(roster))
+}
+
+/// Resolve and strictly verify the workspace Owner root public key (`RSK_u`)
+/// for a submitted `WorkspaceAuthorityStatement` strictly BEFORE any write
+/// lock or DB transaction is acquired.
+///
+/// - When the workspace already has a verified authority statement, the
+///   authorized Owner set comes strictly from the EXISTING verified statement
+///   (preventing an attacker from replacing the workspace Owner with their own
+///   pinned `RSK_u`).
+/// - During initial workspace bootstrap (no existing authority statement), the
+///   authorized Owner set comes from the incoming statement's
+///   `WorkspaceRole::Owner` members, each resolved against their latest pinned
+///   `RSK_u` in [`crate::store::IdentityStore`].
+/// - Device keys (`DPK_d`), non-Owner roles (`Admin`/`Editor`/`Viewer`),
+///   unpinned identities, duplicate members, ownerless statements, and
+///   forged/malleable/truncated statements all fail closed with
+///   `403 VERIFICATION_FAILED`.
+async fn resolve_authority_signer_pk(
+    state: &AppState,
+    workspace_id: &WorkspaceId,
+    statement_bytes: &[u8],
+) -> Result<[u8; 32], ServerError> {
+    let incoming: veil_crypto::signing::SignedStatement<
+        veil_crypto::signing::WorkspaceAuthorityStatement,
+    > = veil_crypto::signing::SignedStatement::decode(statement_bytes)
+        .map_err(|_| ServerError::new(ErrorCode::VerificationFailed))?;
+    check_unique_authority_members(&incoming.statement.members)?;
+    let incoming_has_owner = incoming
+        .statement
+        .members
+        .iter()
+        .any(|m| m.role == veil_crypto::signing::WorkspaceRole::Owner);
+    if !incoming_has_owner {
+        return Err(ServerError::new(ErrorCode::VerificationFailed));
+    }
+
+    let existing_authority = match state
+        .store()
+        .get_authority_statement(workspace_id.clone())
+        .await
+    {
+        Ok(record) => {
+            let signed: veil_crypto::signing::SignedStatement<
+                veil_crypto::signing::WorkspaceAuthorityStatement,
+            > = veil_crypto::signing::SignedStatement::decode(&record.raw_bytes)
+                .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+            check_unique_authority_members(&signed.statement.members)?;
+            Some(signed.statement)
+        }
+        Err(err) if err.code() == ErrorCode::NotFound => None,
+        Err(err) => return Err(err),
+    };
+
+    let owner_members = match &existing_authority {
+        Some(existing) => &existing.members,
+        None => &incoming.statement.members,
+    };
+
+    let mut matched_pk: Option<[u8; 32]> = None;
+    for member in owner_members
+        .iter()
+        .filter(|m| m.role == veil_crypto::signing::WorkspaceRole::Owner)
+    {
+        let root = match state
+            .identity_store()
+            .get_latest_identity_root(&member.user_id)
+            .await
+        {
+            Ok(root) => root,
+            Err(err) if err.code() == ErrorCode::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if crate::verify::verify_workspace_authority_statement(statement_bytes, &root.root_pk)
+            .is_ok()
+        {
+            if matched_pk.is_some() {
+                return Err(ServerError::new(ErrorCode::VerificationFailed));
+            }
+            matched_pk = Some(root.root_pk);
+        }
+    }
+    matched_pk.ok_or_else(|| ServerError::new(ErrorCode::VerificationFailed))
+}
+
+/// Resolve and strictly verify the active `Owner|Admin` rotator device public
+/// key (`DPK_d`) for a submitted `WkekEpochCommitment` strictly BEFORE any
+/// write lock or DB transaction is acquired.
+///
+/// Mirrors `veil_cli::pre_decrypt::rotator_epoch_dpk`:
+/// - Requires a persisted verified `WorkspaceAuthorityStatement` for the
+///   workspace; checks `commitment.authority_seq <= authority.authority_seq`
+///   and `commitment.wk_version >= authority.genesis_wk_version`.
+/// - Inspects only `Owner|Admin` members' latest verified
+///   `DeviceRosterStatement` (never `Editor`, `Viewer`, non-members, or raw
+///   root keys `RSK_u`).
+/// - Requires a UNIQUE `Active` device whose `ed25519_dpk` strictly verifies
+///   the commitment; a `Revoked` device match or ambiguous match fails closed
+///   with `403 VERIFICATION_FAILED`.
+async fn resolve_rotator_dpk(
+    state: &AppState,
+    workspace_id: &WorkspaceId,
+    commitment_bytes: &[u8],
+) -> Result<[u8; 32], ServerError> {
+    let parsed: veil_crypto::signing::SignedStatement<veil_crypto::signing::WkekEpochCommitment> =
+        veil_crypto::signing::SignedStatement::decode(commitment_bytes)
+            .map_err(|_| ServerError::new(ErrorCode::VerificationFailed))?;
+    let authority_record = state
+        .store()
+        .get_authority_statement(workspace_id.clone())
+        .await
+        .map_err(|err| match err.code() {
+            ErrorCode::NotFound => ServerError::new(ErrorCode::VerificationFailed),
+            _ => err,
+        })?;
+    let authority_signed: veil_crypto::signing::SignedStatement<
+        veil_crypto::signing::WorkspaceAuthorityStatement,
+    > = veil_crypto::signing::SignedStatement::decode(&authority_record.raw_bytes)
+        .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+    let authority = authority_signed.statement;
+    check_unique_authority_members(&authority.members)?;
+    if parsed.statement.authority_seq > authority.authority_seq
+        || parsed.statement.wk_version < authority.genesis_wk_version
+    {
+        return Err(ServerError::new(ErrorCode::VerificationFailed));
+    }
+
+    let mut matched_dpk: Option<[u8; 32]> = None;
+    for member in authority.members.iter().filter(|m| {
+        matches!(
+            m.role,
+            veil_crypto::signing::WorkspaceRole::Owner | veil_crypto::signing::WorkspaceRole::Admin
+        )
+    }) {
+        let Some(roster) = load_verified_latest_roster(state, &member.user_id).await? else {
+            continue;
+        };
+        for device in &roster.devices {
+            if crate::verify::verify_wkek_epoch_commitment(commitment_bytes, &device.ed25519_dpk)
+                .is_ok()
+            {
+                if device.status != veil_crypto::signing::DeviceStatus::Active {
+                    return Err(ServerError::new(ErrorCode::VerificationFailed));
+                }
+                if matched_dpk.is_some() {
+                    return Err(ServerError::new(ErrorCode::VerificationFailed));
+                }
+                matched_dpk = Some(device.ed25519_dpk);
+            }
+        }
+    }
+    matched_dpk.ok_or_else(|| ServerError::new(ErrorCode::VerificationFailed))
+}
+
+/// Resolve and strictly verify the active write-capable writer device public
+/// key (`DPK_d`) named in a submitted `BlobFreshnessCommitment` strictly
+/// BEFORE any write lock or DB transaction is acquired.
+///
+/// - Requires a persisted verified `WorkspaceAuthorityStatement` in which
+///   `signer_user_id` holds `Owner|Admin|Editor` (never `Viewer` or
+///   non-member) and `commitment.authority_seq <= authority.authority_seq`.
+/// - Requires the writer's latest verified `DeviceRosterStatement` to list
+///   `signer_device_id` as `Active` (never `Revoked` or unrostered) with
+///   `1 <= signer_root_generation <= roster.root_generation` and
+///   `1 <= signer_roster_seq <= roster.roster_seq`.
+/// - Strictly verifies the Ed25519 signature against that device's
+///   `ed25519_dpk` before returning.
+async fn resolve_writer_dpk(
+    state: &AppState,
+    workspace_id: &WorkspaceId,
+    statement_bytes: &[u8],
+) -> Result<[u8; 32], ServerError> {
+    let parsed: veil_crypto::signing::SignedStatement<
+        veil_crypto::signing::BlobFreshnessCommitment,
+    > = veil_crypto::signing::SignedStatement::decode(statement_bytes)
+        .map_err(|_| ServerError::new(ErrorCode::VerificationFailed))?;
+    let commitment = &parsed.statement;
+    let authority_record = state
+        .store()
+        .get_authority_statement(workspace_id.clone())
+        .await
+        .map_err(|err| match err.code() {
+            ErrorCode::NotFound => ServerError::new(ErrorCode::VerificationFailed),
+            _ => err,
+        })?;
+    let authority_signed: veil_crypto::signing::SignedStatement<
+        veil_crypto::signing::WorkspaceAuthorityStatement,
+    > = veil_crypto::signing::SignedStatement::decode(&authority_record.raw_bytes)
+        .map_err(|_| ServerError::new(ErrorCode::Internal))?;
+    let authority = authority_signed.statement;
+    check_unique_authority_members(&authority.members)?;
+    if commitment.authority_seq > authority.authority_seq {
+        return Err(ServerError::new(ErrorCode::VerificationFailed));
+    }
+    let writer_role = authority
+        .members
+        .iter()
+        .find(|m| m.user_id == commitment.signer_user_id)
+        .map(|m| m.role);
+    if !matches!(
+        writer_role,
+        Some(
+            veil_crypto::signing::WorkspaceRole::Owner
+                | veil_crypto::signing::WorkspaceRole::Admin
+                | veil_crypto::signing::WorkspaceRole::Editor
+        )
+    ) {
+        return Err(ServerError::new(ErrorCode::VerificationFailed));
+    }
+
+    let roster = load_verified_latest_roster(state, &commitment.signer_user_id)
+        .await?
+        .ok_or_else(|| ServerError::new(ErrorCode::VerificationFailed))?;
+    if commitment.signer_root_generation < 1
+        || commitment.signer_roster_seq < 1
+        || commitment.signer_root_generation > roster.root_generation
+        || commitment.signer_roster_seq > roster.roster_seq
+    {
+        return Err(ServerError::new(ErrorCode::VerificationFailed));
+    }
+    let device = roster
+        .devices
+        .iter()
+        .find(|d| d.device_id == commitment.signer_device_id)
+        .ok_or_else(|| ServerError::new(ErrorCode::VerificationFailed))?;
+    if device.status != veil_crypto::signing::DeviceStatus::Active {
+        return Err(ServerError::new(ErrorCode::VerificationFailed));
+    }
+    crate::verify::verify_blob_freshness_commitment(statement_bytes, &device.ed25519_dpk)?;
+    Ok(device.ed25519_dpk)
+}
+
 /// `POST /v1/workspaces/{id}/authority` — persist a strictly verified
-/// `WorkspaceAuthorityStatement` against the server-configured signer key.
+/// `WorkspaceAuthorityStatement` against the workspace Owner's pinned root
+/// key (`RSK_u`).
 async fn post_authority(
     State(state): State<AppState>,
     path: std::result::Result<axum::extract::Path<String>, PathRejection>,
@@ -859,8 +1160,10 @@ async fn post_authority(
     let workspace_id = workspace_id(&path.0)?;
     let raw = read_bounded_body(body).await?;
     let statement_bytes = decode_hex_body(&raw)?;
-    // Verify EXCLUSIVELY against the server-configured authority signer pk
-    // inside `put_authority_statement` (before any lock is acquired).
+    // Resolve and strictly verify against the workspace Owner's pinned RSK_u
+    // strictly BEFORE acquiring any write lock or DB transaction.
+    let owner_root_pk =
+        resolve_authority_signer_pk(&state, &workspace_id, &statement_bytes).await?;
     let record = state
         .store()
         .put_authority_statement(
@@ -868,7 +1171,7 @@ async fn post_authority(
                 workspace_id,
                 raw_bytes: statement_bytes,
             },
-            state.authority_signer_pk(),
+            &owner_root_pk,
         )
         .await?;
     Ok(Json(AuthorityStatementResponse {
@@ -878,7 +1181,8 @@ async fn post_authority(
 }
 
 /// `POST /v1/workspaces/{id}/wkek-commitment` — persist a strictly verified
-/// `WkekEpochCommitment` bound to the current epoch.
+/// `WkekEpochCommitment` signed by an active `Owner|Admin` rotator device
+/// key (`DPK_d`) and bound to the current epoch.
 async fn post_wkek_commitment(
     State(state): State<AppState>,
     path: std::result::Result<axum::extract::Path<String>, PathRejection>,
@@ -888,8 +1192,9 @@ async fn post_wkek_commitment(
     let workspace_id = workspace_id(&path.0)?;
     let raw = read_bounded_body(body).await?;
     let commitment_bytes = decode_hex_body(&raw)?;
-    // Verify EXCLUSIVELY against the server-configured authority signer pk
-    // inside `put_wkek_epoch_commitment` (before any lock is acquired).
+    // Resolve and strictly verify against an active Owner/Admin rotator DPK_d
+    // strictly BEFORE acquiring any write lock or DB transaction.
+    let rotator_dpk = resolve_rotator_dpk(&state, &workspace_id, &commitment_bytes).await?;
     let record = state
         .store()
         .put_wkek_epoch_commitment(
@@ -897,7 +1202,7 @@ async fn post_wkek_commitment(
                 workspace_id,
                 raw_bytes: commitment_bytes,
             },
-            state.authority_signer_pk(),
+            &rotator_dpk,
         )
         .await?;
     Ok(Json(WkekEpochCommitmentResponse {
@@ -982,6 +1287,9 @@ async fn post_rotate_wkek(
         serde_json::from_slice(&raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
     let commitment_raw_bytes = decode_hex_body(request.commitment_hex.as_bytes())?;
     let envelopes = parse_rotate_envelopes(&workspace_id, &request.envelopes)?;
+    // Resolve and strictly verify against an active Owner/Admin rotator DPK_d
+    // strictly BEFORE acquiring any write lock or DB transaction.
+    let rotator_dpk = resolve_rotator_dpk(&state, &workspace_id, &commitment_raw_bytes).await?;
     // Epoch binding, strict Ed25519 commitment verification, atomic epoch
     // retirement + activation, commitment persistence, and envelope inserts
     // all happen inside the store's single critical section.
@@ -990,7 +1298,7 @@ async fn post_rotate_wkek(
         .rotate_wkek_epoch(&WkekEpochRotation::new(
             workspace_id,
             commitment_raw_bytes,
-            *state.authority_signer_pk(),
+            rotator_dpk,
             envelopes,
         ))
         .await?;
@@ -1125,6 +1433,9 @@ async fn post_commitment(
     let request: CommitmentRequest =
         serde_json::from_slice(&raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
     let statement_raw_bytes = decode_hex_body(request.statement_hex.as_bytes())?;
+    // Resolve and strictly verify against the active write-capable writer
+    // device key (DPK_d) strictly BEFORE acquiring any write lock or DB tx.
+    let writer_dpk = resolve_writer_dpk(&state, &workspace_id, &statement_raw_bytes).await?;
     let commitment = state
         .store()
         .commit_blob_freshness(&BlobFreshnessCommitmentInput {
@@ -1132,7 +1443,7 @@ async fn post_commitment(
             resource_id: resource_id.clone(),
             expected_revision: request.expected_revision,
             statement_raw_bytes,
-            expected_signer_pk: *state.authority_signer_pk(),
+            expected_signer_pk: writer_dpk,
         })
         .await?;
     Ok(Json(CommitmentResponse {
@@ -1174,6 +1485,10 @@ async fn post_keys_rotate(
         serde_json::from_slice(&raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
     let commitment_raw_bytes = decode_hex_body(request.commitment_hex.as_bytes())?;
     let envelopes = parse_rotate_envelopes(&request.workspace_id, &request.envelopes)?;
+    // Resolve and strictly verify against an active Owner/Admin rotator DPK_d
+    // strictly BEFORE acquiring any write lock or DB transaction.
+    let rotator_dpk =
+        resolve_rotator_dpk(&state, &request.workspace_id, &commitment_raw_bytes).await?;
     // Fail closed on absent/stale epochs INSIDE the store's single atomic
     // critical section via `RotationPolicy::RequireActive` — never by a
     // handler-side pre-check that races with mark_wkek_epoch_stale across
@@ -1186,7 +1501,7 @@ async fn post_keys_rotate(
             &WkekEpochRotation::new(
                 request.workspace_id,
                 commitment_raw_bytes,
-                *state.authority_signer_pk(),
+                rotator_dpk,
                 envelopes,
             )
             .with_policy(crate::types::RotationPolicy::RequireActive),
@@ -2583,7 +2898,6 @@ mod tests {
         let mut config = crate::ServerConfig {
             database_url: None,
             bearer_token: Zeroizing::new(String::new()),
-            authority_signer_pk: Zeroizing::new([0x11u8; 32]),
             allow_in_memory: true,
             bind_addr: "127.0.0.1:0".to_owned(),
         };
@@ -2593,29 +2907,11 @@ mod tests {
     }
 
     #[test]
-    fn app_state_rejects_invalid_signer_pk() {
-        let store = Arc::new(crate::InMemoryKeyVaultStore::new());
-        // Identity/small-order torsion point must be rejected even when the
-        // config is constructed programmatically.
-        let mut weak = [0u8; 32];
-        weak[0] = 0x01;
-        let config = crate::ServerConfig {
-            database_url: None,
-            bearer_token: Zeroizing::new("token".to_owned()),
-            authority_signer_pk: Zeroizing::new(weak),
-            allow_in_memory: true,
-            bind_addr: "127.0.0.1:0".to_owned(),
-        };
-        check_state_rejected(store, &config);
-    }
-
-    #[test]
     fn app_state_debug_is_redacted() -> Result<(), crate::error::ServerError> {
         let store = Arc::new(crate::InMemoryKeyVaultStore::new());
         let config = crate::ServerConfig {
             database_url: Some(Zeroizing::new("postgres://secret-db".to_owned())),
             bearer_token: Zeroizing::new("super-secret-token".to_owned()),
-            authority_signer_pk: Zeroizing::new([0x11u8; 32]),
             allow_in_memory: true,
             bind_addr: "127.0.0.1:0".to_owned(),
         };

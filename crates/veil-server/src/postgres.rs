@@ -1023,6 +1023,25 @@ impl IdentityStore for PostgresIdentityStore {
         }
     }
 
+    async fn get_latest_identity_root(&self, user_id: &UserId) -> Result<IdentityRootKey> {
+        let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT root_generation, root_pk FROM identity_root_keys \
+             WHERE user_id = $1 ORDER BY root_generation DESC LIMIT 1",
+        )
+        .bind(user_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        match row {
+            Some((stored_generation, stored_pk)) => Ok(IdentityRootKey {
+                user_id: user_id.clone(),
+                root_generation: u64_try(stored_generation)?,
+                root_pk: to_sha256(stored_pk)?,
+            }),
+            None => Err(crate::store::not_found()),
+        }
+    }
+
     async fn put_device_roster(
         &self,
         user_id: &UserId,
