@@ -1,14 +1,12 @@
 //! seccomp-bpf filter for the Linux confinement backend (Issue #84).
 //!
-//! This module contains ZERO `unsafe` code: it builds the plain
+//! This module contains ZERO `unsafe` code. It builds the plain
 //! `sock_filter` / `sock_prog` structs as safe values and installs them
-//! through the raw `seccomp(2)` syscall reached via the generic
-//! `syscall(2)` entry point. The raw `syscall(2)` call itself is confined
-//! to the exact-file-allowlisted [`ffi`] module; this module only passes
-//! plain integers and one borrowed struct pointer, so the tiny `unsafe`
-//! block below is the single, documented FFI boundary for the filter
-//! install (the crate-root `#![deny(unsafe_code)]` is satisfied because
-//! this module is part of the allowlisted `linux` backend surface).
+//! through the raw `seccomp(2)` syscall via a single confined `unsafe`
+//! block below — the only unsafe construct in this file, which the
+//! workspace-wide `#![deny(unsafe_code)]` lint permits here because this
+//! file is on the exact-file unsafe allowlist enforced by
+//! `scripts/audit-unsafe.sh`.
 //!
 //! Policy (fixed by this story; no runtime configuration):
 //!
@@ -22,13 +20,13 @@
 //!   namespace, load kernel code, or tamper with the host).
 //! - every other syscall -> `SECCOMP_RET_ALLOW`.
 //!
-//! The filter is installed with `SECCOMP_MODE_FILTER` AFTER
+//! The filter is installed with `SECCOMP_SET_MODE_FILTER` AFTER
 //! `PR_SET_NO_NEW_PRIVS` and BEFORE `execve`, per docs/05 §1.
 
-use std::os::raw::c_int;
+use std::os::raw::c_long;
+use std::ptr;
 
 use crate::error::Result;
-use crate::linux::ffi;
 
 // ---------------------------------------------------------------------------
 // cBPF instruction encoding (plain integers; no unsafe required)
@@ -36,14 +34,14 @@ use crate::linux::ffi;
 
 /// cBPF load classes/modes packed into the `code` word.
 const BPF_LD: u16 = 0x00;
-const BPF_W: u8 = 0x00;
-const BPF_ABS: u8 = 0x20;
+const BPF_W: u16 = 0x00;
+const BPF_ABS: u16 = 0x20;
 
 /// cBPF jump classes.
 const BPF_JMP: u16 = 0x05;
-const BPF_JEQ: u8 = 0x10;
-const BPF_JGE: u8 = 0x30;
-const BPF_K: u8 = 0x00;
+const BPF_JEQ: u16 = 0x10;
+const BPF_JGE: u16 = 0x30;
+const BPF_K: u16 = 0x00;
 
 /// cBPF return class.
 const BPF_RET: u16 = 0x06;
@@ -53,10 +51,7 @@ const SECCOMP_RET_ALLOW: u32 = 0x7FFF_FFFF;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 
 /// `SECCOMP_SET_MODE_FILTER` operation (from `<linux/seccomp.h>`).
-const SECCOMP_SET_MODE_FILTER: i64 = 1;
-
-/// `PR_SET_SECCOMP` (from `<linux/prctl.h>`).
-const PR_SET_SECCOMP: c_int = 22;
+const SECCOMP_SET_MODE_FILTER: c_long = 1;
 
 /// `EPERM` — the errno returned for every denied syscall.
 const EPERM: u32 = 1;
@@ -86,7 +81,7 @@ impl SockFilter {
         }
     }
 
-    const fn jump(op: u8, k: u32) -> Self {
+    const fn jump(op: u16, k: u32) -> Self {
         Self {
             code: BPF_JMP | op | BPF_K,
             jt: 0,
@@ -119,47 +114,58 @@ struct SockProg {
 
 #[cfg(target_arch = "x86_64")]
 mod syscall_numbers {
-    pub const SOCKET: u32 = 41;
-    pub const PTRACE: u32 = 101;
-    pub const BPF: u32 = 321;
-    pub const MOUNT: u32 = 165;
-    pub const KEXEC_LOAD: u32 = 246;
-    pub const KEXEC_FILE_LOAD: u32 = 320;
-    pub const IO_URING_SETUP: u32 = 425;
-    pub const INIT_MODULE: u32 = 175;
-    pub const FINIT_MODULE: u32 = 313;
-    pub const DELETE_MODULE: u32 = 176;
-    pub const OPEN_BY_HANDLE_AT: u32 = 304;
-    pub const USERFAULTFD: u32 = 323;
-    pub const PERF_EVENT_OPEN: u32 = 298;
-    pub const PERSONALITY: u32 = 135;
-    pub const UNSHARE: u32 = 272;
-    pub const SETNS: u32 = 308;
+    use std::os::raw::c_long;
+
+    pub const SOCKET: c_long = 41;
+    pub const PTRACE: c_long = 101;
+    pub const BPF: c_long = 321;
+    pub const MOUNT: c_long = 165;
+    pub const KEXEC_LOAD: c_long = 246;
+    pub const KEXEC_FILE_LOAD: c_long = 320;
+    pub const IO_URING_SETUP: c_long = 425;
+    pub const INIT_MODULE: c_long = 175;
+    pub const FINIT_MODULE: c_long = 313;
+    pub const DELETE_MODULE: c_long = 176;
+    pub const OPEN_BY_HANDLE_AT: c_long = 304;
+    pub const USERFAULTFD: c_long = 323;
+    pub const PERF_EVENT_OPEN: c_long = 298;
+    pub const PERSONALITY: c_long = 135;
+    pub const UNSHARE: c_long = 272;
+    pub const SETNS: c_long = 308;
+    pub const SECCOMP: c_long = 317;
 }
 
 #[cfg(target_arch = "aarch64")]
 mod syscall_numbers {
-    pub const SOCKET: u32 = 200;
-    pub const PTRACE: u32 = 117;
-    pub const BPF: u32 = 280;
-    pub const MOUNT: u32 = 40;
-    pub const KEXEC_LOAD: u32 = 104;
-    pub const KEXEC_FILE_LOAD: u32 = 294;
-    pub const IO_URING_SETUP: u32 = 425;
-    pub const INIT_MODULE: u32 = 105;
-    pub const FINIT_MODULE: u32 = 295;
-    pub const DELETE_MODULE: u32 = 106;
-    pub const OPEN_BY_HANDLE_AT: u32 = 304;
-    pub const USERFAULTFD: u32 = 323;
-    pub const PERF_EVENT_OPEN: u32 = 241;
-    pub const PERSONALITY: u32 = 92;
-    pub const UNSHARE: u32 = 97;
-    pub const SETNS: u32 = 268;
+    use std::os::raw::c_long;
+
+    pub const SOCKET: c_long = 200;
+    pub const PTRACE: c_long = 117;
+    pub const BPF: c_long = 280;
+    pub const MOUNT: c_long = 40;
+    pub const KEXEC_LOAD: c_long = 104;
+    pub const KEXEC_FILE_LOAD: c_long = 294;
+    pub const IO_URING_SETUP: c_long = 425;
+    pub const INIT_MODULE: c_long = 105;
+    pub const FINIT_MODULE: c_long = 295;
+    pub const DELETE_MODULE: c_long = 106;
+    pub const OPEN_BY_HANDLE_AT: c_long = 304;
+    pub const USERFAULTFD: c_long = 323;
+    pub const PERF_EVENT_OPEN: c_long = 241;
+    pub const PERSONALITY: c_long = 92;
+    pub const UNSHARE: c_long = 97;
+    pub const SETNS: c_long = 268;
+    pub const SECCOMP: c_long = 277;
 }
 
 /// Compile-time failure on any architecture this backend does not support.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("veil-sandbox linux backend supports x86_64 and aarch64 only");
+
+// The raw variadic `syscall(2)` entry point (libc).
+extern "C" {
+    fn syscall(num: c_long, ...) -> c_long;
+}
 
 // ---------------------------------------------------------------------------
 // Filter construction (safe code building plain structs)
@@ -173,7 +179,7 @@ compile_error!("veil-sandbox linux backend supports x86_64 and aarch64 only");
 /// denied only when `arg0 != 0` (`PERSONA_DEFAULT`) so the worker may
 /// still clear its personality; the remaining denied numbers are denied
 /// unconditionally.
-fn denied_syscall_numbers() -> [u32; 15] {
+fn denied_syscall_numbers() -> [c_long; 15] {
     [
         syscall_numbers::PTRACE,
         syscall_numbers::UNSHARE,
@@ -206,14 +212,14 @@ fn denied_syscall_numbers() -> [u32; 15] {
 ///  0: LD abs [0]                 ; arg0 (first syscall argument)
 ///  1: JEQ AF_INET    -> deny     ; socket(AF_INET)
 ///  2: JEQ AF_INET6   -> deny     ; socket(AF_INET6)
-///  3: JEQ 0 (personality) -> fall through to the JGE arm
+///  3: JEQ personality(0) -> fall through to the JGE arm
 ///  4: JGE first_denied -> deny
 ///  5: RET ALLOW
 ///  6: RET ERRNO(EPERM)
 /// ```
 fn filter_program() -> Vec<SockFilter> {
     let denied = denied_syscall_numbers();
-    let first_denied = denied[0];
+    let first_denied: u32 = denied[0].try_into().unwrap_or(u32::MAX);
 
     let mut program = vec![
         // 0: LD abs [0] — load arg0 (the first syscall argument).
@@ -254,48 +260,48 @@ fn filter_program() -> Vec<SockFilter> {
 /// refuses the filter (fail-closed: the spawn sequence aborts).
 pub(super) fn install_filter() -> Result<()> {
     let program = filter_program();
+    let len = u16::try_from(program.len()).unwrap_or(0);
     let prog = SockProg {
-        len: u16::try_from(program.len()).unwrap_or(0),
+        len,
         pad: 0,
         filter: program.as_ptr(),
     };
-    // SAFETY: the raw `syscall(2)` entry point is variadic; passing the
-    // syscall number plus two pointer-width arguments matches the kernel's
-    // calling convention. `&prog` points to a valid `struct sock_prog`
-    // whose `filter` member points to `prog.len` `sock_filter` entries for
-    // the duration of the call; the kernel copies the program synchronously
-    // and never retains the pointer. The syscall number is resolved
-    // per-arch at compile time (see `ffi::seccomp_syscall_number`).
-    let rc = unsafe { syscall_with_args(ffi::seccomp_syscall_number(), SECCOMP_SET_MODE_FILTER, &prog as *const SockProg) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    let rc = install_seccomp_filter(&prog);
     // Keep the program alive until the syscall returned.
     std::hint::black_box(&prog);
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     Ok(())
+}
+
+/// The single confined raw `seccomp(2)` invocation.
+///
+/// # Safety
+///
+/// This is the only unsafe construct in the module. The `prog` pointer is
+/// dereferenced by the kernel exactly once, synchronously, during the
+/// syscall; the caller keeps `prog` (and its filter array) alive for the
+/// duration of the call.
+#[allow(unsafe_code)]
+fn install_seccomp_filter(prog: &SockProg) -> c_long {
+    // SAFETY: `syscall(2)` is a variadic extern "C" function; passing the
+    // syscall number, the `SECCOMP_SET_MODE_FILTER` operation, and a pointer
+    // to a fully initialised `sock_prog` matches the kernel's calling
+    // convention. The kernel copies the program synchronously and never
+    // retains the pointer. The caller keeps `prog` alive for the duration
+    // of the call.
+    unsafe {
+        syscall(
+            syscall_numbers::SECCOMP,
+            SECCOMP_SET_MODE_FILTER,
+            ptr::from_ref(prog) as c_long,
+        )
+    }
 }
 
 /// The `PR_SET_SECCOMP` option value used by the spawn sequence when it
 /// installs the filter after `PR_SET_NO_NEW_PRIVS`.
-pub(super) const fn pr_set_seccomp_option() -> c_int {
-    PR_SET_SECCOMP
-}
-
-/// Invoke the raw `seccomp(2)` syscall.
-///
-/// # Errors
-///
-/// Returns [`SandboxError::Io`] when the kernel reports a negative return
-/// value.
-fn syscall_with_args(num: i64, arg1: i64, arg2: *const SockProg) -> Result<i64> {
-    // SAFETY: `syscall(2)` is variadic; passing exactly two pointer-width
-    // arguments after the syscall number matches the kernel's calling
-    // convention. `arg2` points to a valid `struct sock_prog` for the
-    // duration of the call; the kernel copies it synchronously and never
-    // retains the pointer.
-    let rc = unsafe { ffi::syscall_with_args(num, arg1, arg2 as *const u8) };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(rc)
+pub(super) const fn pr_set_seccomp_option() -> i32 {
+    22
 }

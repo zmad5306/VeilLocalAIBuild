@@ -239,6 +239,11 @@ fn run_child_confinement(executable: &str, max_scratch_bytes: u64, root: &Path) 
     apply_rlimits(max_scratch_bytes)?;
     ffi::prctl2(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?;
 
+    // 8b. Install the seccomp-bpf filter: after PR_SET_NO_NEW_PRIVS and
+    //     before execve, per docs/05 §1. Fail-closed: if the kernel
+    //     refuses the filter the child never execs the target.
+    crate::linux::install_seccomp_filter()?;
+
     // 9. Exec the policy executable with a NULL environment.
     let exe = CString::new(executable.as_bytes())
         .map_err(|_| SandboxError::invalid_component("executable-contains-nul"))?;
