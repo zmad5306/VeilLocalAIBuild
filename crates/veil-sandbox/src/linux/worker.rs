@@ -7,6 +7,12 @@
 //! zombies, or unencrypted scratch. The transport reuses the authenticated
 //! [`VmemChannel`] over the anonymous stdin/stdout pipes, so the posture
 //! manager's submit/read seams are unchanged.
+//!
+//! The Linux namespace backend's spawn orchestration is wired into the
+//! executor seam in a later story of Issue #84; until then the module is
+//! compiled but not yet called from the public executor path, so the
+//! workspace-wide `dead_code` deny policy is relaxed at module scope.
+#![allow(dead_code)]
 
 use crate::error::{Result, SandboxError};
 use crate::executor::SandboxWorker;

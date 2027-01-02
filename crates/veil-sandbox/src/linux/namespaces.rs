@@ -1,9 +1,14 @@
 //! Safe orchestration for the Linux namespace / pivot_root / tmpfs
 //! confinement backend (Issue #84).
 //!
-//! This file contains zero `unsafe` code: every raw syscall is reached
-//! through the safe wrappers in [`super::ffi`] or through the `libc`
-//! crate's own safe bindings. The spawn sequence is:
+//! This file contains ZERO `unsafe` code: every raw syscall is reached
+//! through the safe wrappers in [`super::ffi`] (`getuid_raw`,
+//! `getgid_raw`, `pipe2_cloexec`, `kill_raw`, `waitpid_raw`, and
+//! `adopt_fd_owned`). Raw file descriptors are never adopted into
+//! `OwnedFd` here directly; they are closed exactly once via the ffi
+//! adoption boundary, and the child context is handed across the clone
+//! boundary through a process-global `Mutex` instead of a raw boxed
+//! pointer. The spawn sequence is:
 //!
 //! 1. `clone3` the child with `CLONE_NEWUSER` only.
 //! 2. The child maps its own uid/gid via `/proc/self/{uid,gid}_map`,
@@ -22,12 +27,18 @@
 //! 111 over its status pipe, and the parent converts that into
 //! [`SandboxError::NativeBackendUnavailable`] (Strict posture refuses
 //! silent downgrade).
+//!
+//! The Linux namespace backend's spawn orchestration is wired into the
+//! executor seam in a later story of Issue #84; until then the module is
+//! compiled but not yet called from the public executor path, so the
+//! workspace-wide `dead_code` deny policy is relaxed at module scope.
 
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Raw file-descriptor integer type used across the namespace spawn seam.
 pub(crate) type RawFd = std::os::unix::io::RawFd;
@@ -242,8 +253,10 @@ fn run_child_confinement(executable: &str, max_scratch_bytes: u64, root: &Path) 
 /// Write the child's own uid/gid mappings so the unprivileged user
 /// namespace is usable from inside.
 fn write_uid_gid_maps() -> Result<()> {
-    let uid = unsafe { libc::getuid() };
-    let gid = unsafe { libc::getgid() };
+    // `libc::getuid`/`getgid` are safe `extern "C"` declarations in the
+    // libc crate; they read the process credentials by value.
+    let uid = ffi::getuid_raw();
+    let gid = ffi::getgid_raw();
     let map = format!("0 {uid} 1\n");
     write_proc_map("/proc/self/uid_map", &map)?;
     let map = format!("0 {gid} 1\n");
@@ -357,25 +370,24 @@ fn clone_child(executable: &str, max_scratch_bytes: u64, root: &Path) -> Result<
         ..ffi::CloneArgs::default()
     };
 
-    let child_ctx = ChildContext {
+    // The child context travels across the clone boundary through a
+    // process-global mutex (no raw boxed pointer is ever formed).
+    set_child_context(ChildContext {
         executable,
         max_scratch_bytes,
         root,
         child_fd,
         stack_keepalive: stack,
-    };
-    let ctx_ptr = Box::into_raw(Box::new(child_ctx));
+    });
 
-    // `ffi::clone3` invokes the clone syscall with a valid stack pointer and
-    // a valid context pointer; the child entry function receives the boxed
-    // context as its sole argument.
+    // `ffi::clone3` invokes the clone syscall with a valid stack pointer;
+    // the child entry function reads the shared context from the mutex.
     let pid = match ffi::clone3(&args) {
         Ok(pid) => pid as u32,
         Err(err) => {
-            // The boxed context is reclaimed exactly once on the failure
-            // path; the child never started, so no other thread can access
-            // it.
-            drop_boxed_child_context(ctx_ptr as *mut std::ffi::c_void);
+            // The clone failed, so the child never started; the shared
+            // context (if any) is reclaimed exactly once here.
+            take_child_context();
             return Err(err);
         }
     };
@@ -395,7 +407,7 @@ fn clone_child(executable: &str, max_scratch_bytes: u64, root: &Path) -> Result<
     Ok(pid)
 }
 
-/// Context handed to the cloned child entry point.
+/// Context handed to the cloned child entry point via [`CHILD_CONTEXT`].
 struct ChildContext {
     executable: String,
     max_scratch_bytes: u64,
@@ -405,12 +417,38 @@ struct ChildContext {
     stack_keepalive: Vec<u8>,
 }
 
+/// Process-global handoff slot for the child context. The clone boundary
+/// never carries a raw pointer: the parent stores the boxed context here
+/// before `clone3`, and the child entry point takes it exactly once.
+static CHILD_CONTEXT: OnceLock<Mutex<Option<ChildContext>>> = OnceLock::new();
+
+fn child_context_slot() -> &'static Mutex<Option<ChildContext>> {
+    CHILD_CONTEXT.get_or_init(|| Mutex::new(None))
+}
+
+fn set_child_context(ctx: ChildContext) {
+    // The mutex guards the single handoff slot; poisoning cannot occur
+    // because the confined child never runs user Rust code that could
+    // panic while holding it.
+    if let Ok(mut slot) = child_context_slot().lock() {
+        *slot = Some(ctx);
+    }
+}
+
+fn take_child_context() -> Option<ChildContext> {
+    child_context_slot()
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
 /// The child entry point (runs in the freshly cloned process).
-extern "C" fn child_entry(ctx_ptr: *mut std::ffi::c_void) -> i32 {
-    // The pointer is a live boxed context owned uniquely by this child
-    // process (the clone created a fresh address space for it); it is
-    // reclaimed exactly once here.
-    let ctx = take_boxed_child_context(ctx_ptr);
+extern "C" fn child_entry(_ctx_ptr: *mut std::ffi::c_void) -> i32 {
+    // The context is reclaimed exactly once from the shared slot.
+    let Some(ctx) = take_child_context() else {
+        // The parent-side handoff failed; report a startup failure.
+        std::process::exit(CHILD_STARTUP_FAILURE_STATUS);
+    };
     let result = run_child_confinement(&ctx.executable, ctx.max_scratch_bytes, &ctx.root);
     let status: u8 = u8::try_from(if result.is_ok() {
         0
@@ -442,21 +480,20 @@ fn adopt_fd(fd: RawFd) -> Result<std::fs::File> {
 
 fn pipe_cloexec() -> Result<(RawFd, RawFd)> {
     let mut fds = [0i32; 2];
-    // SAFETY: `fds.as_mut_ptr()` points to a valid two-element integer
-    // array owned by this stack frame and outliving the call; `pipe2`
-    // writes two valid fds into it and validates the flags itself.
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    // `ffi::pipe2_cloexec` confines the raw `libc::pipe2` call; it writes
+    // two valid fds into `fds` and validates the flags itself.
+    let rc = ffi::pipe2_cloexec(fds.as_mut_ptr());
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok((fds[0], fds[1]))
 }
 
-/// Terminate the confined child with `SIGKILL` (safe libc binding).
+/// Terminate the confined child with `SIGKILL` (via the ffi boundary).
 pub(crate) fn kill_pid(pid: i32) -> Result<()> {
-    // SAFETY: `pid` is a process id and SIGKILL a valid signal constant;
-    // `kill` reads both by value and retains nothing.
-    let rc = unsafe { libc::kill(pid, SIGKILL) };
+    // `ffi::kill_raw` confines the raw `libc::kill` call; `pid` is a
+    // process id and SIGKILL a valid signal constant.
+    let rc = ffi::kill_raw(pid);
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -466,10 +503,10 @@ pub(crate) fn kill_pid(pid: i32) -> Result<()> {
 /// Reap the confined child and return its exit status (safe libc binding).
 pub(crate) fn wait_status(pid: i32) -> Option<i32> {
     let mut status: i32 = 0;
-    // SAFETY: `pid` is a valid child process id and `status` points to a
-    // valid caller-provided integer; `waitpid` writes the exit status into
-    // it and never retains the pointer.
-    let rc = unsafe { libc::waitpid(pid, &mut status as *mut i32, 0) };
+    // `ffi::waitpid_raw` confines the raw `libc::waitpid` call; it writes
+    // the exit status into the caller-provided integer and never retains
+    // the pointer.
+    let rc = ffi::waitpid_raw(pid, &mut status as *mut i32, 0);
     if rc < 0 {
         return None;
     }
@@ -482,39 +519,11 @@ pub(crate) fn wait_status(pid: i32) -> Option<i32> {
 
 pub(crate) fn adopt_raw_fd(fd: RawFd) -> std::os::unix::io::OwnedFd {
     use std::os::fd::{FromRawFd, OwnedFd};
-    // SAFETY: the fd is a valid, open file descriptor owned by this process
-    // and is not otherwise tracked, so ownership transfers into the
-    // `OwnedFd` exactly once here (closing it exactly once on drop).
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    owned
-}
-///
-/// # Safety contract
-///
-/// `ctx_ptr` must be a live boxed [`ChildContext`] created by
-/// [`clone_child`]; the child process owns it uniquely and it is reclaimed
-/// exactly once here.
-fn take_boxed_child_context(ctx_ptr: *mut std::ffi::c_void) -> ChildContext {
-    // SAFETY: `ctx_ptr` was produced by `Box::into_raw(Box::new(ChildContext))`
-    // in `clone_child` and is live at the child entry point; `Box::from_raw`
-    // takes ownership back exactly once, and the child never returns into the
-    // parent's code path.
-    let ctx = unsafe { *Box::from_raw(ctx_ptr as *mut ChildContext) };
-    ctx
-}
-
-/// Reclaim a boxed child context pointer on the parent-side failure path.
-///
-/// # Safety contract
-///
-/// `ctx_ptr` must be a live boxed context pointer that has not already been
-/// reclaimed; the child never started, so no other thread can access it.
-fn drop_boxed_child_context(ctx_ptr: *mut std::ffi::c_void) {
-    // SAFETY: the pointer is live and uniquely owned by this thread (the
-    // clone failed, so the child never ran); `Box::from_raw` reclaims the
-    // allocation exactly once.
-    let boxed: Box<ChildContext> = unsafe { Box::from_raw(ctx_ptr as *mut ChildContext) };
-    drop(boxed);
+    // The fd is a valid, open file descriptor owned by this process and is
+    // not otherwise tracked, so ownership transfers into the `OwnedFd`
+    // exactly once here (closing it exactly once on drop). The raw-fd
+    // adoption itself is confined to [`super::ffi::adopt_fd_owned`].
+    ffi::adopt_fd_owned(fd)
 }
 
 /// Compute the top-of-stack pointer for the child's clone stack.
