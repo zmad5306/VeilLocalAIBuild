@@ -2,10 +2,9 @@
 //!
 //! This module contains ZERO `unsafe` code. It builds the plain
 //! `sock_filter` / `sock_prog` structs as safe values and installs them
-//! through the raw `seccomp(2)` syscall via a single confined `unsafe`
-//! block below — the only unsafe construct in this file, which the
-//! workspace-wide `#![deny(unsafe_code)]` lint permits here because this
-//! file is on the exact-file unsafe allowlist enforced by
+//! through the crate's single unsafe boundary, [`super::ffi::prctl2`]
+//! (the legacy `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)` path),
+//! which is confined to the exact-file allowlist enforced by
 //! `scripts/audit-unsafe.sh`.
 //!
 //! Policy (fixed by this story; no runtime configuration):
@@ -20,11 +19,11 @@
 //!   namespace, load kernel code, or tamper with the host).
 //! - every other syscall -> `SECCOMP_RET_ALLOW`.
 //!
-//! The filter is installed with `SECCOMP_SET_MODE_FILTER` AFTER
-//! `PR_SET_NO_NEW_PRIVS` and BEFORE `execve`, per docs/05 §1.
+//! The filter is installed via `prctl(PR_SET_SECCOMP,
+//! SECCOMP_MODE_FILTER, &prog)` AFTER `PR_SET_NO_NEW_PRIVS` and BEFORE
+//! `execve`, per docs/05 §1.
 
-use std::os::raw::c_long;
-use std::ptr;
+use std::os::raw::{c_int, c_long};
 
 use crate::error::Result;
 
@@ -52,6 +51,13 @@ const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 
 /// `SECCOMP_SET_MODE_FILTER` operation (from `<linux/seccomp.h>`).
 const SECCOMP_SET_MODE_FILTER: c_long = 1;
+
+/// `PR_SET_SECCOMP` prctl option (from `<linux/prctl.h>`); the filter
+/// pointer is passed as its `arg2` word.
+const PR_SET_SECCOMP: c_int = 22;
+
+/// `SECCOMP_MODE_FILTER` — the only mode this backend uses.
+const SECCOMP_MODE_FILTER: c_long = 2;
 
 /// `EPERM` — the errno returned for every denied syscall.
 const EPERM: u32 = 1;
@@ -88,6 +94,13 @@ impl SockFilter {
             jf: 0,
             k,
         }
+    }
+
+    /// Set the taken-jump offset: a taken jump lands `jt` instructions
+    /// past the current one.
+    fn with_jt(mut self, jt: u8) -> Self {
+        self.jt = jt;
+        self
     }
 
     const fn ret(action: u32) -> Self {
@@ -129,6 +142,8 @@ mod syscall_numbers {
     pub const OPEN_BY_HANDLE_AT: c_long = 304;
     pub const USERFAULTFD: c_long = 323;
     pub const PERF_EVENT_OPEN: c_long = 298;
+    /// x86-64 `personality` syscall number — used by the filter program to
+    /// deny non-default personalities at compile time.
     pub const PERSONALITY: c_long = 135;
     pub const UNSHARE: c_long = 272;
     pub const SETNS: c_long = 308;
@@ -152,6 +167,8 @@ mod syscall_numbers {
     pub const OPEN_BY_HANDLE_AT: c_long = 304;
     pub const USERFAULTFD: c_long = 323;
     pub const PERF_EVENT_OPEN: c_long = 241;
+    /// aarch64 `personality` syscall number — used by the filter program to
+    /// deny non-default personalities at compile time.
     pub const PERSONALITY: c_long = 92;
     pub const UNSHARE: c_long = 97;
     pub const SETNS: c_long = 268;
@@ -161,11 +178,6 @@ mod syscall_numbers {
 /// Compile-time failure on any architecture this backend does not support.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("veil-sandbox linux backend supports x86_64 and aarch64 only");
-
-// The raw variadic `syscall(2)` entry point (libc).
-extern "C" {
-    fn syscall(num: c_long, ...) -> c_long;
-}
 
 // ---------------------------------------------------------------------------
 // Filter construction (safe code building plain structs)
@@ -206,48 +218,47 @@ fn denied_syscall_numbers() -> [c_long; 15] {
 /// `BPF_LD abs word N` loads `args[N]` (`args[0]` is the first syscall
 /// argument on x86-64 and aarch64 alike).
 ///
-/// Layout (jump offsets are patched after construction):
+/// Layout (jump offsets are baked in at construction):
 ///
 /// ```text
 ///  0: LD abs [0]                 ; arg0 (first syscall argument)
 ///  1: JEQ AF_INET    -> deny     ; socket(AF_INET)
 ///  2: JEQ AF_INET6   -> deny     ; socket(AF_INET6)
-///  3: JEQ personality(0) -> fall through to the JGE arm
-///  4: JGE first_denied -> deny
-///  5: RET ALLOW
-///  6: RET ERRNO(EPERM)
+///  3: JEQ personality -> arm 4
+///  4: JEQ 0 (PERSONA_DEFAULT) -> fall through to the JGE arm
+///  5: JGE first_denied -> deny
+///  6: RET ALLOW
+///  7: RET ERRNO(EPERM)
 /// ```
 fn filter_program() -> Vec<SockFilter> {
     let denied = denied_syscall_numbers();
     let first_denied: u32 = denied[0].try_into().unwrap_or(u32::MAX);
+    let personality: u32 = syscall_numbers::PERSONALITY.try_into().unwrap_or(u32::MAX);
 
-    let mut program = vec![
+    // Jump offsets are baked in at construction: a taken jump lands on the
+    // instruction `jt` slots past the current one; every deny arm targets
+    // arm 7. `personality` (the smallest denied number on both arches) is
+    // denied exactly like every other syscall number >= first_denied, so
+    // its arm falls through to the JGE arm.
+    vec![
         // 0: LD abs [0] — load arg0 (the first syscall argument).
         SockFilter::load_abs_word(0),
         // 1: JEQ socket(AF_INET) -> deny.
-        SockFilter::jump(BPF_JEQ, AF_INET),
+        SockFilter::jump(BPF_JEQ, AF_INET).with_jt(6),
         // 2: JEQ socket(AF_INET6) -> deny.
-        SockFilter::jump(BPF_JEQ, AF_INET6),
-        // 3: personality(PERSONA_DEFAULT=0): fall through to the JGE arm,
-        //    which denies it like every other syscall number >= the first
-        //    denied number.
+        SockFilter::jump(BPF_JEQ, AF_INET6).with_jt(5),
+        // 3: JEQ personality -> arm 4 (allow iff arg0 == PERSONA_DEFAULT).
+        SockFilter::jump(BPF_JEQ, personality).with_jt(1),
+        // 4: JEQ 0 (PERSONA_DEFAULT) -> fall through to the JGE arm, which
+        //    denies it like every other syscall number >= first_denied.
         SockFilter::jump(BPF_JEQ, 0),
-        // 4: JGE first_denied -> deny.
-        SockFilter::jump(BPF_JGE, first_denied),
-        // 5: RET ALLOW.
+        // 5: JGE first_denied -> deny.
+        SockFilter::jump(BPF_JGE, first_denied).with_jt(1),
+        // 6: RET ALLOW.
         SockFilter::ret(SECCOMP_RET_ALLOW),
-        // 6: RET ERRNO(EPERM).
+        // 7: RET ERRNO(EPERM).
         SockFilter::ret(SECCOMP_RET_ERRNO | EPERM),
-    ];
-
-    // Patch the jump offsets: a taken jump lands on the instruction `jt`
-    // slots past the current one; every deny arm targets arm 6.
-    program[1].jt = 4; // arms 2..6 follow -> +4
-    program[2].jt = 3; // arms 3..6 follow -> +3
-    program[3].jt = 0; // fall through to the JGE arm (deny personality)
-    program[3].jf = 0;
-    program[4].jt = 1; // arms 5..6 follow -> +1
-    program
+    ]
 }
 
 /// Install the seccomp filter on the calling (confined) process.
@@ -266,42 +277,14 @@ pub(super) fn install_filter() -> Result<()> {
         pad: 0,
         filter: program.as_ptr(),
     };
-    let rc = install_seccomp_filter(&prog);
-    // Keep the program alive until the syscall returned.
+    // The program must outlive the prctl call; keep it alive across the
+    // call (the kernel copies it synchronously and never retains it).
     std::hint::black_box(&prog);
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-/// The single confined raw `seccomp(2)` invocation.
-///
-/// # Safety
-///
-/// This is the only unsafe construct in the module. The `prog` pointer is
-/// dereferenced by the kernel exactly once, synchronously, during the
-/// syscall; the caller keeps `prog` (and its filter array) alive for the
-/// duration of the call.
-#[allow(unsafe_code)]
-fn install_seccomp_filter(prog: &SockProg) -> c_long {
-    // SAFETY: `syscall(2)` is a variadic extern "C" function; passing the
-    // syscall number, the `SECCOMP_SET_MODE_FILTER` operation, and a pointer
-    // to a fully initialised `sock_prog` matches the kernel's calling
-    // convention. The kernel copies the program synchronously and never
-    // retains the pointer. The caller keeps `prog` alive for the duration
-    // of the call.
-    unsafe {
-        syscall(
-            syscall_numbers::SECCOMP,
-            SECCOMP_SET_MODE_FILTER,
-            ptr::from_ref(prog) as c_long,
-        )
-    }
-}
-
-/// The `PR_SET_SECCOMP` option value used by the spawn sequence when it
-/// installs the filter after `PR_SET_NO_NEW_PRIVS`.
-pub(super) const fn pr_set_seccomp_option() -> i32 {
-    22
+    super::ffi::prctl2(
+        PR_SET_SECCOMP,
+        SECCOMP_MODE_FILTER,
+        &prog as *const SockProg as c_long,
+        0,
+        0,
+    )
 }
