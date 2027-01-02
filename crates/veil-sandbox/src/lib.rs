@@ -22,6 +22,7 @@
 
 pub mod error;
 pub mod executor;
+pub mod macos;
 pub mod policy;
 pub mod posture;
 pub mod scratch;
