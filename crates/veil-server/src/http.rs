@@ -17,7 +17,7 @@
 //! - Bearer authentication runs in an Axum middleware layer BEFORE any
 //!   `Path`/body extractor, and `PathRejection` is mapped to a JSON
 //!   `400 {"error":"INVALID_INPUT"}` body — never Axum's plaintext rejection.
-//! - Ed25519 statements are verified per role strictly before any write lock
+//! - Ed25519 statements are verified per-role strictly before any write lock
 //!   or DB transaction (`docs/architecture/02-cryptography-and-key-lifecycle.md`
 //!   §5.2): `WorkspaceAuthorityStatement` against the workspace Owner's pinned
 //!   root key (`RSK_u`), `WkekEpochCommitment` / rotation routes against an
@@ -494,6 +494,10 @@ impl AppState {
     /// rejected even when the [`ServerConfig`] was constructed
     /// programmatically.
     ///
+    /// Per-role statement verification keys are resolved from the
+    /// [`DynIdentityStore`] and the verified `WorkspaceAuthorityStatement`
+    /// inside the HTTP handlers — no process-global signer key exists.
+    ///
     /// # Errors
     ///
     /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
@@ -668,8 +672,7 @@ impl AppState {
 /// # Errors
 ///
 /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
-/// empty/whitespace-only or the signer key is not a valid, non-weak
-/// Ed25519 verifying key (fail-closed re-validation in
+/// empty/whitespace-only (fail-closed re-validation in
 /// [`AppState::with_auth_stores`]).
 pub fn build_in_memory_state(config: &ServerConfig) -> Result<AppState, ServerError> {
     let (account_identity_store, session_store) = crate::in_memory_identity_session_pair();
@@ -1149,6 +1152,7 @@ async fn resolve_writer_dpk(
 }
 
 /// `POST /v1/workspaces/{id}/authority` — persist a strictly verified
+/// `POST /v1/workspaces/{id}/authority` — persist a strictly verified
 /// `WorkspaceAuthorityStatement` against the workspace Owner's pinned root
 /// key (`RSK_u`).
 async fn post_authority(
@@ -1180,6 +1184,7 @@ async fn post_authority(
     }))
 }
 
+/// `POST /v1/workspaces/{id}/wkek-commitment` — persist a strictly verified
 /// `POST /v1/workspaces/{id}/wkek-commitment` — persist a strictly verified
 /// `WkekEpochCommitment` signed by an active `Owner|Admin` rotator device
 /// key (`DPK_d`) and bound to the current epoch.

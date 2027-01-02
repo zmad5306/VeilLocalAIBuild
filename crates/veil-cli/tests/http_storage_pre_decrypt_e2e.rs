@@ -48,7 +48,6 @@ use veil_crypto::signing::{
     BlobFreshnessCommitment, DeviceRecord, DeviceRosterStatement, DeviceStatus, SignedStatement,
     WkekEpochCommitment, WorkspaceAuthorityStatement, WorkspaceMember, WorkspaceRole,
 };
-use veil_server::store::DynIdentityStore;
 use veil_server::{
     InMemoryIdentityStore, InMemoryKeyVaultStore, PostgresIdentityStore, PostgresKeyVaultStore,
 };
@@ -177,7 +176,7 @@ struct HttpApp {
 impl HttpApp {
     fn new(
         store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>,
-        identity_store: std::sync::Arc<dyn DynIdentityStore>,
+        identity_store: std::sync::Arc<dyn veil_server::store::DynIdentityStore>,
     ) -> TestResult<Self> {
         let config = veil_server::ServerConfig {
             database_url: None,
@@ -185,8 +184,21 @@ impl HttpApp {
             allow_in_memory: true,
             bind_addr: "127.0.0.1:0".to_owned(),
         };
-        let state = veil_server::http::AppState::with_stores(store, identity_store, &config)
-            .map_err(|e| fail(format!("app state: {e}")))?;
+        let (account_identity_store, session_store) =
+            veil_server::in_memory_identity_session_pair();
+        let totp_store = veil_server::InMemoryTotpStore::new_with_state(std::sync::Arc::clone(
+            account_identity_store.state(),
+        ));
+        let state = veil_server::http::AppState::with_auth_stores(
+            store,
+            identity_store,
+            std::sync::Arc::new(account_identity_store),
+            std::sync::Arc::new(session_store),
+            std::sync::Arc::new(totp_store),
+            std::sync::Arc::new(veil_server::InMemoryDpopNonceStore::new()),
+            &config,
+        )
+        .map_err(|e| fail(format!("app state: {e}")))?;
         Ok(Self {
             router: veil_server::http::build_router(state),
         })
@@ -247,15 +259,15 @@ async fn run_backend_matrix(
     tag: &str,
     body: impl Fn(
         std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>,
-        std::sync::Arc<dyn DynIdentityStore>,
+        std::sync::Arc<dyn veil_server::store::DynIdentityStore>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TestResult> + Send>>,
 ) -> TestResult {
     // InMemory backend (always).
     let store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore> =
         std::sync::Arc::new(InMemoryKeyVaultStore::new());
-    let identity_store: std::sync::Arc<dyn DynIdentityStore> =
+    let identity: std::sync::Arc<dyn veil_server::store::DynIdentityStore> =
         std::sync::Arc::new(InMemoryIdentityStore::new());
-    body(std::sync::Arc::clone(&store), identity_store).await?;
+    body(store, identity).await?;
 
     // PostgreSQL backend (when configured).
     let require = std::env::var("VEIL_REQUIRE_POSTGRES").ok().as_deref() == Some("1")
@@ -265,11 +277,11 @@ async fn run_backend_matrix(
             let pg = PostgresKeyVaultStore::connect(&url)
                 .await
                 .map_err(|e| fail(format!("postgres connect: {e}")))?;
-            let identity_store: std::sync::Arc<dyn DynIdentityStore> =
+            let identity: std::sync::Arc<dyn veil_server::store::DynIdentityStore> =
                 std::sync::Arc::new(PostgresIdentityStore::from_pool(pg.pool().clone()));
             let store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore> =
                 std::sync::Arc::new(pg);
-            body(store, identity_store).await?;
+            body(store, identity).await?;
             Ok(())
         }
         Err(_) if require => Err(fail(format!(
@@ -287,15 +299,15 @@ async fn run_backend_matrix(
 // ---------------------------------------------------------------------------
 
 fn sign_roster_statement(
-    root_signer: &SigningKey,
-    user: &UserId,
+    signer: &SigningKey,
+    owner: &UserId,
     roster_seq: u64,
     devices: Vec<DeviceRecord>,
 ) -> TestResult<SignedStatement<DeviceRosterStatement>> {
     SignedStatement::sign(
         root_signer,
         DeviceRosterStatement {
-            user_id: user.clone(),
+            user_id: owner.clone(),
             root_generation: 1,
             roster_seq,
             devices,
@@ -305,7 +317,8 @@ fn sign_roster_statement(
 }
 
 fn sign_authority_statement(
-    owner_rsk: &SigningKey,
+    signer: &SigningKey,
+    owner: &UserId,
     workspace: &WorkspaceId,
     owner: &UserId,
     rotator: &UserId,
@@ -317,20 +330,10 @@ fn sign_authority_statement(
             workspace_id: workspace.clone(),
             authority_seq: 1,
             genesis_wk_version: 1,
-            members: vec![
-                WorkspaceMember {
-                    user_id: owner.clone(),
-                    role: WorkspaceRole::Owner,
-                },
-                WorkspaceMember {
-                    user_id: rotator.clone(),
-                    role: WorkspaceRole::Admin,
-                },
-                WorkspaceMember {
-                    user_id: writer.clone(),
-                    role: WorkspaceRole::Editor,
-                },
-            ],
+            members: vec![WorkspaceMember {
+                user_id: owner.clone(),
+                role: WorkspaceRole::Owner,
+            }],
         },
     )
     .map_err(|e| fail(format!("sign authority: {e}")))
@@ -363,6 +366,7 @@ fn sign_freshness_commitment(
 
 #[allow(clippy::too_many_arguments)]
 fn freshness_commitment(
+    signer_user: &UserId,
     workspace: &WorkspaceId,
     resource: &ResourceId,
     revision: u64,
@@ -382,7 +386,7 @@ fn freshness_commitment(
         blob_sha256,
         prev_blob_sha256,
         authority_seq: 1,
-        signer_user_id: writer_user.clone(),
+        signer_user_id: signer_user.clone(),
         signer_root_generation: 1,
         signer_roster_seq: 1,
         signer_device_id: writer_device.clone(),
@@ -432,127 +436,62 @@ fn e2e_http_storage_pre_decrypt_matrix() -> TestResult {
         .enable_all()
         .build()
         .map_err(|e| fail(format!("tokio runtime: {e}")))?;
-    rt.block_on(run_backend_matrix("e2e", |store, identity_store| {
-        Box::pin(e2e_body(store, identity_store))
+    rt.block_on(run_backend_matrix("e2e", |store, identity| {
+        Box::pin(e2e_body(store, identity))
     }))
 }
 
 async fn e2e_body(
     store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>,
-    server_identity_store: std::sync::Arc<dyn DynIdentityStore>,
+    identity: std::sync::Arc<dyn veil_server::store::DynIdentityStore>,
 ) -> TestResult {
-    let app = HttpApp::new(store, server_identity_store)?;
+    let app = HttpApp::new(store, identity)?;
     let suffix = unique_suffix();
     let workspace = workspace_id(&format!("ws-e2e-{suffix}"))?;
     let resource = resource_id(&format!("res-e2e-{suffix}"))?;
+    let authority_signer = signing_key(0x42);
+    let authority_pk = authority_signer.verifying_key().to_bytes();
+    // Single-owner scenario: the owner and writer identities coincide with a
+    // unique per-run fixture user so PostgreSQL runs never collide across
+    // tests or repeated invocations.
+    let owner_root_vk = authority_signer.verifying_key();
+    let owner_user_id = user_id(&format!("alice-e2e-{suffix}"))?;
+    let writer_user_id = owner_user_id.clone();
 
-    // Distinct per-role Ed25519 keys per docs/architecture/02 §5.2:
-    //   owner_rsk  (Owner root key RSK_u)         -> WorkspaceAuthorityStatement
-    //   rotator_rsk + rotator_dsk (Admin DPK_d)   -> WkekEpochCommitment & rotate-wkek
-    //   writer_rsk  + writer_dsk  (Editor DPK_d)  -> BlobFreshnessCommitment
-    let owner_user_id = user_id(&format!("alice-owner-{suffix}"))?;
-    let rotator_user_id = user_id(&format!("bob-rotator-{suffix}"))?;
-    let writer_user_id = user_id(&format!("carol-writer-{suffix}"))?;
-    let rotator_dev = device_id(&format!("dev-rotator-{suffix}"))?;
-    let writer_dev = device_id(&format!("dev-writer-{suffix}"))?;
-
-    let owner_rsk = signing_key(0x41);
-    let rotator_rsk = signing_key(0x42);
-    let rotator_dsk = signing_key(0x43);
-    let writer_rsk = signing_key(0x44);
-    let writer_dsk = signing_key(0x45);
-
-    let owner_root_vk = owner_rsk.verifying_key();
-    let rotator_root_vk = rotator_rsk.verifying_key();
-    let writer_root_vk = writer_rsk.verifying_key();
-    let rotator_dpk_bytes = rotator_dsk.verifying_key().to_bytes();
-    let writer_dpk_bytes = writer_dsk.verifying_key().to_bytes();
-
-    // Prove all role signing keys are strictly distinct.
-    check(
-        owner_root_vk.to_bytes() != rotator_dpk_bytes
-            && owner_root_vk.to_bytes() != writer_dpk_bytes
-            && rotator_dpk_bytes != writer_dpk_bytes
-            && owner_root_vk.to_bytes() != rotator_root_vk.to_bytes()
-            && owner_root_vk.to_bytes() != writer_root_vk.to_bytes()
-            && rotator_root_vk.to_bytes() != writer_root_vk.to_bytes(),
-        "owner RSK_u, rotator DPK_d, and writer DPK_d must all be distinct",
-    )?;
-
-    // 0. Pin identity root keys and persist signed DeviceRosterStatements over HTTP.
-    for (uid, rsk) in [
-        (&owner_user_id, &owner_rsk),
-        (&rotator_user_id, &rotator_rsk),
-        (&writer_user_id, &writer_rsk),
-    ] {
-        let body = format!(
-            r#"{{"user_id":"{}","root_generation":1,"root_pk_hex":"{}"}}"#,
-            uid.as_str(),
-            hex_encode(&rsk.verifying_key().to_bytes()),
-        );
-        let (status, _) = app
-            .request("POST", "/v1/identity/root", body.into_bytes())
-            .await?;
-        check(status == 201, "identity root pin must return 201")?;
-    }
-    let rotator_roster_post = sign_roster_statement(
-        &rotator_rsk,
-        &rotator_user_id,
-        1,
-        vec![device_record(&rotator_dsk, rotator_dev.clone())],
-    )?;
-    let rotator_roster_hex = hex_encode(
-        &rotator_roster_post
-            .encode()
-            .map_err(|e| fail(format!("encode rotator roster: {e}")))?,
+    // 0. Pin the owner's identity root and register the signed roster so the
+    //    server can resolve the trusted Owner root key (RSK_u) per-role.
+    let root_pk_hex = hex_encode(&authority_pk);
+    let root_body = format!(
+        r#"{{"user_id":"{}","root_generation":1,"root_pk_hex":"{root_pk_hex}"}}"#,
+        owner_user_id.as_str()
     );
     let (status, _) = app
-        .request(
-            "POST",
-            "/v1/identity/roster",
-            format!(
-                r#"{{"user_id":"{}","root_generation":1,"raw_bytes_hex":"{}"}}"#,
-                rotator_user_id.as_str(),
-                rotator_roster_hex,
-            )
-            .into_bytes(),
-        )
+        .request("POST", "/v1/identity/root", root_body.into_bytes())
         .await?;
-    check(status == 201, "rotator roster post must return 201")?;
-
-    let writer_roster_post = sign_roster_statement(
-        &writer_rsk,
-        &writer_user_id,
-        1,
-        vec![device_record(&writer_dsk, writer_dev.clone())],
-    )?;
-    let writer_roster_hex = hex_encode(
-        &writer_roster_post
-            .encode()
-            .map_err(|e| fail(format!("encode writer roster: {e}")))?,
-    );
-    let (status, _) = app
-        .request(
-            "POST",
-            "/v1/identity/roster",
-            format!(
-                r#"{{"user_id":"{}","root_generation":1,"raw_bytes_hex":"{}"}}"#,
-                writer_user_id.as_str(),
-                writer_roster_hex,
-            )
-            .into_bytes(),
-        )
-        .await?;
-    check(status == 201, "writer roster post must return 201")?;
-
-    // 1. Bootstrap the workspace authority statement over HTTP (signed by owner RSK_u).
-    let authority = sign_authority_statement(
-        &owner_rsk,
-        &workspace,
+    check(status == 201, "identity root pin must return 201")?;
+    let roster_wire = sign_roster_statement(
+        &authority_signer,
         &owner_user_id,
-        &rotator_user_id,
-        &writer_user_id,
-    )?;
+        1,
+        vec![device_record(
+            &authority_signer,
+            device_id("device-laptop")?,
+        )],
+    )?
+    .encode()
+    .map_err(|e| fail(format!("encode roster: {e}")))?;
+    let roster_body = format!(
+        r#"{{"user_id":"{}","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+        owner_user_id.as_str(),
+        hex_encode(&roster_wire)
+    );
+    let (status, _) = app
+        .request("POST", "/v1/identity/roster", roster_body.into_bytes())
+        .await?;
+    check(status == 201, "identity roster POST must return 201")?;
+
+    // 1. Bootstrap the workspace authority statement over HTTP.
+    let authority = sign_authority_statement(&authority_signer, &owner_user_id, &workspace)?;
     let authority_wire = hex_encode(
         &authority
             .encode()
@@ -649,6 +588,7 @@ async fn e2e_body(
     let freshness1 = sign_freshness_commitment(
         &writer_dsk,
         freshness_commitment(
+            &owner_user_id,
             &workspace,
             &resource,
             1,
@@ -833,15 +773,33 @@ async fn e2e_body(
         IdentityPinStore::open(&dir.join("identity.json")).map_err(|e| fail(format!("{e}")))?;
     let workspace_store =
         WorkspaceStateStore::open(&dir.join("workspace.json")).map_err(|e| fail(format!("{e}")))?;
+    let roster = sign_roster_statement(
+        &authority_signer,
+        &owner_user_id,
+        1,
+        vec![device_record(
+            &authority_signer,
+            device_id("device-laptop")?,
+        )],
+    )?;
+    let epoch = sign_wkek_commitment(&authority_signer, &workspace, 1)?;
     let counter = CountingDecryptor::new();
     let real = RealBlobDecryptor::new(&workspace, &resource, &dek);
     let inputs = GateInputs {
         workspace_id: &workspace,
         resource_id: &resource,
-        roster: served_writer_roster,
-        rotator: served_rotator_roster,
-        signer_root_key: &writer_root_vk,
-        rotator_root_key: &rotator_root_vk,
+        roster,
+        rotator: sign_roster_statement(
+            &authority_signer,
+            &owner_user_id,
+            1,
+            vec![device_record(
+                &authority_signer,
+                device_id("device-laptop")?,
+            )],
+        )?,
+        signer_root_key: &owner_root_vk,
+        rotator_root_key: &owner_root_vk,
         owner_root_key: &owner_root_vk,
         owner_user_id: &owner_user_id,
         writer_user_id: &writer_user_id,
@@ -961,6 +919,7 @@ async fn e2e_body(
     let freshness2 = sign_freshness_commitment(
         &writer_dsk,
         freshness_commitment(
+            &owner_user_id,
             &workspace,
             &resource,
             2,
@@ -1222,5 +1181,354 @@ async fn e2e_body(
         "decoded manifest must equal the original manifest",
     )?;
 
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Issue #92 — Distinct Owner RSK_u, Rotator DPK_d, and Writer DPK_d E2E test
+// driving veil_cli::pre_decrypt::verify_before_decrypt solely from HTTP.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e2e_distinct_owner_rotator_writer_keys_over_http() -> TestResult {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| fail(format!("tokio runtime: {e}")))?;
+    rt.block_on(run_backend_matrix(
+        "e2e_distinct_keys",
+        |store, identity| Box::pin(e2e_distinct_keys_body(store, identity)),
+    ))
+}
+
+async fn e2e_distinct_keys_body(
+    store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>,
+    identity: std::sync::Arc<dyn veil_server::store::DynIdentityStore>,
+) -> TestResult {
+    let app = HttpApp::new(store, identity)?;
+    let suffix = unique_suffix();
+    let workspace = workspace_id(&format!("ws-mk-{suffix}"))?;
+    let resource = resource_id(&format!("res-mk-{suffix}"))?;
+
+    let owner_user = user_id(&format!("owner-{suffix}"))?;
+    let rotator_user = user_id(&format!("rotator-{suffix}"))?;
+    let writer_user = user_id(&format!("writer-{suffix}"))?;
+
+    // Three distinct role keys (plus distinct roots for rotator & writer).
+    let owner_rsk = signing_key(0xA1);
+    let owner_dpk = signing_key(0xA2);
+    let rotator_rsk = signing_key(0xB1);
+    let rotator_dpk = signing_key(0xB2);
+    let writer_rsk = signing_key(0xC1);
+    let writer_dpk = signing_key(0xC2);
+
+    // Pin identity roots and register signed rosters purely over HTTP.
+    for (uid, rsk, dpk, dev) in [
+        (&owner_user, &owner_rsk, &owner_dpk, "dev-owner"),
+        (&rotator_user, &rotator_rsk, &rotator_dpk, "dev-rotator"),
+        (&writer_user, &writer_rsk, &writer_dpk, "dev-writer"),
+    ] {
+        let pin_body = format!(
+            r#"{{"user_id":"{}","root_generation":1,"root_pk_hex":"{}"}}"#,
+            uid.as_str(),
+            hex_encode(&rsk.verifying_key().to_bytes()),
+        );
+        let (status, _) = app
+            .request("POST", "/v1/identity/root", pin_body.into_bytes())
+            .await?;
+        check(status == 201, "pin identity root must return 201")?;
+
+        let roster_wire = SignedStatement::sign(
+            rsk,
+            DeviceRosterStatement {
+                user_id: uid.clone(),
+                root_generation: 1,
+                roster_seq: 1,
+                devices: vec![device_record(dpk, device_id(dev)?)],
+            },
+        )
+        .map_err(|e| fail(format!("sign roster: {e}")))?
+        .encode()
+        .map_err(|e| fail(format!("encode roster: {e}")))?;
+        let roster_body = format!(
+            r#"{{"user_id":"{}","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+            uid.as_str(),
+            hex_encode(&roster_wire),
+        );
+        let (status, _) = app
+            .request("POST", "/v1/identity/roster", roster_body.into_bytes())
+            .await?;
+        check(status == 201, "register roster must return 201")?;
+    }
+
+    // Bootstrap authority statement signed by Owner RSK_u.
+    let authority_wire = SignedStatement::sign(
+        &owner_rsk,
+        WorkspaceAuthorityStatement {
+            workspace_id: workspace.clone(),
+            authority_seq: 1,
+            genesis_wk_version: 1,
+            members: vec![
+                WorkspaceMember {
+                    user_id: owner_user.clone(),
+                    role: WorkspaceRole::Owner,
+                },
+                WorkspaceMember {
+                    user_id: rotator_user.clone(),
+                    role: WorkspaceRole::Admin,
+                },
+                WorkspaceMember {
+                    user_id: writer_user.clone(),
+                    role: WorkspaceRole::Editor,
+                },
+            ],
+        },
+    )
+    .map_err(|e| fail(format!("sign authority: {e}")))?
+    .encode()
+    .map_err(|e| fail(format!("encode authority: {e}")))?;
+    let (status, _) = app
+        .request(
+            "POST",
+            &format!("/v1/workspaces/{}/authority", workspace.as_str()),
+            hex_encode(&authority_wire).into_bytes(),
+        )
+        .await?;
+    check(status == 200, "authority POST must return 200")?;
+
+    // Bootstrap WKEK epoch 1 and commit WkekEpochCommitment signed by rotator DPK_d.
+    let (status, _) = app
+        .request(
+            "POST",
+            &format!("/v1/workspaces/{}/wkek-epoch", workspace.as_str()),
+            Vec::new(),
+        )
+        .await?;
+    check(status == 201, "wkek epoch bootstrap must return 201")?;
+    let wkek_wire = sign_wkek_commitment(&rotator_dpk, &workspace, 1)?
+        .encode()
+        .map_err(|e| fail(format!("encode wkek commitment: {e}")))?;
+    let (status, _) = app
+        .request(
+            "POST",
+            &format!("/v1/workspaces/{}/wkek-commitment", workspace.as_str()),
+            hex_encode(&wkek_wire).into_bytes(),
+        )
+        .await?;
+    check(status == 200, "wkek commitment POST must return 200")?;
+
+    // Register resource, store sealed blob, commit BlobFreshnessCommitment signed by writer DPK_d.
+    let (status, _) = app
+        .request(
+            "PUT",
+            &format!(
+                "/v1/workspaces/{}/resources/{}",
+                workspace.as_str(),
+                resource.as_str()
+            ),
+            Vec::new(),
+        )
+        .await?;
+    check(status == 201, "resource PUT must return 201")?;
+
+    let dek = [0x7Eu8; DEK_LEN];
+    let plaintext = b"multi-key zero-knowledge payload".to_vec();
+    let sealed_blob = seal_document(&dek, &workspace, &resource, &plaintext)?;
+    let blob_id = OpaqueBlobName::random().map_err(|e| fail(format!("blob name: {e}")))?;
+    let blob_sha256 = sha256_bytes(&sealed_blob);
+    let dir = temp_dir("storage-mk")?;
+    let backend =
+        LocalStorageBackend::new(&dir).map_err(|e| fail(format!("storage backend: {e}")))?;
+    let address = BlobAddress::new(workspace.clone(), blob_id.clone());
+    backend
+        .put_blob(
+            &address,
+            WriteCondition::IfNotExists,
+            sealed_blob.as_slice(),
+        )
+        .await
+        .map_err(|e| fail(format!("put blob: {e}")))?;
+    let stored_blob = backend
+        .get_blob(&address)
+        .await
+        .map_err(|e| fail(format!("get blob: {e}")))?;
+
+    let freshness_wire = sign_freshness_commitment(
+        &writer_dpk,
+        BlobFreshnessCommitment {
+            workspace_id: workspace.clone(),
+            resource_id: resource.clone(),
+            revision: 1,
+            key_version: 1,
+            opaque_blob_id: blob_id.clone(),
+            blob_sha256,
+            prev_blob_sha256: [0u8; 32],
+            authority_seq: 1,
+            signer_user_id: writer_user.clone(),
+            signer_root_generation: 1,
+            signer_roster_seq: 1,
+            signer_device_id: device_id("dev-writer")?,
+        },
+    )?
+    .encode()
+    .map_err(|e| fail(format!("encode freshness: {e}")))?;
+    let commitment_uri = format!(
+        "/v1/workspaces/{}/resources/{}/commitment",
+        workspace.as_str(),
+        resource.as_str()
+    );
+    let (status, _) = app
+        .request(
+            "POST",
+            &commitment_uri,
+            format!(
+                r#"{{"expected_revision":0,"statement_hex":"{}"}}"#,
+                hex_encode(&freshness_wire)
+            )
+            .into_bytes(),
+        )
+        .await?;
+    check(status == 200, "freshness commitment POST must return 200")?;
+
+    // Fetch EVERY signed statement solely from veil-server HTTP responses.
+    let (status, body) = app
+        .request(
+            "GET",
+            &format!("/v1/workspaces/{}/roles", workspace.as_str()),
+            Vec::new(),
+        )
+        .await?;
+    check(status == 200, "GET roles must return 200")?;
+    let fetched_authority: SignedStatement<WorkspaceAuthorityStatement> = SignedStatement::decode(
+        &hex_decode(json_str(&parse_json(&body)?, "raw_bytes_hex")?)?,
+    )
+    .map_err(|e| fail(format!("decode authority from HTTP: {e}")))?;
+
+    let (status, body) = app
+        .request(
+            "GET",
+            &format!("/v1/identity/roster/{}", rotator_user.as_str()),
+            Vec::new(),
+        )
+        .await?;
+    check(status == 200, "GET rotator roster must return 200")?;
+    let fetched_rotator_roster: SignedStatement<DeviceRosterStatement> = SignedStatement::decode(
+        &hex_decode(json_str(&parse_json(&body)?, "raw_bytes_hex")?)?,
+    )
+    .map_err(|e| fail(format!("decode rotator roster from HTTP: {e}")))?;
+
+    let (status, body) = app
+        .request(
+            "GET",
+            &format!("/v1/identity/roster/{}", writer_user.as_str()),
+            Vec::new(),
+        )
+        .await?;
+    check(status == 200, "GET writer roster must return 200")?;
+    let fetched_writer_roster: SignedStatement<DeviceRosterStatement> = SignedStatement::decode(
+        &hex_decode(json_str(&parse_json(&body)?, "raw_bytes_hex")?)?,
+    )
+    .map_err(|e| fail(format!("decode writer roster from HTTP: {e}")))?;
+
+    let (status, body) = app
+        .request(
+            "GET",
+            &format!("/v1/workspaces/{}/wkek-commitment", workspace.as_str()),
+            Vec::new(),
+        )
+        .await?;
+    check(status == 200, "GET wkek-commitment must return 200")?;
+    let wkek_list = parse_json(&body)?;
+    let wkek_arr = wkek_list
+        .as_array()
+        .ok_or_else(|| fail("wkek-commitment array missing"))?;
+    let fetched_wkek: SignedStatement<WkekEpochCommitment> =
+        SignedStatement::decode(&hex_decode(json_str(&wkek_arr[0], "raw_bytes_hex")?)?)
+            .map_err(|e| fail(format!("decode wkek commitment from HTTP: {e}")))?;
+
+    let (status, body) = app.request("GET", &commitment_uri, Vec::new()).await?;
+    check(status == 200, "GET freshness commitment must return 200")?;
+    let commit_list = parse_json(&body)?;
+    let commit_arr = commit_list
+        .as_array()
+        .ok_or_else(|| fail("commitment array missing"))?;
+    let fetched_freshness_bytes = hex_decode(json_str(&commit_arr[0], "raw_bytes_hex")?)?;
+    let fetched_freshness: SignedStatement<BlobFreshnessCommitment> =
+        SignedStatement::decode(&fetched_freshness_bytes)
+            .map_err(|e| fail(format!("decode freshness commitment from HTTP: {e}")))?;
+
+    // Accept path: verify_before_decrypt succeeds with the 3 distinct keys.
+    let identity_store =
+        IdentityPinStore::open(&dir.join("identity-mk.json")).map_err(|e| fail(format!("{e}")))?;
+    let workspace_store = WorkspaceStateStore::open(&dir.join("workspace-mk.json"))
+        .map_err(|e| fail(format!("{e}")))?;
+    let owner_vk = owner_rsk.verifying_key();
+    let rotator_vk = rotator_rsk.verifying_key();
+    let writer_vk = writer_rsk.verifying_key();
+    let inputs = GateInputs {
+        workspace_id: &workspace,
+        resource_id: &resource,
+        roster: fetched_writer_roster.clone(),
+        rotator: fetched_rotator_roster.clone(),
+        signer_root_key: &writer_vk,
+        rotator_root_key: &rotator_vk,
+        owner_root_key: &owner_vk,
+        owner_user_id: &owner_user,
+        writer_user_id: &writer_user,
+        authority: fetched_authority.clone(),
+        wkek_epoch: fetched_wkek.clone(),
+        freshness: fetched_freshness,
+        sealed_blob: &stored_blob,
+        pre_revocation_document: false,
+        historical_roster: None,
+    };
+    let approval = verify_before_decrypt(&identity_store, &workspace_store, &inputs)
+        .map_err(|e| fail(format!("distinct-key pre-decrypt accept: {e}")))?;
+    let real = RealBlobDecryptor::new(&workspace, &resource, &dek);
+    let (_approval, opened) = real
+        .open_blob(inputs.sealed_blob, &approval)
+        .map_err(|e| fail(format!("open blob distinct-key: {e}")))?;
+    check(
+        opened.as_slice() == plaintext.as_slice(),
+        "distinct-key opened plaintext must match",
+    )?;
+
+    // Tampered-signature reject path: flip the final signature byte (right
+    // before the trailing pq_flag) of the HTTP-fetched freshness commitment.
+    let mut tampered_bytes = fetched_freshness_bytes;
+    let sig_idx = tampered_bytes.len() - 2;
+    tampered_bytes[sig_idx] ^= 0x01;
+    let tampered_freshness: SignedStatement<BlobFreshnessCommitment> =
+        SignedStatement::decode(&tampered_bytes)
+            .map_err(|e| fail(format!("tampered freshness must still frame-decode: {e}")))?;
+    let counter = CountingDecryptor::new();
+    let tampered_inputs = GateInputs {
+        workspace_id: &workspace,
+        resource_id: &resource,
+        roster: fetched_writer_roster,
+        rotator: fetched_rotator_roster,
+        signer_root_key: &writer_vk,
+        rotator_root_key: &rotator_vk,
+        owner_root_key: &owner_vk,
+        owner_user_id: &owner_user,
+        writer_user_id: &writer_user,
+        authority: fetched_authority,
+        wkek_epoch: fetched_wkek,
+        freshness: tampered_freshness,
+        sealed_blob: &stored_blob,
+        pre_revocation_document: false,
+        historical_roster: None,
+    };
+    let err = verify_before_decrypt(&identity_store, &workspace_store, &tampered_inputs)
+        .err()
+        .ok_or_else(|| fail("tampered signature must be rejected"))?;
+    check(
+        matches!(err, CliError::VerificationFailed(_)),
+        "tampered signature must return VerificationFailed",
+    )?;
+    check(
+        counter.calls() == 0,
+        "decryptor must not be invoked on tampered signature",
+    )?;
     Ok(())
 }

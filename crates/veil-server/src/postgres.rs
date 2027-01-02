@@ -988,7 +988,26 @@ impl IdentityStore for PostgresIdentityStore {
         .map_err(map_sqlx)?
         .rows_affected();
         if inserted != 1 {
-            return Err(crate::store::identity_conflict());
+            // A concurrent transaction inserted the row between our initial
+            // SELECT FOR UPDATE and INSERT. Re-read under FOR UPDATE to
+            // preserve TOFU idempotency (identical root_pk -> Ok, differing
+            // root_pk -> Conflict), matching `InMemoryIdentityStore`.
+            let raced: Option<(i64, Vec<u8>)> = sqlx::query_as(
+                "SELECT root_generation, root_pk FROM identity_root_keys \
+                 WHERE user_id = $1 AND root_generation = $2 FOR UPDATE",
+            )
+            .bind(user_id.as_str())
+            .bind(generation)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+            let Some((_, stored_pk)) = raced else {
+                return Err(crate::store::identity_conflict());
+            };
+            let stored_pk = to_sha256(stored_pk)?;
+            if stored_pk != *root_pk {
+                return Err(crate::store::identity_conflict());
+            }
         }
         tx.commit().await.map_err(map_sqlx)?;
         Ok(IdentityRootKey {
