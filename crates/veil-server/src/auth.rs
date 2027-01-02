@@ -542,10 +542,13 @@ impl AuthRateLimiter {
     /// Reserve one failure against BOTH keys, returning `Err(429)` when either
     /// budget is exhausted.
     ///
-    /// The reservation is a single-lock atomic compare-and-increment: the
-    /// counter is bumped and the lock released exactly once per call, so
-    /// concurrent requests queued behind the Argon2id semaphore cannot all
-    /// pass `check()` simultaneously.
+    /// The reservation is a single-lock atomic all-or-nothing compare-and-reserve:
+    /// the window/lockout state of BOTH the `(client_ip, handle)` key and the
+    /// per-IP ceiling is checked under ONE mutex acquisition, and the counters
+    /// are incremented for BOTH keys only when both budgets admit the attempt.
+    /// When either key is exhausted or locked out, NO counter is incremented
+    /// (no partial debit), the exhausted key is locked out, and
+    /// [`ErrorCode::TooManyRequests`] is returned.
     ///
     /// # Errors
     ///
@@ -554,67 +557,133 @@ impl AuthRateLimiter {
     pub fn register_failure(&self, ip: IpAddr, handle: &AccountHandle) -> Result<()> {
         let now = Instant::now();
         let mut state = self.lock();
-        // Reserve the per-IP budget first, then the handle budget. Both are
-        // bumped under the same lock acquisition, so the pair is reserved
-        // atomically with respect to other callers.
-        self.reserve(&mut state, RateKey::IpKey { ip }, self.ip_budget, now)?;
-        self.reserve(
-            &mut state,
-            RateKey::HandleKey {
-                ip,
-                handle: handle.clone(),
-            },
-            self.handle_budget,
-            now,
-        )
+        // TTL pruning + explicit LRU eviction, once per reservation.
+        self.prune_and_evict(&mut state, now);
+        let ip_key = RateKey::IpKey { ip };
+        let handle_key = RateKey::HandleKey {
+            ip,
+            handle: handle.clone(),
+        };
+        // Normalize window/lockout expiry and evaluate BOTH keys BEFORE
+        // incrementing EITHER counter (all-or-nothing compare-and-reserve).
+        self.normalize_entry(&mut state, &ip_key, now);
+        self.normalize_entry(&mut state, &handle_key, now);
+        let ip_locked = self.entry_locked(&state, &ip_key, now);
+        let handle_locked = self.entry_locked(&state, &handle_key, now);
+        let ip_exhausted = self.entry_at_budget(&state, &ip_key, self.ip_budget);
+        let handle_exhausted = self.entry_at_budget(&state, &handle_key, self.handle_budget);
+        if ip_locked || ip_exhausted || handle_locked || handle_exhausted {
+            // All-or-nothing: lock out any exhausted key that is not already
+            // locked, and increment NEITHER counter.
+            if ip_exhausted && !ip_locked {
+                self.set_lockout(&mut state, &ip_key, now);
+            }
+            if handle_exhausted && !handle_locked {
+                self.set_lockout(&mut state, &handle_key, now);
+            }
+            return Err(ServerError::new(ErrorCode::TooManyRequests));
+        }
+        // Both budgets admitted the attempt: increment BOTH counters by exactly
+        // one and touch the LRU for both keys under this single lock.
+        self.increment_entry(&mut state, &ip_key, now);
+        self.increment_entry(&mut state, &handle_key, now);
+        Ok(())
     }
 
-    /// Atomically reserve one failure for a single key.
-    fn reserve(
-        &self,
-        state: &mut LimiterState,
-        key: RateKey,
-        budget: u32,
-        now: Instant,
-    ) -> Result<()> {
-        // TTL pruning + explicit LRU eviction to enforce the hard capacity cap.
-        self.prune_and_evict(state, now);
-        let _failures = {
-            let entry = state.entries.entry(key.clone()).or_insert(RateEntry {
-                failures: 0,
-                window_end: now + self.window,
-                last_seen: now,
-                locked_until: None,
-            });
-            entry.last_seen = now;
-            entry.failures
-        };
-        self.touch_lru(state, &key);
-        let entry = state
+    /// Whether the entry for `key` currently carries an active lockout.
+    fn entry_locked(&self, state: &LimiterState, key: &RateKey, now: Instant) -> bool {
+        state
             .entries
-            .get_mut(&key)
-            .ok_or_else(|| ServerError::new(ErrorCode::TooManyRequests))?;
+            .get(key)
+            .is_some_and(|entry| entry.locked_until.is_some_and(|until| now < until))
+    }
+
+    /// Whether the entry for `key` has reached its failure budget.
+    fn entry_at_budget(&self, state: &LimiterState, key: &RateKey, budget: u32) -> bool {
+        state
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.failures >= budget)
+    }
+
+    /// Sliding-window reset + expired-lockout clearing for one entry.
+    fn normalize_entry(&self, state: &mut LimiterState, key: &RateKey, now: Instant) {
+        let Some(entry) = state.entries.get_mut(key) else {
+            state.entries.insert(
+                key.clone(),
+                RateEntry {
+                    failures: 0,
+                    window_end: now + self.window,
+                    last_seen: now,
+                    locked_until: None,
+                },
+            );
+            return;
+        };
+        entry.last_seen = now;
         // Sliding-window reset: once the window expires, the budget restarts.
         if now >= entry.window_end {
             entry.failures = 0;
             entry.window_end = now + self.window;
         }
-        if let Some(until) = entry.locked_until {
-            if now < until {
-                return Err(ServerError::new(ErrorCode::TooManyRequests));
-            }
+        // An expired lockout is cleared together with its failure count.
+        if entry.locked_until.is_some_and(|until| now >= until) {
             entry.locked_until = None;
             entry.failures = 0;
             entry.window_end = now + self.window;
         }
-        // Atomic compare-and-increment: a single CAS-style check under the one
-        // lock acquisition.
-        if entry.failures >= budget {
+    }
+
+    /// Mark an exhausted entry as locked out for `self.lockout` from `now`.
+    fn set_lockout(&self, state: &mut LimiterState, key: &RateKey, now: Instant) {
+        if let Some(entry) = state.entries.get_mut(key) {
             entry.locked_until = Some(now + self.lockout);
-            return Err(ServerError::new(ErrorCode::TooManyRequests));
         }
-        entry.failures = entry.failures.saturating_add(1);
-        Ok(())
+    }
+
+    /// Increment one entry's failure count by exactly one and touch its LRU
+    /// position.
+    fn increment_entry(&self, state: &mut LimiterState, key: &RateKey, now: Instant) {
+        if let Some(entry) = state.entries.get_mut(key) {
+            entry.failures = entry.failures.saturating_add(1);
+            entry.last_seen = now;
+        }
+        self.touch_lru(state, key);
+    }
+
+    /// Refund the single pre-reserved per-IP failure slot for a successful
+    /// authentication.
+    ///
+    /// Under a single mutex lock this clears the `(client_ip, handle)` key and
+    /// decrements the per-IP failure count by exactly ONE (`saturating_sub(1)`)
+    /// ONLY when the per-IP key exists, its window has not expired, and it has
+    /// no active lockout. An active per-IP lockout and any prior accumulated
+    /// per-IP failures are NEVER cleared or reduced beyond that single slot.
+    pub fn release_success_reservation(&self, ip: IpAddr, handle: &AccountHandle) {
+        let now = Instant::now();
+        let mut state = self.lock();
+        // Clear the (ip, handle) key: a success ends the handle-side budget.
+        self.clear_entry(
+            &mut state,
+            RateKey::HandleKey {
+                ip,
+                handle: handle.clone(),
+            },
+            now,
+        );
+        // Refund exactly ONE pre-reserved per-IP slot, and only when the
+        // per-IP entry is live (window not expired) and NOT locked out.
+        let ip_key = RateKey::IpKey { ip };
+        let refund = state.entries.get(&ip_key).is_some_and(|entry| {
+            now < entry.window_end && entry.locked_until.is_none_or(|until| now >= until)
+        });
+        if refund {
+            if let Some(entry) = state.entries.get_mut(&ip_key) {
+                entry.failures = entry.failures.saturating_sub(1);
+                entry.last_seen = now;
+            }
+            self.touch_lru(&mut state, &ip_key);
+        }
     }
 
     /// Record a success against the `(client_ip, handle)` key ONLY.
@@ -623,6 +692,12 @@ impl AuthRateLimiter {
     /// successful login must never reset the per-IP failure budget/lockout,
     /// which would let an attacker bypass the ceiling by authenticating
     /// against their own account or cycling through fresh handles.
+    ///
+    /// Retained for the conformance/unit tests: production auth handlers use
+    /// [`Self::release_success_reservation`] (which additionally refunds the
+    /// single pre-reserved per-IP slot). Both methods share the same
+    /// "never clear the per-IP ceiling" invariant, verified in tandem by
+    /// `register_success_never_resets_per_ip_ceiling`.
     pub fn register_success(&self, ip: IpAddr, handle: &AccountHandle) {
         let now = Instant::now();
         let mut state = self.lock();
@@ -692,6 +767,10 @@ impl AuthRateLimiter {
     /// Whether the `(client_ip, handle)` key OR the per-IP ceiling is
     /// currently locked out. A per-IP lockout gates ALL handles from that IP
     /// (spray across distinct handles cannot bypass the pre-Argon2id gate).
+    ///
+    /// Retained for the conformance/unit tests: the production pre-hash gate
+    /// is [`Self::register_failure`], which enforces the identical lockout and
+    /// budget semantics atomically in a single mutex acquisition.
     #[must_use]
     pub fn is_locked_out(&self, ip: IpAddr, handle: &AccountHandle) -> bool {
         let now = Instant::now();
@@ -714,6 +793,41 @@ impl AuthRateLimiter {
     #[must_use]
     pub fn tracked_entries(&self) -> usize {
         self.lock().entries.len()
+    }
+
+    /// Current failure count recorded against the per-IP ceiling key
+    /// (`RateKey::IpKey`) for `ip` — zero when the key is absent or its
+    /// window has expired.
+    ///
+    /// Test/observability aid: integration tests use this to prove the exact
+    /// single-slot `IpKey` refund semantics of
+    /// [`Self::release_success_reservation`] (rather than only observing
+    /// HTTP status codes).
+    #[must_use]
+    pub fn ip_failure_count(&self, ip: IpAddr) -> u32 {
+        let now = Instant::now();
+        let state = self.lock();
+        state
+            .entries
+            .get(&RateKey::IpKey { ip })
+            .filter(|entry| now < entry.window_end)
+            .map_or(0, |entry| entry.failures)
+    }
+
+    /// Whether the per-IP ceiling key (`RateKey::IpKey`) for `ip` currently
+    /// carries an ACTIVE lockout.
+    ///
+    /// Test/observability aid: integration tests use this to prove that a
+    /// successful authentication never clears a live per-IP lockout (the
+    /// [`Self::release_success_reservation`] refund is skipped while locked).
+    #[must_use]
+    pub fn ip_is_locked_out(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let state = self.lock();
+        state
+            .entries
+            .get(&RateKey::IpKey { ip })
+            .is_some_and(|entry| entry.locked_until.is_some_and(|until| now < until))
     }
 }
 
@@ -1032,6 +1146,7 @@ mod tests {
             Some(ErrorCode::TooManyRequests)
         );
         assert!(limiter.is_locked_out(ip, &h));
+        assert!(limiter.ip_is_locked_out(ip));
         // A success (e.g., the attacker's own account logs in) clears the
         // handle key but MUST NOT clear the per-IP failure budget.
         limiter.register_success(ip, &h);
@@ -1046,6 +1161,19 @@ mod tests {
             Some(ErrorCode::TooManyRequests)
         );
         assert!(limiter.is_locked_out(ip, &handle("attacker@example.com")));
+        // The PRODUCTION success path (`release_success_reservation`) is held
+        // to the identical invariant in tandem: an active per-IP lockout is
+        // never cleared or refunded, so the pair cannot silently diverge.
+        limiter.release_success_reservation(ip, &h);
+        assert!(limiter.ip_is_locked_out(ip));
+        assert_eq!(limiter.ip_failure_count(ip), 2);
+        assert_eq!(
+            limiter
+                .register_failure(ip, &handle("attacker@example.com"))
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
     }
 
     #[test]
@@ -1126,6 +1254,182 @@ mod tests {
         }
         drop(state);
         assert!(!limiter.is_locked_out(ip, &h));
+    }
+
+    #[test]
+    fn register_failure_is_atomic_all_or_nothing() {
+        // Handle budget 2, per-IP budget 100: exhausting the HANDLE budget must
+        // not debit the per-IP counter, and vice versa.
+        let limiter =
+            AuthRateLimiter::new(64, 2, 100, Duration::from_secs(60), Duration::from_secs(60))
+                .unwrap();
+        let ip = std::net::IpAddr::from([10, 0, 0, 1]);
+        let h = handle("alice@example.com");
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        // Handle budget exhausted: no further reservation succeeds.
+        assert_eq!(
+            limiter.register_failure(ip, &h).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+        // The per-IP counter must NOT have been incremented by the rejected
+        // attempt: a DIFFERENT handle from the same IP still has its full
+        // per-IP budget headroom (per-IP failures == 2, budget 100).
+        let other = handle("bob@example.com");
+        assert!(limiter.register_failure(ip, &other).is_ok());
+        assert!(limiter.register_failure(ip, &other).is_ok());
+        assert_eq!(
+            limiter.register_failure(ip, &other).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+        // Per-IP budget untouched by the handle lockout: 97 failures remain.
+        let state = limiter.lock();
+        assert_eq!(
+            state
+                .entries
+                .get(&RateKey::IpKey { ip })
+                .map_or(0, |entry| entry.failures),
+            4
+        );
+        drop(state);
+    }
+
+    #[test]
+    fn exhausted_handle_budget_never_debits_ip_key() {
+        // Handle budget 1, per-IP budget 100: once the handle key is locked,
+        // repeated rejections must not increment the per-IP counter at all.
+        let limiter =
+            AuthRateLimiter::new(64, 1, 100, Duration::from_secs(60), Duration::from_secs(60))
+                .unwrap();
+        let ip = std::net::IpAddr::from([10, 0, 0, 1]);
+        let h = handle("alice@example.com");
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        for _ in 0..10 {
+            assert_eq!(
+                limiter.register_failure(ip, &h).err().map(|e| e.code()),
+                Some(ErrorCode::TooManyRequests)
+            );
+        }
+        let state = limiter.lock();
+        assert_eq!(
+            state
+                .entries
+                .get(&RateKey::IpKey { ip })
+                .map_or(0, |entry| entry.failures),
+            1
+        );
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn concurrent_burst_admits_exactly_handle_budget() {
+        // 2x handle budget simultaneous failures against one (ip, handle):
+        // exactly handle_budget reservations succeed; the excess is rejected
+        // with 429 and no budget is double-counted.
+        let limiter = Arc::new(
+            AuthRateLimiter::new(64, 4, 100, Duration::from_secs(60), Duration::from_secs(60))
+                .unwrap(),
+        );
+        let ip = std::net::IpAddr::from([10, 0, 0, 1]);
+        let h = handle("alice@example.com");
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let limiter = Arc::clone(&limiter);
+            let h = h.clone();
+            handles.push(tokio::spawn(
+                async move { limiter.register_failure(ip, &h) },
+            ));
+        }
+        let mut admitted = 0u32;
+        let mut rejected = 0u32;
+        for task in handles {
+            match task.await.map_err(|e| e.to_string()) {
+                Ok(Ok(())) => admitted += 1,
+                Ok(Err(err)) => {
+                    assert_eq!(err.code(), ErrorCode::TooManyRequests);
+                    rejected += 1;
+                }
+                Err(msg) => panic!("task failed: {msg}"),
+            }
+        }
+        assert_eq!(admitted, 4);
+        assert_eq!(rejected, 4);
+        // No double-counted debits: exactly `admitted` failures on the IP key.
+        let state = limiter.lock();
+        assert_eq!(
+            state
+                .entries
+                .get(&RateKey::IpKey { ip })
+                .map_or(0, |entry| entry.failures),
+            4
+        );
+    }
+
+    #[test]
+    fn release_success_reservation_refunds_single_ip_slot() {
+        // Per-IP budget 4, handle budget 100: a success refunds exactly ONE
+        // pre-reserved per-IP slot; prior accumulated failures survive.
+        let limiter =
+            AuthRateLimiter::new(64, 100, 4, Duration::from_secs(60), Duration::from_secs(60))
+                .unwrap();
+        let ip = std::net::IpAddr::from([10, 0, 0, 1]);
+        let h = handle("alice@example.com");
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        // Per-IP failures == 2. Refund once -> failures == 1.
+        limiter.release_success_reservation(ip, &h);
+        let state = limiter.lock();
+        assert_eq!(
+            state
+                .entries
+                .get(&RateKey::IpKey { ip })
+                .map_or(0, |entry| entry.failures),
+            1
+        );
+        drop(state);
+        // The refund did not reset the budget: one more failure reaches 2, and
+        // the budget still trips at exactly 4 total admitted failures.
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert_eq!(
+            limiter.register_failure(ip, &h).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+    }
+
+    #[test]
+    fn release_success_reservation_never_clears_active_ip_lockout() {
+        // Per-IP budget 2: exhausting it locks out the IP key. A refund must
+        // never clear the lockout or the accumulated failures.
+        let limiter =
+            AuthRateLimiter::new(64, 100, 2, Duration::from_secs(60), Duration::from_secs(60))
+                .unwrap();
+        let ip = std::net::IpAddr::from([10, 0, 0, 1]);
+        let h = handle("alice@example.com");
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert_eq!(
+            limiter.register_failure(ip, &h).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+        assert!(limiter.is_locked_out(ip, &h));
+        limiter.release_success_reservation(ip, &h);
+        // Lockout and failure count survive the refund untouched.
+        assert!(limiter.is_locked_out(ip, &h));
+        let state = limiter.lock();
+        assert_eq!(
+            state
+                .entries
+                .get(&RateKey::IpKey { ip })
+                .map_or(0, |entry| entry.failures),
+            2
+        );
+        drop(state);
+        assert_eq!(
+            limiter.register_failure(ip, &h).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
     }
 
     #[test]

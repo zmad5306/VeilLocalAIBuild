@@ -12,11 +12,10 @@
 use std::sync::Arc;
 
 use veil_server::config::ServerConfig;
-use veil_server::http::{build_router, AppState};
+use veil_server::http::{build_in_memory_state, build_router, AppState};
 use veil_server::{
-    in_memory_identity_session_pair, InMemoryDpopNonceStore, InMemoryIdentityStore,
-    InMemoryKeyVaultStore, InMemoryTotpStore, PostgresAccountIdentityStore, PostgresDpopNonceStore,
-    PostgresIdentityStore, PostgresKeyVaultStore, PostgresSessionStore, PostgresTotpStore,
+    PostgresAccountIdentityStore, PostgresDpopNonceStore, PostgresIdentityStore,
+    PostgresKeyVaultStore, PostgresSessionStore, PostgresTotpStore,
 };
 
 #[tokio::main]
@@ -57,19 +56,10 @@ async fn run() -> veil_server::error::Result<()> {
         )?
     } else if config.allow_in_memory {
         // Dev-only opt-in; `ServerConfig::from_env` already refused this in
-        // non-debug builds. The identity, session, and TOTP stores share ONE
-        // backing state (mirroring `AppState::new`) so a session can always
-        // resolve its account + ACTIVE device row.
-        let (account_identity_store, session_store) = in_memory_identity_session_pair();
-        AppState::with_auth_stores(
-            Arc::new(InMemoryKeyVaultStore::new()),
-            Arc::new(InMemoryIdentityStore::new()),
-            Arc::new(account_identity_store),
-            Arc::new(session_store),
-            Arc::new(InMemoryTotpStore::new()),
-            Arc::new(InMemoryDpopNonceStore::new()),
-            &config,
-        )?
+        // non-debug builds. The shared startup-wiring helper wires the
+        // identity, session, and TOTP stores against ONE backing
+        // `IdentitySessionState` (identical wiring integration tests exercise).
+        build_in_memory_state(&config)?
     } else {
         return Err(veil_server::error::ServerError::new(
             veil_server::error::ErrorCode::InvalidInput,
@@ -82,8 +72,14 @@ async fn run() -> veil_server::error::Result<()> {
         .map_err(|_| {
             veil_server::error::ServerError::new(veil_server::error::ErrorCode::Internal)
         })?;
-    axum::serve(listener, app).await.map_err(|_| {
-        veil_server::error::ServerError::new(veil_server::error::ErrorCode::Internal)
-    })?;
+    // `into_make_service_with_connect_info` makes the authoritative peer
+    // `SocketAddr` available as `ConnectInfo` in request extensions;
+    // `X-Forwarded-For`/proxy headers are never trusted.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .map_err(|_| veil_server::error::ServerError::new(veil_server::error::ErrorCode::Internal))?;
     Ok(())
 }
