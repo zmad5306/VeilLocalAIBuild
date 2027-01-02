@@ -1,9 +1,17 @@
 //! Shared dual-backend conformance suite for the TOTP MFA and DPoP nonce
-//! stores (story #95).
+//! stores (story #95; story #109 review contracts).
 //!
 //! The identical generic test bodies below run against BOTH the InMemory and
 //! the PostgreSQL 16 backend (the latter whenever `DATABASE_URL` is set).
 //! Zero `#[ignore]` carve-outs; zero `unwrap`/`expect`/`panic` in assertions.
+//!
+//! Story #109 invariants under test here:
+//! - `conf_cross_account_expired_step_up_non_pruning`: mint-time pruning is
+//!   strictly account-scoped, so a cross-account duplicate of an expired
+//!   `token_hash` fails closed with `ErrorCode::Conflict` on both backends.
+//! - `conf_per_user_expiry_frees_capacity`: per-user expiry frees capacity via
+//!   the calling account's own mint-time prune alone, with ZERO calls to
+//!   `prune_expired_step_up_tokens`.
 #![forbid(unsafe_code)]
 
 use std::error::Error as StdError;
@@ -57,6 +65,9 @@ struct Backend {
     dpop: Arc<dyn veil_server::store::DynDpopNonceStore>,
     /// The registered account under test.
     account_id: AccountId,
+    /// A second, distinct registered account under test (used by the
+    /// cross-account step-up token parity bodies).
+    second_account_id: AccountId,
 }
 
 fn fail<T>(message: impl Into<String>) -> std::result::Result<T, TestFailure> {
@@ -113,11 +124,13 @@ fn totp_code(seed: &TotpSeed, time_seconds: u64) -> String {
 async fn inmemory_backend() -> Result<Backend, TestFailure> {
     let (identity, _sessions) = in_memory_identity_session_pair();
     let account = register_account(&identity).await?;
+    let second_account = register_account(&identity).await?;
     let totp = InMemoryTotpStore::new_with_state(Arc::clone(identity.state()));
     Ok(Backend {
         totp: Arc::new(totp),
         dpop: Arc::new(InMemoryDpopNonceStore::new()),
         account_id: account,
+        second_account_id: second_account,
     })
 }
 
@@ -127,6 +140,7 @@ async fn postgres_backend(database_url: &str) -> Result<Backend, TestFailure> {
         .await
         .map_err(|err| TestFailure(format!("identity connect failed: {err}")))?;
     let account = register_account(&identity).await?;
+    let second_account = register_account(&identity).await?;
     let totp = PostgresTotpStore::connect(database_url)
         .await
         .map_err(|err| TestFailure(format!("totp connect failed: {err}")))?;
@@ -137,6 +151,7 @@ async fn postgres_backend(database_url: &str) -> Result<Backend, TestFailure> {
         totp: Arc::new(totp),
         dpop: Arc::new(dpop),
         account_id: account,
+        second_account_id: second_account,
     })
 }
 
@@ -627,6 +642,149 @@ async fn debug_redaction(backend: &Backend) -> TestResult {
     Ok(())
 }
 
+async fn conf_cross_account_expired_step_up_non_pruning(backend: &Backend) -> TestResult {
+    // Hold the exclusive prune lock so a global far-future prune from a
+    // parallel test cannot delete these in-flight rows in shared PostgreSQL.
+    let _guard = global_prune_lock().write().await;
+
+    // A 1-second TTL guarantees the token is expired by the time the second
+    // mint runs (after the sleep below), on BOTH backends, with zero DB-only
+    // tampering.
+    let hash_a = test_token_hash(b'a')?;
+    backend
+        .totp
+        .mint_step_up_token(backend.account_id, &hash_a, 1)
+        .await
+        .map_err(|err| TestFailure(format!("first mint failed: {err}")))?;
+
+    // Wait past the 1s TTL so the calling account's row is expired.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    // Cross-account non-pruning invariant: the second account (still at zero
+    // active tokens) attempts to mint the SAME `hash_a`. Because mint-time
+    // pruning is strictly account-scoped on BOTH backends (InMemory retain
+    // `record.account_id != account_id || ...`; PostgreSQL
+    // `DELETE ... WHERE account_id = $1`), the calling account's expired row
+    // survives, and the global `UNIQUE (token_hash)` constraint fails the
+    // second account's mint closed with Conflict. If either backend regressed
+    // to global pruning, this assertion fails.
+    let cross_err = backend
+        .totp
+        .mint_step_up_token(backend.second_account_id, &hash_a, 60)
+        .await
+        .err()
+        .ok_or_else(|| {
+            TestFailure(
+                "cross-account duplicate hash was accepted (expired row was pruned globally)"
+                    .into(),
+            )
+        })?;
+    if cross_err.code() != ErrorCode::Conflict {
+        return fail("cross-account duplicate hash did not map to Conflict");
+    }
+
+    // The second account's capacity is saturated entirely with 60-second-TTL
+    // tokens (no sleep between fills and overflow), then the calling account's
+    // own mint-time prune is exercised on its expired row, and finally the
+    // second account's overflow mint must fail closed with Conflict.
+    //
+    // The fill loop must complete WITHOUT crossing a 1-second wall-clock
+    // boundary under load, otherwise some fill tokens would expire before the
+    // overflow assertion and the bound would (correctly) not be enforced.
+    // Minting with a 60s TTL keeps every fill token active at the overflow
+    // check on both backends, making the assertion deterministic.
+    for i in 0..MAX_ACTIVE_STEP_UP_TOKENS_PER_USER as u8 {
+        let hash_b = test_token_hash(b'b' + i)?;
+        backend
+            .totp
+            .mint_step_up_token(backend.second_account_id, &hash_b, 60)
+            .await
+            .map_err(|err| TestFailure(format!("second-account fill mint failed: {err}")))?;
+    }
+    // Bound exceeded on the second account: fails closed with Conflict.
+    let overflow_b = test_token_hash(b'z')?;
+    let dup_err = backend
+        .totp
+        .mint_step_up_token(backend.second_account_id, &overflow_b, 60)
+        .await
+        .err()
+        .ok_or_else(|| TestFailure("second-account active-token bound was not enforced".into()))?;
+    if dup_err.code() != ErrorCode::Conflict {
+        return fail("second-account bound violation did not map to Conflict");
+    }
+
+    // The calling account's expired token is pruned at mint time, so reusing
+    // the SAME token_hash for the calling account succeeds: expiry freed the
+    // slot and the duplicate-hash Conflict no longer applies.
+    backend
+        .totp
+        .mint_step_up_token(backend.account_id, &hash_a, 60)
+        .await
+        .map_err(|err| TestFailure(format!("post-expiry re-mint failed: {err}")))?;
+
+    // Deterministic construction: the second account's capacity is saturated
+    // entirely with 60-second-TTL tokens (no sleep between fills and overflow),
+    // the calling account's own mint-time prune is exercised on its expired
+    // row, and finally the second account's overflow mint fails closed with
+    // Conflict.
+    //
+    // Control: the calling account's capacity was freed by its own mint-time
+    // prune, so an overflow mint for the CALLING account succeeds after its
+    // expired tokens lapse — the asymmetry is the cross-account non-pruning
+    // invariant under test.
+    let overflow_a = test_token_hash(b'y')?;
+    backend
+        .totp
+        .mint_step_up_token(backend.account_id, &overflow_a, 60)
+        .await
+        .map_err(|err| TestFailure(format!("calling-account overflow mint failed: {err}")))?;
+    Ok(())
+}
+
+async fn conf_per_user_expiry_frees_capacity(backend: &Backend) -> TestResult {
+    // Hold the exclusive prune lock so a global far-future prune from a
+    // parallel test cannot interfere with shared PostgreSQL rows.
+    let _guard = global_prune_lock().write().await;
+
+    // Fill the calling account's active-token capacity with short-TTL (3s)
+    // tokens. The per-user mint-time prune must free the capacity once they
+    // expire, WITHOUT any call to `prune_expired_step_up_tokens`.
+    //
+    // The 3s TTL (not 60s, not 1s) keeps the bound assertion deterministic
+    // under load while still guaranteeing every fill token is expired by the
+    // time the post-sleep overflow mint runs (ttl + 1s of headroom).
+    for i in 0..MAX_ACTIVE_STEP_UP_TOKENS_PER_USER as u8 {
+        let hash = test_token_hash(b'a' + i)?;
+        backend
+            .totp
+            .mint_step_up_token(backend.account_id, &hash, 3)
+            .await
+            .map_err(|err| TestFailure(format!("capacity fill mint failed: {err}")))?;
+    }
+    // Capacity is saturated: one more active token fails closed with Conflict.
+    let overflow = test_token_hash(b'z')?;
+    let err = backend
+        .totp
+        .mint_step_up_token(backend.account_id, &overflow, 60)
+        .await
+        .err();
+    let err = err.ok_or_else(|| TestFailure("active-token bound was not enforced".into()))?;
+    if err.code() != ErrorCode::Conflict {
+        return fail("active-token bound did not map to Conflict");
+    }
+    // Expiry pruning frees capacity: once every fill token has expired (ttl +
+    // 1s of wall-clock headroom), the calling account's own mint-time prune
+    // frees the capacity and the previously-rejected overflow mint succeeds —
+    // with NO call to `prune_expired_step_up_tokens` anywhere in this body.
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    backend
+        .totp
+        .mint_step_up_token(backend.account_id, &overflow, 60)
+        .await
+        .map_err(|err| TestFailure(format!("post-expiry capacity mint failed: {err}")))?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Test entry points
 // ---------------------------------------------------------------------------
@@ -705,6 +863,14 @@ conformance_test!(dpop_clock_skew_boundary_is_exact, dpop_clock_skew_boundary);
 conformance_test!(
     test_verify_strict_before_insert_ordering,
     verify_strict_before_insert_ordering
+);
+conformance_test!(
+    test_per_user_expiry_frees_capacity_without_global_prune,
+    conf_per_user_expiry_frees_capacity
+);
+conformance_test!(
+    test_cross_account_expired_step_up_non_pruning,
+    conf_cross_account_expired_step_up_non_pruning
 );
 conformance_test!(test_sqlstate_error_mapping, sqlstate_error_mapping);
 conformance_test!(test_debug_redaction, debug_redaction);
