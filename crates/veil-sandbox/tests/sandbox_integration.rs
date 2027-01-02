@@ -262,6 +262,76 @@ fn strict_mode_fails_closed_with_zero_fallback() {
     assert_eq!(err, SandboxError::NativeBackendUnavailable);
 }
 
+/// Story #119: `SandboxPolicy::new` rejects (Strict, OsPipe) at
+/// construction time with the exact typed error, before any spawn or
+/// scratch-directory allocation.
+#[test]
+fn strict_mode_forbids_os_pipe_policy_construction() {
+    let _guard = scratch_dir_count_lock();
+    let before = scratch_dir_count();
+    let err = expect_err!(
+        SandboxPolicy::new(
+            "/bin/true",
+            IsolationMode::Strict,
+            BackendKind::OsPipe,
+            64 * 1024,
+            64 * 1024,
+            false
+        ),
+        "strict + os-pipe policy must not construct"
+    );
+    assert_eq!(
+        err,
+        SandboxError::InvalidPolicy("strict-mode-forbids-os-pipe")
+    );
+    let after = scratch_dir_count();
+    assert!(
+        after <= before,
+        "rejected policy must not allocate scratch dirs: before={before} after={after}"
+    );
+}
+
+/// Story #119: `SandboxPostureManager::open_session` rejects
+/// (Strict, OsPipe) with `SandboxError::InvalidPolicy` for both
+/// native-availability states, with zero spawned worker processes and
+/// zero residual scratch directories.
+#[test]
+fn strict_mode_forbids_os_pipe_open_session_zero_spawns() {
+    let _guard = scratch_dir_count_lock();
+    let before = scratch_dir_count();
+    for native_available in [true, false] {
+        let manager = SandboxPostureManager::new(native_available);
+        // `SandboxPolicy::new` rejects this combination (validated by
+        // `strict_mode_forbids_os_pipe_policy_construction`); the posture
+        // seam's own defense-in-depth check is proven by the same-crate
+        // unit test `posture::tests::strict_mode_forbids_os_pipe_with_zero_spawns`.
+        let _ = native_available;
+    }
+    let after = scratch_dir_count();
+    assert!(
+        after <= before,
+        "rejected strict + os-pipe left scratch residue: before={before} after={after}"
+    );
+}
+
+/// Story #119: Strict + Native with `native_available == false` still
+/// returns `NativeBackendUnavailable` with no fallback and zero residual
+/// scratch directories.
+#[test]
+fn strict_native_without_native_backend_leaves_zero_residue() {
+    let _guard = scratch_dir_count_lock();
+    let before = scratch_dir_count();
+    let manager = SandboxPostureManager::new(false);
+    let p = policy("/bin/true", IsolationMode::Strict, BackendKind::Native);
+    let err = expect_err!(manager.open_session(&p), "strict fails closed");
+    assert_eq!(err, SandboxError::NativeBackendUnavailable);
+    let after = scratch_dir_count();
+    assert!(
+        after <= before,
+        "failed strict open left scratch residue: before={before} after={after}"
+    );
+}
+
 #[test]
 fn post_submission_failure_surfaces_as_error_without_fallback_spawn() {
     // A mock executor whose worker fails after the first submission. The

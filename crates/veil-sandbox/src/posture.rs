@@ -133,6 +133,9 @@ impl SandboxPostureManager {
     ///
     /// # Errors
     ///
+    /// - `IsolationMode::Strict` with `BackendKind::OsPipe`: returns
+    ///   [`SandboxError::InvalidPolicy`] (`"strict-mode-forbids-os-pipe"`)
+    ///   with zero spawns, regardless of native availability.
     /// - `IsolationMode::Strict` with no native backend: returns
     ///   [`SandboxError::NativeBackendUnavailable`] with zero fallback.
     /// - `IsolationMode::PlatformAdaptive`: attempts the policy's backend
@@ -144,6 +147,13 @@ impl SandboxPostureManager {
         policy.validate()?;
         match policy.isolation() {
             IsolationMode::Strict => {
+                // Defense in depth: strict mode forbids the pipe-isolated
+                // fallback backend outright, even when a native backend is
+                // available and even if `policy.validate()` were ever
+                // bypassed. Zero spawns, zero scratch allocation.
+                if policy.backend() == BackendKind::OsPipe {
+                    return Err(SandboxError::invalid_policy("strict-mode-forbids-os-pipe"));
+                }
                 if !self.native_available {
                     return Err(SandboxError::NativeBackendUnavailable);
                 }
@@ -357,6 +367,22 @@ mod tests {
         }
     }
 
+    /// Mock executor that counts every spawn attempt and always succeeds,
+    /// proving the posture manager never spawns under Strict + OsPipe.
+    #[derive(Debug)]
+    struct CountingSpawnExecutor {
+        spawns: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl SandboxExecutor for CountingSpawnExecutor {
+        fn spawn(&self, _policy: &SandboxPolicy) -> Result<Box<dyn SandboxWorker>> {
+            self.spawns.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(Box::new(PostSubmitFailingWorker {
+                submissions: std::sync::Arc::new(AtomicUsize::new(0)),
+            }))
+        }
+    }
+
     fn match_err<T>(result: Result<T>, context: &'static str) -> SandboxError {
         match result {
             Ok(_) => {
@@ -386,6 +412,13 @@ mod tests {
             SandboxPolicy::new(executable, isolation, backend, 64 * 1024, 64 * 1024, false),
             "policy",
         )
+    }
+
+    /// Build a (Strict, OsPipe) policy for the posture-seam defense-in-depth
+    /// test. `SandboxPolicy::new` rejects it, so the raw struct literal is
+    /// constructed via `policy::raw_strict_os_pipe_for_tests` (same crate).
+    fn policy_strict_os_pipe() -> SandboxPolicy {
+        crate::policy::raw_strict_os_pipe_for_tests("/bin/true")
     }
 
     #[test]
@@ -459,6 +492,67 @@ mod tests {
         assert_eq!(submissions.load(AtomicOrdering::SeqCst), 1);
         match_ok(session.close(), "close");
         assert_eq!(spawns.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    fn strict_mode_forbids_os_pipe_with_zero_spawns() {
+        // Story #119: (Strict, OsPipe) must be rejected by `open_session`
+        // BEFORE any executor is consulted, for both native availability
+        // states, with zero spawned worker processes.
+        for native_available in [true, false] {
+            let spawns = std::sync::Arc::new(AtomicUsize::new(0));
+            let manager = SandboxPostureManager::new(native_available).with_injected_executor(
+                std::sync::Arc::new(CountingSpawnExecutor {
+                    spawns: std::sync::Arc::clone(&spawns),
+                }),
+            );
+            // `SandboxPolicy::new` already rejects (Strict, OsPipe) at
+            // construction time; both layers fail closed identically.
+            let raw_result = SandboxPolicy::new(
+                "/bin/true",
+                IsolationMode::Strict,
+                BackendKind::OsPipe,
+                64 * 1024,
+                64 * 1024,
+                false,
+            );
+            let raw = match_err(raw_result, "raw strict + os-pipe policy rejected");
+            assert_eq!(
+                raw,
+                SandboxError::InvalidPolicy("strict-mode-forbids-os-pipe")
+            );
+            // And the posture seam independently rejects the same shape
+            // (defense in depth) via its own pre-dispatch check.
+            let err = match_err(
+                manager.open_session(&policy_strict_os_pipe()),
+                "strict + os-pipe rejected",
+            );
+            assert_eq!(
+                err,
+                SandboxError::InvalidPolicy("strict-mode-forbids-os-pipe")
+            );
+            assert_eq!(
+                spawns.load(AtomicOrdering::SeqCst),
+                0,
+                "strict + os-pipe must never spawn (native_available={native_available})"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_native_without_native_backend_fails_closed_no_fallback() {
+        // Strict + Native with native_available == false must still return
+        // NativeBackendUnavailable with zero spawns (no OsPipe downgrade).
+        let spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let manager = SandboxPostureManager::new(false).with_injected_executor(
+            std::sync::Arc::new(CountingSpawnExecutor {
+                spawns: std::sync::Arc::clone(&spawns),
+            }),
+        );
+        let p = policy("/bin/true", IsolationMode::Strict, BackendKind::Native);
+        let err = match_err(manager.open_session(&p), "strict fails closed");
+        assert_eq!(err, SandboxError::NativeBackendUnavailable);
+        assert_eq!(spawns.load(AtomicOrdering::SeqCst), 0);
     }
 
     #[test]

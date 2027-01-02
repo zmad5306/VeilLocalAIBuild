@@ -28,7 +28,8 @@ pub enum BackendKind {
     Native,
     /// Pipe-isolated fallback executor (`OsPipeSandboxExecutor`) used only
     /// under `IsolationMode::PlatformAdaptive` on pre-submission startup
-    /// failure.
+    /// failure. Pairs with `IsolationMode::Strict` only as an invalid
+    /// policy (`strict-mode-forbids-os-pipe`).
     OsPipe,
 }
 
@@ -37,7 +38,9 @@ pub enum BackendKind {
 #[serde(rename_all = "snake_case")]
 pub enum IsolationMode {
     /// Fail closed: if no native isolation backend is available, refuse to
-    /// run the worker at all (zero silent downgrade).
+    /// run the worker at all (zero silent downgrade). The
+    /// `(Strict, BackendKind::OsPipe)` combination is rejected outright
+    /// with `SandboxError::InvalidPolicy("strict-mode-forbids-os-pipe")`.
     Strict,
     /// Fall back to the pipe-isolated executor strictly on pre-submission
     /// startup failure — never after any document bytes have been submitted.
@@ -72,8 +75,11 @@ impl SandboxPolicy {
     ///
     /// Returns [`SandboxError::InvalidPolicy`] when `allow_network` is
     /// `true`, `max_frame_bytes` is `0` or greater than
-    /// [`MAX_FRAME_BYTES`], `max_scratch_bytes` is `0`, or `executable`
-    /// is empty.
+    /// [`MAX_FRAME_BYTES`], `max_scratch_bytes` is `0`, `executable`
+    /// is empty, or the combination
+    /// `(IsolationMode::Strict, BackendKind::OsPipe)` is requested —
+    /// strict mode forbids the pipe-isolated fallback backend and fails
+    /// closed with `"strict-mode-forbids-os-pipe"`.
     pub fn new(
         executable: impl Into<String>,
         isolation: IsolationMode,
@@ -100,9 +106,14 @@ impl SandboxPolicy {
     ///
     /// Returns [`SandboxError::InvalidPolicy`] when the policy permits
     /// network access, declares an out-of-range frame size (`0` or
-    /// `> 65_536` bytes), declares a zero scratch budget, or names an
-    /// empty executable path.
+    /// `> 65_536` bytes), declares a zero scratch budget, names an
+    /// empty executable path, or pairs `IsolationMode::Strict` with
+    /// `BackendKind::OsPipe` (strict mode forbids the pipe-isolated
+    /// fallback backend; reason `"strict-mode-forbids-os-pipe"`).
     pub fn validate(&self) -> Result<()> {
+        if self.isolation == IsolationMode::Strict && self.backend == BackendKind::OsPipe {
+            return Err(SandboxError::invalid_policy("strict-mode-forbids-os-pipe"));
+        }
         if self.allow_network {
             return Err(SandboxError::invalid_policy("network-access-forbidden"));
         }
@@ -170,6 +181,24 @@ impl std::fmt::Debug for SandboxPolicy {
             .field("max_scratch_bytes", &self.max_scratch_bytes)
             .field("allow_network", &self.allow_network)
             .finish()
+    }
+}
+
+/// Test-only constructor for a raw `(IsolationMode::Strict,
+/// BackendKind::OsPipe)` policy that bypasses [`SandboxPolicy::new`]'s
+/// validation, so tests can prove the defense-in-depth checks in
+/// [`SandboxPolicy::validate`] and
+/// [`SandboxPostureManager::open_session`](crate::posture::SandboxPostureManager::open_session)
+/// fail closed independently. Never available in production builds.
+#[cfg(test)]
+pub(crate) fn raw_strict_os_pipe_for_tests(executable: &str) -> SandboxPolicy {
+    SandboxPolicy {
+        executable: executable.to_owned(),
+        isolation: IsolationMode::Strict,
+        backend: BackendKind::OsPipe,
+        max_frame_bytes: 64 * 1024,
+        max_scratch_bytes: 64 * 1024,
+        allow_network: false,
     }
 }
 
@@ -294,6 +323,68 @@ mod tests {
         );
         let err = match_err(policy_result, "empty executable path must be rejected");
         assert_eq!(err, SandboxError::InvalidPolicy("empty-executable-path"));
+    }
+
+    #[test]
+    fn strict_mode_forbids_os_pipe_backend() {
+        // Story #119: (Strict, OsPipe) is an invalid policy combination and
+        // must fail closed at construction time with the exact typed error.
+        let policy_result = policy(
+            "/bin/worker",
+            IsolationMode::Strict,
+            BackendKind::OsPipe,
+            1024,
+            1024,
+            false,
+        );
+        let err = match_err(policy_result, "strict + os-pipe must be rejected");
+        assert_eq!(
+            err,
+            SandboxError::InvalidPolicy("strict-mode-forbids-os-pipe")
+        );
+    }
+
+    #[test]
+    fn validate_rejects_strict_os_pipe_on_raw_struct_literal() {
+        // Defense in depth: even a hand-constructed policy that bypasses
+        // `SandboxPolicy::new` must be rejected by `validate`.
+        let raw = raw_strict_os_pipe_for_tests("/bin/worker");
+        let err = match raw.validate() {
+            Ok(_) => {
+                #[allow(clippy::panic)]
+                {
+                    panic!("raw strict + os-pipe policy must not validate");
+                }
+            }
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            SandboxError::InvalidPolicy("strict-mode-forbids-os-pipe")
+        );
+    }
+
+    #[test]
+    fn strict_native_and_adaptive_os_pipe_remain_valid() {
+        // The new rejection must not disturb the other valid combinations.
+        let strict_native = policy(
+            "/bin/worker",
+            IsolationMode::Strict,
+            BackendKind::Native,
+            1024,
+            1024,
+            false,
+        );
+        assert!(strict_native.is_ok());
+        let adaptive_pipe = policy(
+            "/bin/worker",
+            IsolationMode::PlatformAdaptive,
+            BackendKind::OsPipe,
+            1024,
+            1024,
+            false,
+        );
+        assert!(adaptive_pipe.is_ok());
     }
 
     #[test]
