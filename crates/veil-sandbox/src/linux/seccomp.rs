@@ -19,7 +19,10 @@
 //!    `unshare`, `setns`, `swapon`, `swapoff`, `reboot`.
 //! 3. **Outbound IP socket denial (`SECCOMP_RET_ERRNO(EPERM)`):**
 //!    `socket(AF_INET, ...)` and `socket(AF_INET6, ...)` are denied while
-//!    non-IP domains (e.g. `AF_UNIX`) remain allowed.
+//!    non-IP domains (e.g. `AF_UNIX`) remain allowed. Any call whose `args[0]`
+//!    has non-zero upper 32 bits is denied fail-closed (the kernel truncates
+//!    `args[0]` to a 32-bit `int` family, so `(1 << 32) | AF_INET` is an
+//!    attack, not an allow).
 //! 4. **Personality hardening (`SECCOMP_RET_ERRNO(EPERM)`):**
 //!    `personality(persona)` is denied unless `persona == 0` (`PER_LINUX`) or
 //!    `persona == 0xFFFF_FFFF` (read-only query).
@@ -141,8 +144,8 @@ pub fn unconditionally_denied_syscalls() -> Vec<u32> {
 ///    with `KILL_PROCESS`.
 /// 3. For each unconditionally denied syscall `nr`, jump to `DENY_EPERM`.
 /// 4. If `nr == SYS_socket`, branch to the socket-domain check block:
-///    deny when `arg0_hi == 0 && (arg0_lo == AF_INET || arg0_lo == AF_INET6)`,
-///    otherwise `ALLOW`.
+///    deny when `arg0_hi != 0` (fail closed) or
+///    `arg0_lo == AF_INET || arg0_lo == AF_INET6`, otherwise `ALLOW`.
 /// 5. If `nr == SYS_personality`, branch to the personality check block:
 ///    allow when `arg0_hi == 0 && (arg0_lo == 0 || arg0_lo == 0xFFFF_FFFF)`,
 ///    otherwise `DENY_EPERM`.
@@ -169,7 +172,9 @@ pub fn build_filter_program() -> Vec<libc::sock_filter> {
     //     RET ALLOW
     // - socket_block (6 instructions):
     //     [0] LD arg0_hi
-    //     [1] JEQ 0 -> +0 (check lo) / +4 (RET ALLOW at [6] -> wait: jump to allow_idx)
+    //     [1] JEQ 0 -> +0 (check lo) / deny_idx (fail closed: the kernel
+    //         truncates args[0] to a 32-bit int family, so non-zero upper
+    //         32 bits with a lo==AF_INET/AF_INET6 shape is an attack)
     //     [2] LD arg0_lo
     //     [3] JEQ AF_INET  -> deny_idx
     //     [4] JEQ AF_INET6 -> deny_idx
@@ -245,9 +250,12 @@ pub fn build_filter_program() -> Vec<libc::sock_filter> {
 
     // --- socket_block (6 instructions) ---
     // Deny socket(AF_INET, ...) and socket(AF_INET6, ...); allow other domains.
+    // Fail closed when the upper 32 bits of args[0] are non-zero: the kernel
+    // truncates args[0] to a 32-bit int family, so a caller passing
+    // (1 << 32) | AF_INET would otherwise bypass the deny.
     prog.push(bpf_stmt(BPF_LD_W_ABS, OFFSET_ARG0_HI));
     let here = prog.len();
-    prog.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, rel(here, allow_idx)));
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, rel(here, deny_idx)));
     prog.push(bpf_stmt(BPF_LD_W_ABS, OFFSET_ARG0_LO));
     let here = prog.len();
     prog.push(bpf_jump(BPF_JMP_JEQ_K, AF_INET, rel(here, deny_idx), 0));
@@ -425,6 +433,39 @@ mod tests {
             ),
             Some(SECCOMP_RET_ALLOW),
             "socket(AF_UNIX) must remain allowed"
+        );
+    }
+
+    #[test]
+    fn filter_denies_socket_calls_with_nonzero_upper_arg0_bits() {
+        // Regression for Issue #84 rework: the kernel truncates args[0] of
+        // socket(2) to a 32-bit int family, so socket((1 << 32) | AF_INET)
+        // reaches the kernel as socket(AF_INET). The filter must fail closed
+        // whenever the upper 32 bits of args[0] are non-zero.
+        let program = build_filter_program();
+        let sys_socket = u32::try_from(libc::SYS_socket).unwrap_or(u32::MAX);
+        let attack_arg0s = [
+            (1u64 << 32) | u64::from(AF_INET),
+            (1u64 << 32) | u64::from(AF_INET6),
+            (0xFFFFu64 << 32) | u64::from(AF_INET),
+            (0xFFFF_FFFFu64 << 32) | u64::from(AF_INET6),
+        ];
+        for arg0 in attack_arg0s {
+            assert_eq!(
+                eval_filter(&program, EXPECTED_AUDIT_ARCH, sys_socket, arg0),
+                Some(SECCOMP_DENY_EPERM),
+                "socket with arg0={arg0:#x} must be denied fail-closed"
+            );
+        }
+        // Benign AF_UNIX with clean arg0 must still be allowed.
+        assert_eq!(
+            eval_filter(
+                &program,
+                EXPECTED_AUDIT_ARCH,
+                sys_socket,
+                u64::from(libc::AF_UNIX as u32)
+            ),
+            Some(SECCOMP_RET_ALLOW)
         );
     }
 

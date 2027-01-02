@@ -781,19 +781,28 @@ fn run_confined_worker_child(
 
     // Lock the new root mount itself read-only while keeping the child `/tmp`
     // mount writable for bounded RAM-backed scratch.
-    let _ = raw_mount(
+    let err = raw_mount(
         None,
         slash,
         None,
         libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
         None,
     );
+    if err != 0 {
+        child_b_fail(status_write_fd, StartupStage::PivotRoot, err);
+    }
     let err = raw_chdir(tmp_in_root);
     if err != 0 {
         child_b_fail(status_write_fd, StartupStage::PivotRoot, err);
     }
 
     // 7. Wire anonymous stdin/stdout pipes and redirect stderr to `/dev/null`.
+    //    A parent may launch us with fds 0-2 closed, which would let the pipe
+    //    fds land on 0/1/2; dup2'ing them onto 0/1/2 would then clobber
+    //    status_write_fd or stdout_write_fd. Fail closed instead.
+    if stdin_read_fd < 3 || stdout_write_fd < 3 || status_write_fd < 3 {
+        child_b_fail(status_write_fd, StartupStage::StdioDup, libc::EBADF);
+    }
     let err = raw_dup2(stdin_read_fd, 0);
     if err != 0 {
         child_b_fail(status_write_fd, StartupStage::StdioDup, err);
@@ -1166,6 +1175,32 @@ mod tests {
             let rc_inet6 = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
             let err_inet6 = last_errno();
 
+            // socket((1 << 32) | AF_INET, SOCK_STREAM, 0): the kernel
+            // truncates args[0] to a 32-bit int family, so this must still
+            // fail closed with EPERM (fail-closed upper-bits check).
+            // SAFETY: raw syscall probe in isolated forked test child.
+            let rc_inet_hi = unsafe {
+                libc::syscall(
+                    libc::SYS_socket,
+                    (1u64 << 32) | (libc::AF_INET as u64),
+                    libc::SOCK_STREAM,
+                    0,
+                )
+            };
+            let err_inet_hi = last_errno();
+
+            // socket((1 << 32) | AF_INET6, SOCK_STREAM, 0)
+            // SAFETY: raw syscall probe in isolated forked test child.
+            let rc_inet6_hi = unsafe {
+                libc::syscall(
+                    libc::SYS_socket,
+                    (1u64 << 32) | (libc::AF_INET6 as u64),
+                    libc::SOCK_STREAM,
+                    0,
+                )
+            };
+            let err_inet6_hi = last_errno();
+
             // unshare(CLONE_NEWUSER)
             let err_unshare = raw_unshare(libc::CLONE_NEWUSER);
 
@@ -1190,6 +1225,10 @@ mod tests {
                 && err_inet == libc::EPERM
                 && rc_inet6 < 0
                 && err_inet6 == libc::EPERM
+                && rc_inet_hi < 0
+                && err_inet_hi == libc::EPERM
+                && rc_inet6_hi < 0
+                && err_inet6_hi == libc::EPERM
                 && err_unshare == libc::EPERM
                 && rc_unix >= 0;
 
@@ -1212,7 +1251,7 @@ mod tests {
         assert!(read_res.is_ok(), "child probe did not write report byte");
         assert_eq!(
             buf[0], 1,
-            "live kernel must deny ptrace/bpf/mount/kexec_load/io_uring_setup/AF_INET/AF_INET6/unshare with EPERM while allowing AF_UNIX"
+            "live kernel must deny ptrace/bpf/mount/kexec_load/io_uring_setup/AF_INET/AF_INET6/(1<<32)|AF_INET/(1<<32)|AF_INET6/unshare with EPERM while allowing AF_UNIX"
         );
     }
 
