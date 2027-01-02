@@ -11,11 +11,14 @@
 //! directory — as described in
 //! `docs/architecture/05-os-sandboxing-ci-and-supply-chain.md`.
 //!
-//! `unsafe` is forbidden at the crate root; no OS FFI modules exist in
-//! this crate and none may be added without an explicit, reviewed
-//! allowlist change.
+//! `unsafe` is denied at the crate root. The only exception is the exact-file
+//! allowlisted Win32 FFI module `windows::ffi` (tracked by
+//! `scripts/audit-unsafe.sh`); `deny` (not `forbid`) is used here because
+//! Rust forbids overriding `forbid` in submodules, and the audit script
+//! permits omitting the root `forbid` line only once an allowlisted file
+//! under this crate exists on disk.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod error;
 pub mod executor;
@@ -23,6 +26,9 @@ pub mod policy;
 pub mod posture;
 pub mod scratch;
 pub mod vmem;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 pub use error::{Result, SandboxError};
 pub use executor::{OsPipeSandboxExecutor, OsPipeWorker, SandboxExecutor, SandboxWorker};

@@ -85,7 +85,12 @@ impl HostScratchLease {
         let suffix = random_hex_suffix(DIR_SUFFIX_LEN)?;
         let dir = std::env::temp_dir().join(format!("veil-scratch-{suffix}"));
         fs::create_dir(&dir)?;
-        set_private_dir(&dir)?;
+        if let Err(err) = set_private_dir(&dir) {
+            // Never leave an unprotected directory behind if ACL/mode hardening
+            // fails during acquisition.
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err);
+        }
         Ok(Self {
             path: dir,
             limit_bytes,
@@ -201,21 +206,8 @@ impl HostScratchLease {
     ///
     /// Propagates [`SandboxError::Io`] on filesystem failure.
     pub fn close_for_tab(&mut self) -> Result<()> {
-        let entries = fs::read_dir(&self.path)?;
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => return Err(SandboxError::from(err)),
-            };
-            let path = entry.path();
-            let meta = entry.metadata()?;
-            if meta.is_file() {
-                let len = meta.len();
-                scrub_file(&path)?;
-                fs::remove_file(&path)?;
-                self.used_bytes = self.used_bytes.saturating_sub(len);
-            }
-        }
+        let removed = scrub_dir_contents(&self.path)?;
+        self.used_bytes = self.used_bytes.saturating_sub(removed);
         self.used_bytes = 0;
         Ok(())
     }
@@ -260,32 +252,64 @@ impl std::fmt::Debug for HostScratchLease {
     }
 }
 
-/// Set a directory to owner-only mode on Unix (no-op elsewhere).
+/// Set a directory to owner-only mode on Unix or an owner-only protected
+/// DACL on Windows.
 fn set_private_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::ffi::apply_owner_only_protected_dacl(path)?;
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = path;
     }
     Ok(())
 }
 
-/// Set a file to owner-only mode on Unix (no-op elsewhere).
+/// Set a file to owner-only mode on Unix or an owner-only protected DACL on
+/// Windows.
 fn set_private_file(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::ffi::apply_owner_only_protected_dacl(path)?;
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     {
         let _ = path;
     }
     Ok(())
+}
+
+/// Recursively scrub and remove all entries inside `dir`, keeping `dir` itself.
+fn scrub_dir_contents(dir: &Path) -> Result<u64> {
+    let mut removed = 0u64;
+    let entries = fs::read_dir(dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_dir() {
+            removed = removed.saturating_add(scrub_dir_contents(&path)?);
+            fs::remove_dir(&path)?;
+        } else {
+            if meta.file_type().is_file() {
+                removed = removed.saturating_add(meta.len());
+                scrub_file(&path)?;
+            }
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(removed)
 }
 
 /// Overwrite a regular file with zeros of its current length before
