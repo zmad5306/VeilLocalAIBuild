@@ -1,426 +1,482 @@
 //! seccomp-bpf filter for the Linux confinement backend (Issue #84).
 //!
-//! This module contains ZERO `unsafe` code. It builds the plain
-//! `sock_filter` / `sock_prog` structs as safe values and installs them
-//! through the crate's single unsafe boundary, [`super::ffi::prctl2`]
-//! (the legacy `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)` path),
-//! which is confined to the exact-file allowlist enforced by
+//! This module contains ZERO `unsafe` code. It builds a `Vec<libc::sock_filter>`
+//! cBPF program as plain safe data and installs it through the crate's single
+//! Linux unsafe boundary, [`super::ffi::install_seccomp_bpf`], which is
+//! confined strictly to the exact-file allowlist enforced by
 //! `scripts/audit-unsafe.sh`.
 //!
-//! Policy (fixed by this story; no runtime configuration):
+//! Policy (fixed by `docs/architecture/05-os-sandboxing-ci-and-supply-chain.md` §2.1):
 //!
-//! - `socket(AF_INET)` / `socket(AF_INET6)` -> `SECCOMP_RET_ERRNO(EPERM)`
-//!   (zero outbound network from inside the worker).
-//! - `ptrace`, `bpf`, `mount`, `kexec_load`, `kexec_file_load`,
-//!   `io_uring_setup`, `init_module`, `finit_module`, `delete_module`,
-//!   `open_by_handle_at`, `userfaultfd`, `perf_event_open`,
-//!   `personality` (non-`PERSONA_DEFAULT`), `unshare`, `setns` ->
-//!   `SECCOMP_RET_ERRNO(EPERM)` (the worker can never re-enter a
-//!   namespace, load kernel code, or tamper with the host).
-//! - every other syscall -> `SECCOMP_RET_ALLOW`.
+//! 1. **Architecture check:** verify `seccomp_data.arch == EXPECTED_AUDIT_ARCH`
+//!    (`AUDIT_ARCH_X86_64` or `AUDIT_ARCH_AARCH64`); kill process on mismatch
+//!    (blocks 32-bit compat `int 0x80` syscall-table bypass). On `x86_64`,
+//!    also kill x32 ABI syscalls (`nr >= 0x4000_0000`).
+//! 2. **Unconditionally denied syscalls (`SECCOMP_RET_ERRNO(EPERM)`):**
+//!    `ptrace`, `bpf`, `mount`, `umount2`, `pivot_root`, `kexec_load`,
+//!    `kexec_file_load`, `io_uring_setup`, `init_module`, `finit_module`,
+//!    `delete_module`, `open_by_handle_at`, `userfaultfd`, `perf_event_open`,
+//!    `unshare`, `setns`, `swapon`, `swapoff`, `reboot`.
+//! 3. **Outbound IP socket denial (`SECCOMP_RET_ERRNO(EPERM)`):**
+//!    `socket(AF_INET, ...)` and `socket(AF_INET6, ...)` are denied while
+//!    non-IP domains (e.g. `AF_UNIX`) remain allowed.
+//! 4. **Personality hardening (`SECCOMP_RET_ERRNO(EPERM)`):**
+//!    `personality(persona)` is denied unless `persona == 0` (`PER_LINUX`) or
+//!    `persona == 0xFFFF_FFFF` (read-only query).
+//! 5. **Default verdict:** `SECCOMP_RET_ALLOW`.
 //!
-//! The filter is installed via `prctl(PR_SET_SECCOMP,
-//! SECCOMP_MODE_FILTER, &prog)` AFTER `PR_SET_NO_NEW_PRIVS` and BEFORE
-//! `execve`, per docs/05 §1.
-
-use std::os::raw::{c_int, c_long};
+//! The filter is installed AFTER `PR_SET_NO_NEW_PRIVS` and BEFORE `execve`.
 
 use crate::error::Result;
 
 // ---------------------------------------------------------------------------
-// cBPF instruction encoding (plain integers; no unsafe required)
+// Linux cBPF / seccomp ABI constants (verified against <linux/seccomp.h>,
+// <linux/filter.h>, and <linux/audit.h>).
 // ---------------------------------------------------------------------------
 
-/// cBPF load classes/modes packed into the `code` word.
-const BPF_LD: u16 = 0x00;
-const BPF_W: u16 = 0x00;
-const BPF_ABS: u16 = 0x20;
+/// `BPF_LD | BPF_W | BPF_ABS`: load 32-bit word from `struct seccomp_data`.
+const BPF_LD_W_ABS: u16 = 0x20;
+/// `BPF_JMP | BPF_JEQ | BPF_K`: jump if accumulator == k.
+const BPF_JMP_JEQ_K: u16 = 0x15;
+/// `BPF_JMP | BPF_JGE | BPF_K`: jump if accumulator >= k (unsigned).
+const BPF_JMP_JGE_K: u16 = 0x35;
+/// `BPF_RET | BPF_K`: return constant verdict k.
+const BPF_RET_K: u16 = 0x06;
 
-/// cBPF jump classes.
-const BPF_JMP: u16 = 0x05;
-const BPF_JEQ: u16 = 0x10;
-const BPF_K: u16 = 0x00;
+/// Byte offsets inside `struct seccomp_data`:
+/// `{ int nr; __u32 arch; __u64 instruction_pointer; __u64 args[6]; }`.
+const OFFSET_NR: u32 = 0;
+const OFFSET_ARCH: u32 = 4;
+/// Little-endian low 32 bits of `args[0]`.
+#[cfg(target_endian = "little")]
+const OFFSET_ARG0_LO: u32 = 16;
+/// Little-endian high 32 bits of `args[0]`.
+#[cfg(target_endian = "little")]
+const OFFSET_ARG0_HI: u32 = 20;
 
-/// cBPF return class.
-const BPF_RET: u16 = 0x06;
+#[cfg(not(target_endian = "little"))]
+compile_error!("veil-sandbox Linux seccomp backend requires a little-endian target");
 
-/// seccomp return actions (from `<linux/seccomp.h>`).
-const SECCOMP_RET_ALLOW: u32 = 0x7FFF_FFFF;
-const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+/// `SECCOMP_RET_KILL_PROCESS` — immediately terminate process on ABI/arch mismatch.
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+/// `SECCOMP_RET_ERRNO` action bits.
+pub const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+/// `SECCOMP_RET_ALLOW` — permit syscall.
+pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+/// `SECCOMP_RET_ERRNO | EPERM` — deny syscall with `EPERM`.
+pub const SECCOMP_DENY_EPERM: u32 = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
 
-/// `PR_SET_SECCOMP` prctl option (from `<linux/prctl.h>`); the filter
-/// pointer is passed as its `arg2` word.
-const PR_SET_SECCOMP: c_int = 22;
-
-/// `SECCOMP_MODE_FILTER` — the only mode this backend uses.
-const SECCOMP_MODE_FILTER: c_long = 2;
-
-/// `EPERM` — the errno returned for every denied syscall.
-const EPERM: u32 = 1;
-
-/// `AF_INET` / `AF_INET6` address-family constants (identical on every
-/// Linux architecture).
-const AF_INET: u32 = 2;
-const AF_INET6: u32 = 10;
-
-/// `sock_filter` (from `<linux/filter.h>`), built as a plain value.
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct SockFilter {
-    code: u16,
-    jt: u8,
-    jf: u8,
-    k: u32,
-}
-
-impl SockFilter {
-    /// `BPF_LD | BPF_W | BPF_ABS` with offset `k` — loads the 32-bit
-    /// seccomp_data word at byte offset `k` into the accumulator.
-    const fn load_abs_word(k: u32) -> Self {
-        Self {
-            code: BPF_LD | BPF_W | BPF_ABS,
-            jt: 0,
-            jf: 0,
-            k,
-        }
-    }
-
-    /// `BPF_JMP | BPF_JEQ | BPF_K` — jump to `+jt` when the accumulator
-    /// equals `k`.
-    const fn jump_jeq(k: u32, jt: u8) -> Self {
-        Self {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt,
-            jf: 0,
-            k,
-        }
-    }
-
-    /// `BPF_RET | BPF_K` — return the constant `k` as the seccomp verdict.
-    const fn ret(k: u32) -> Self {
-        Self {
-            code: BPF_RET | BPF_K,
-            jt: 0,
-            jf: 0,
-            k,
-        }
-    }
-}
-
-/// `sock_prog` (from `<linux/filter.h>`), built as a plain value.
-#[repr(C)]
-struct SockProg {
-    len: u16,
-    pad: u16,
-    filter: *const SockFilter,
-}
-
-// ---------------------------------------------------------------------------
-// Per-architecture syscall numbers (compile-time constants, no runtime
-// guessing). Values from `<asm/unistd*_64.h>` / the generic syscall table.
-// ---------------------------------------------------------------------------
-
+/// `AUDIT_ARCH_X86_64 = EM_X86_64 (62) | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`.
 #[cfg(target_arch = "x86_64")]
-mod syscall_numbers {
-    use std::os::raw::c_long;
+pub const EXPECTED_AUDIT_ARCH: u32 = 0xC000_003E;
 
-    pub const PTRACE: c_long = 101;
-    pub const BPF: c_long = 321;
-    pub const MOUNT: c_long = 165;
-    pub const INIT_MODULE: c_long = 175;
-    pub const FINIT_MODULE: c_long = 313;
-    pub const DELETE_MODULE: c_long = 176;
-    pub const OPEN_BY_HANDLE_AT: c_long = 304;
-    pub const USERFAULTFD: c_long = 323;
-    pub const PERF_EVENT_OPEN: c_long = 298;
-    pub const KEXEC_LOAD: c_long = 246;
-    pub const KEXEC_FILE_LOAD: c_long = 320;
-    pub const IO_URING_SETUP: c_long = 425;
-    pub const SOCKET: c_long = 41;
-    pub const PERSONALITY: c_long = 135;
-    pub const UNSHARE: c_long = 272;
-    pub const SETNS: c_long = 308;
-}
-
+/// `AUDIT_ARCH_AARCH64 = EM_AARCH64 (183) | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`.
 #[cfg(target_arch = "aarch64")]
-mod syscall_numbers {
-    use std::os::raw::c_long;
+pub const EXPECTED_AUDIT_ARCH: u32 = 0xC000_00B7;
 
-    pub const PTRACE: c_long = 117;
-    pub const BPF: c_long = 280;
-    pub const MOUNT: c_long = 40;
-    pub const INIT_MODULE: c_long = 105;
-    pub const FINIT_MODULE: c_long = 281;
-    pub const DELETE_MODULE: c_long = 106;
-    pub const OPEN_BY_HANDLE_AT: c_long = 428;
-    pub const USERFAULTFD: c_long = 289;
-    pub const PERF_EVENT_OPEN: c_long = 241;
-    pub const KEXEC_LOAD: c_long = 104;
-    pub const KEXEC_FILE_LOAD: c_long = 294;
-    pub const IO_URING_SETUP: c_long = 425;
-    pub const SOCKET: c_long = 198;
-    pub const PERSONALITY: c_long = 117;
-    pub const UNSHARE: c_long = 97;
-    pub const SETNS: c_long = 268;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("veil-sandbox Linux backend supports x86_64 and aarch64 only");
+
+/// On x86_64, x32 ABI syscalls set bit 30 in `seccomp_data.nr`.
+#[cfg(target_arch = "x86_64")]
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+const AF_INET: u32 = libc::AF_INET as u32;
+const AF_INET6: u32 = libc::AF_INET6 as u32;
+
+const fn bpf_stmt(code: u16, k: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
 }
 
-/// Compile-time failure on any architecture this backend does not support.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-compile_error!("veil-sandbox linux backend supports x86_64 and aarch64 only");
+const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter { code, jt, jf, k }
+}
 
-// ---------------------------------------------------------------------------
-// Filter construction (safe code building plain structs)
-// ---------------------------------------------------------------------------
-
-/// The denied syscall numbers, sorted ascending.
-///
-/// The filter builder emits one explicit `JEQ` equality arm per denied
-/// number — there is NO range (`JGE`) trick, so the program is correct on
-/// every supported architecture regardless of the relative ordering of the
-/// denied numbers (on aarch64, e.g., `mount`=40 < `ptrace`=117).
-///
-/// `personality` is denied only when `arg0 != 0` (`PERSONA_DEFAULT`) so the
-/// worker may still clear its personality; every other number is denied
-/// unconditionally.
-fn denied_syscall_numbers() -> [c_long; 15] {
-    let mut numbers = [
-        syscall_numbers::PTRACE,
-        syscall_numbers::UNSHARE,
-        syscall_numbers::MOUNT,
-        syscall_numbers::INIT_MODULE,
-        syscall_numbers::DELETE_MODULE,
-        syscall_numbers::PERF_EVENT_OPEN,
-        syscall_numbers::OPEN_BY_HANDLE_AT,
-        syscall_numbers::BPF,
-        syscall_numbers::USERFAULTFD,
-        syscall_numbers::KEXEC_LOAD,
-        syscall_numbers::SETNS,
-        syscall_numbers::FINIT_MODULE,
-        syscall_numbers::KEXEC_FILE_LOAD,
-        syscall_numbers::IO_URING_SETUP,
-        syscall_numbers::SOCKET,
+/// Unconditionally denied syscall numbers for the target architecture,
+/// sourced directly from `libc::SYS_*` (kernel-header verified).
+#[must_use]
+pub fn unconditionally_denied_syscalls() -> Vec<u32> {
+    let raw: &[libc::c_long] = &[
+        libc::SYS_ptrace,
+        libc::SYS_bpf,
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_pivot_root,
+        libc::SYS_kexec_load,
+        libc::SYS_kexec_file_load,
+        libc::SYS_io_uring_setup,
+        libc::SYS_init_module,
+        libc::SYS_finit_module,
+        libc::SYS_delete_module,
+        libc::SYS_open_by_handle_at,
+        libc::SYS_userfaultfd,
+        libc::SYS_perf_event_open,
+        libc::SYS_unshare,
+        libc::SYS_setns,
+        libc::SYS_swapon,
+        libc::SYS_swapoff,
+        libc::SYS_reboot,
     ];
+    let mut numbers: Vec<u32> = raw
+        .iter()
+        .filter_map(|&nr| u32::try_from(nr).ok())
+        .collect();
     numbers.sort_unstable();
+    numbers.dedup();
     numbers
 }
 
-/// Build the complete filter program.
+/// Build the complete cBPF seccomp filter program.
 ///
-/// The kernel's `struct seccomp_data` layout is
-/// `{ __u32 nr; __u32 arch; __u64 args[6]; }`, i.e. the syscall NUMBER is
-/// word 0 (byte offset 0) and `args[0]` is word 2 (byte offset 8). This
-/// program loads BOTH:
+/// The program layout is constructed cleanly with explicit label-offset
+/// arithmetic (no hand-guessed magic jump distances):
 ///
-/// - word 0 (the syscall number) is compared against each denied number
-///   with an explicit equality chain (one `JEQ` per denied syscall);
-/// - word 2 (`arg0`) is compared against `AF_INET`/`AF_INET6` to deny
-///   `socket(AF_INET*)`, and against 0 to deny non-default
-///   `personality` calls.
-///
-/// Layout (jump offsets are baked in at construction):
-///
-/// ```text
-///  0: LD abs [0]                  ; acc = seccomp_data.nr
-///  1: JEQ personality -> arm 3     ; personality(arg0)
-///  2: JEQ 0 (PERSONA_DEFAULT) -> fall through to arm 4 (allow)
-///  3: JEQ AF_INET  -> deny         ; socket(AF_INET)
-///  4: JEQ AF_INET6 -> deny         ; socket(AF_INET6)
-///  5..: JEQ denied[i] -> deny      ; explicit equality chain
-///  N: RET ALLOW
-///  N+1: RET ERRNO(EPERM)
-/// ```
-///
-/// NOTE: the AF_INET/AF_INET6 checks live on the syscall-NUMBER path so a
-/// denied `socket` call is denied by its number; the arg0 checks deny any
-/// syscall invoked with an address-family value as its first argument,
-/// which additionally covers `socketcall`-style multiplexing and keeps the
-/// program correct without an arch-specific socket-number assumption.
-fn filter_program() -> Vec<SockFilter> {
-    let denied = denied_syscall_numbers();
-    let personality: u32 = u32::try_from(syscall_numbers::PERSONALITY).unwrap_or(u32::MAX);
+/// 1. Check `seccomp_data.arch == EXPECTED_AUDIT_ARCH`, else `KILL_PROCESS`.
+/// 2. Load `seccomp_data.nr`; on `x86_64`, reject `nr >= X32_SYSCALL_BIT`
+///    with `KILL_PROCESS`.
+/// 3. For each unconditionally denied syscall `nr`, jump to `DENY_EPERM`.
+/// 4. If `nr == SYS_socket`, branch to the socket-domain check block:
+///    deny when `arg0_hi == 0 && (arg0_lo == AF_INET || arg0_lo == AF_INET6)`,
+///    otherwise `ALLOW`.
+/// 5. If `nr == SYS_personality`, branch to the personality check block:
+///    allow when `arg0_hi == 0 && (arg0_lo == 0 || arg0_lo == 0xFFFF_FFFF)`,
+///    otherwise `DENY_EPERM`.
+/// 6. Terminal verdicts: `ALLOW`, `DENY_EPERM`, `KILL_PROCESS`.
+#[must_use]
+pub fn build_filter_program() -> Vec<libc::sock_filter> {
+    let denied = unconditionally_denied_syscalls();
+    let sys_socket = u32::try_from(libc::SYS_socket).unwrap_or(u32::MAX);
+    let sys_personality = u32::try_from(libc::SYS_personality).unwrap_or(u32::MAX);
 
-    // Final layout: 5 header arms + denied.len() equality arms + 2 RET arms.
-    let header_len = 5_usize;
-    let deny_arm = header_len + denied.len();
+    // Block lengths (fixed and verified with debug_assert!):
+    // - Preamble:
+    //     [0] LD arch
+    //     [1] JEQ EXPECTED_AUDIT_ARCH -> +1 (continue) / +0 (kill)
+    //     [2] RET KILL_PROCESS
+    //     [3] LD nr
+    //   On x86_64:
+    //     [4] JGE X32_SYSCALL_BIT -> +0 (kill) / +1 (continue)
+    //     [5] RET KILL_PROCESS
+    // - Unconditional deny chain: `denied.len()` instructions
+    // - Dispatch to conditional blocks:
+    //     JEQ SYS_socket      -> socket_block
+    //     JEQ SYS_personality -> personality_block
+    //     RET ALLOW
+    // - socket_block (6 instructions):
+    //     [0] LD arg0_hi
+    //     [1] JEQ 0 -> +0 (check lo) / +4 (RET ALLOW at [6] -> wait: jump to allow_idx)
+    //     [2] LD arg0_lo
+    //     [3] JEQ AF_INET  -> deny_idx
+    //     [4] JEQ AF_INET6 -> deny_idx
+    //     [5] RET ALLOW
+    // - personality_block (6 instructions):
+    //     [0] LD arg0_hi
+    //     [1] JEQ 0 -> +0 (check lo) / deny_idx
+    //     [2] LD arg0_lo
+    //     [3] JEQ 0          -> allow_idx
+    //     [4] JEQ 0xFFFF_FFFF -> allow_idx
+    //     [5] RET DENY_EPERM
+    // - Terminal verdicts (2 instructions):
+    //     [allow_idx] RET ALLOW
+    //     [deny_idx]  RET DENY_EPERM
 
-    let mut program = Vec::with_capacity(deny_arm + 2);
+    #[cfg(target_arch = "x86_64")]
+    let preamble_len: usize = 6;
+    #[cfg(target_arch = "aarch64")]
+    let preamble_len: usize = 4;
 
-    // 0: acc = seccomp_data.nr (word 0).
-    program.push(SockFilter::load_abs_word(0));
-    // 1: personality(nr) -> arm 2.
-    program.push(SockFilter::jump_jeq(personality, 1));
-    // 2: acc == 0 (PERSONA_DEFAULT) -> fall through to arm 3.
-    program.push(SockFilter::jump_jeq(0, 0));
-    // 3: JEQ AF_INET -> deny.
-    program.push(SockFilter::jump_jeq(AF_INET, deny_arm - 3));
-    // 4: JEQ AF_INET6 -> deny.
-    program.push(SockFilter::jump_jeq(AF_INET6, deny_arm - 4));
-    // 5..: explicit equality chain, one JEQ per denied number.
-    for number in denied {
-        let k = u32::try_from(number).unwrap_or(u32::MAX);
-        program.push(SockFilter::jump_jeq(k, deny_arm - program.len() - 1));
+    let deny_chain_start = preamble_len;
+    let dispatch_start = deny_chain_start + denied.len();
+    let socket_block_start = dispatch_start + 3;
+    let personality_block_start = socket_block_start + 6;
+    let allow_idx = personality_block_start + 6;
+    let deny_idx = allow_idx + 1;
+    let total_len = deny_idx + 1;
+
+    // Helper: compute relative forward jump offset from `from_idx` to `to_idx`.
+    let rel = |from_idx: usize, to_idx: usize| -> u8 {
+        let delta = to_idx.saturating_sub(from_idx + 1);
+        u8::try_from(delta).unwrap_or(u8::MAX)
+    };
+
+    let mut prog = Vec::with_capacity(total_len);
+
+    // --- Preamble ---
+    prog.push(bpf_stmt(BPF_LD_W_ABS, OFFSET_ARCH));
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, EXPECTED_AUDIT_ARCH, 1, 0));
+    prog.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
+    prog.push(bpf_stmt(BPF_LD_W_ABS, OFFSET_NR));
+    #[cfg(target_arch = "x86_64")]
+    {
+        prog.push(bpf_jump(BPF_JMP_JGE_K, X32_SYSCALL_BIT, 0, 1));
+        prog.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS));
     }
-    // RET ALLOW.
-    program.push(SockFilter::ret(SECCOMP_RET_ALLOW));
-    // RET ERRNO(EPERM) — the deny arm.
-    program.push(SockFilter::ret(SECCOMP_RET_ERRNO | EPERM));
+    debug_assert_eq!(prog.len(), deny_chain_start);
 
-    debug_assert_eq!(program.len(), deny_arm + 2);
-    program
+    // --- Unconditional deny chain ---
+    for &nr in &denied {
+        let here = prog.len();
+        prog.push(bpf_jump(BPF_JMP_JEQ_K, nr, rel(here, deny_idx), 0));
+    }
+    debug_assert_eq!(prog.len(), dispatch_start);
+
+    // --- Dispatch to conditional blocks ---
+    let here = prog.len();
+    prog.push(bpf_jump(
+        BPF_JMP_JEQ_K,
+        sys_socket,
+        rel(here, socket_block_start),
+        0,
+    ));
+    let here = prog.len();
+    prog.push(bpf_jump(
+        BPF_JMP_JEQ_K,
+        sys_personality,
+        rel(here, personality_block_start),
+        0,
+    ));
+    prog.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    debug_assert_eq!(prog.len(), socket_block_start);
+
+    // --- socket_block (6 instructions) ---
+    // Deny socket(AF_INET, ...) and socket(AF_INET6, ...); allow other domains.
+    prog.push(bpf_stmt(BPF_LD_W_ABS, OFFSET_ARG0_HI));
+    let here = prog.len();
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, rel(here, allow_idx)));
+    prog.push(bpf_stmt(BPF_LD_W_ABS, OFFSET_ARG0_LO));
+    let here = prog.len();
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, AF_INET, rel(here, deny_idx), 0));
+    let here = prog.len();
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, AF_INET6, rel(here, deny_idx), 0));
+    prog.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    debug_assert_eq!(prog.len(), personality_block_start);
+
+    // --- personality_block (6 instructions) ---
+    // Allow personality(0) and personality(0xFFFF_FFFF); deny all other values.
+    prog.push(bpf_stmt(BPF_LD_W_ABS, OFFSET_ARG0_HI));
+    let here = prog.len();
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, 0, 0, rel(here, deny_idx)));
+    prog.push(bpf_stmt(BPF_LD_W_ABS, OFFSET_ARG0_LO));
+    let here = prog.len();
+    prog.push(bpf_jump(BPF_JMP_JEQ_K, 0, rel(here, allow_idx), 0));
+    let here = prog.len();
+    prog.push(bpf_jump(
+        BPF_JMP_JEQ_K,
+        0xFFFF_FFFF,
+        rel(here, allow_idx),
+        0,
+    ));
+    prog.push(bpf_stmt(BPF_RET_K, SECCOMP_DENY_EPERM));
+    debug_assert_eq!(prog.len(), allow_idx);
+
+    // --- Terminal verdicts ---
+    prog.push(bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+    prog.push(bpf_stmt(BPF_RET_K, SECCOMP_DENY_EPERM));
+    debug_assert_eq!(prog.len(), total_len);
+
+    prog
 }
 
-/// Install the seccomp filter on the calling (confined) process.
+/// Install the seccomp-bpf filter on the calling process.
 ///
 /// Must be called AFTER `PR_SET_NO_NEW_PRIVS` and BEFORE `execve`.
 ///
 /// # Errors
 ///
-/// Returns [`SandboxError::Io`](crate::SandboxError) when the kernel
-/// refuses the filter (fail-closed: the spawn sequence aborts).
-pub(super) fn install_filter() -> Result<()> {
-    let program = filter_program();
-    let len = u16::try_from(program.len()).unwrap_or(0);
-    let prog = SockProg {
-        len,
-        pad: 0,
-        filter: program.as_ptr(),
-    };
-    // The program must outlive the prctl call; keep it alive across the
-    // call (the kernel copies it synchronously and never retains it).
-    std::hint::black_box(&prog);
-    super::ffi::prctl2(
-        PR_SET_SECCOMP,
-        SECCOMP_MODE_FILTER,
-        &prog as *const SockProg as c_long,
-        0,
-        0,
-    )
+/// Returns [`SandboxError::Io`](crate::SandboxError) when the kernel refuses
+/// the filter (fail-closed: the spawn sequence aborts).
+pub fn install_filter() -> Result<()> {
+    let program = build_filter_program();
+    super::ffi::install_seccomp_bpf(&program)
 }
 
 // ---------------------------------------------------------------------------
-// Unit tests: the emitted cBPF program must deny EXACTLY the intended
-// syscall numbers on both supported architectures.
+// Unit tests: pure-Rust cBPF interpreter verifying every branch & edge case
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Decode the emitted program into a tiny interpreter that answers:
-    /// "which verdict does this program produce for syscall `nr` with
-    /// `arg0`?" — mirroring the kernel's `struct seccomp_data` layout
-    /// `{ nr, arch, args[6] }` (word 0 = nr, word 2 = args[0]).
-    fn verdict_for(program: &[SockFilter], nr: u32, arg0: u32) -> u32 {
-        let data = [nr, 0xC000_003F_u32, arg0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    /// Pure-Rust cBPF evaluator mirroring the Linux kernel's
+    /// `struct seccomp_data` layout:
+    /// - offset 0: `nr` (u32)
+    /// - offset 4: `arch` (u32)
+    /// - offset 8..16: `instruction_pointer` (u64)
+    /// - offset 16..24: `args[0]` (u64, little-endian: lo at 16, hi at 20)
+    fn eval_filter(program: &[libc::sock_filter], arch: u32, nr: u32, arg0: u64) -> Option<u32> {
+        let arg0_lo = (arg0 & 0xFFFF_FFFF) as u32;
+        let arg0_hi = (arg0 >> 32) as u32;
+        let words: [u32; 16] = [
+            nr, arch, 0, 0, arg0_lo, arg0_hi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
         let mut acc: u32 = 0;
         let mut pc: usize = 0;
         while pc < program.len() {
             let ins = program[pc];
-            match ins.code & 0x07 {
-                0x00 => {
-                    // BPF_LD | BPF_W | BPF_ABS
-                    let word = (ins.k as usize) / 4;
-                    acc = data[word];
+            match ins.code {
+                BPF_LD_W_ABS => {
+                    let word_idx = (ins.k as usize) / 4;
+                    acc = *words.get(word_idx)?;
                     pc += 1;
                 }
-                0x05 => {
-                    // BPF_JMP | BPF_JEQ | BPF_K
-                    let taken = acc == ins.k;
-                    let skip = if taken { ins.jt } else { ins.jf };
-                    pc += 1 + skip as usize;
+                BPF_JMP_JEQ_K => {
+                    let skip = if acc == ins.k { ins.jt } else { ins.jf };
+                    pc += 1 + usize::from(skip);
                 }
-                0x06 => {
-                    // BPF_RET | BPF_K
-                    return ins.k;
+                BPF_JMP_JGE_K => {
+                    let skip = if acc >= ins.k { ins.jt } else { ins.jf };
+                    pc += 1 + usize::from(skip);
                 }
-                other => {
-                    unreachable!("unexpected cBPF code {other:#x} in emitted filter");
-                }
+                BPF_RET_K => return Some(ins.k),
+                _ => return None,
             }
         }
-        SECCOMP_RET_ALLOW
+        None
     }
 
     #[test]
-    fn filter_denies_exactly_the_intended_syscall_numbers() {
-        let program = filter_program();
-        let denied = denied_syscall_numbers();
-        for number in denied {
-            let nr = u32::try_from(number).unwrap_or(u32::MAX);
-            // Use an arg0 that is neither AF_INET nor AF_INET6 nor 0 so the
-            // denial must come from the syscall-number equality chain.
-            let verdict = verdict_for(&program, nr, 0x1234);
+    fn wrong_architecture_is_killed_immediately() {
+        let program = build_filter_program();
+        // i386 compat audit arch (0x4000_0003) must be killed even for a benign nr.
+        let verdict = eval_filter(&program, 0x4000_0003, 1, 0);
+        assert_eq!(verdict, Some(SECCOMP_RET_KILL_PROCESS));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x32_syscall_bit_is_killed_on_x86_64() {
+        let program = build_filter_program();
+        let verdict = eval_filter(
+            &program,
+            EXPECTED_AUDIT_ARCH,
+            X32_SYSCALL_BIT | (libc::SYS_read as u32),
+            0,
+        );
+        assert_eq!(verdict, Some(SECCOMP_RET_KILL_PROCESS));
+    }
+
+    #[test]
+    fn filter_denies_all_dangerous_syscalls_with_eperm() {
+        let program = build_filter_program();
+        let required_denied = [
+            libc::SYS_ptrace,
+            libc::SYS_bpf,
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_pivot_root,
+            libc::SYS_kexec_load,
+            libc::SYS_kexec_file_load,
+            libc::SYS_io_uring_setup,
+            libc::SYS_init_module,
+            libc::SYS_finit_module,
+            libc::SYS_delete_module,
+            libc::SYS_open_by_handle_at,
+            libc::SYS_userfaultfd,
+            libc::SYS_perf_event_open,
+            libc::SYS_unshare,
+            libc::SYS_setns,
+        ];
+        for raw_nr in required_denied {
+            let nr = u32::try_from(raw_nr).unwrap_or(u32::MAX);
             assert_eq!(
-                verdict,
-                SECCOMP_RET_ERRNO | EPERM,
-                "syscall number {nr} must be denied by the emitted filter"
+                eval_filter(&program, EXPECTED_AUDIT_ARCH, nr, 0x1234),
+                Some(SECCOMP_DENY_EPERM),
+                "syscall {nr} must be denied with EPERM"
             );
         }
     }
 
     #[test]
-    fn filter_denies_inet_socket_domains_for_allowed_syscalls() {
-        let program = filter_program();
-        // A benign syscall number with an AF_INET/AF_INET6 first argument
-        // must be denied by the arg0 address-family arms.
-        #[cfg(target_arch = "x86_64")]
-        let benign: u32 = 1; // write
-        #[cfg(target_arch = "aarch64")]
-        let benign: u32 = 64; // writev
+    fn filter_blocks_af_inet_and_af_inet6_sockets_but_allows_af_unix() {
+        let program = build_filter_program();
+        let sys_socket = u32::try_from(libc::SYS_socket).unwrap_or(u32::MAX);
         assert_eq!(
-            verdict_for(&program, benign, AF_INET),
-            SECCOMP_RET_ERRNO | EPERM
+            eval_filter(
+                &program,
+                EXPECTED_AUDIT_ARCH,
+                sys_socket,
+                u64::from(AF_INET)
+            ),
+            Some(SECCOMP_DENY_EPERM),
+            "socket(AF_INET) must be denied"
         );
         assert_eq!(
-            verdict_for(&program, benign, AF_INET6),
-            SECCOMP_RET_ERRNO | EPERM
+            eval_filter(
+                &program,
+                EXPECTED_AUDIT_ARCH,
+                sys_socket,
+                u64::from(AF_INET6)
+            ),
+            Some(SECCOMP_DENY_EPERM),
+            "socket(AF_INET6) must be denied"
+        );
+        assert_eq!(
+            eval_filter(
+                &program,
+                EXPECTED_AUDIT_ARCH,
+                sys_socket,
+                u64::from(libc::AF_UNIX as u32)
+            ),
+            Some(SECCOMP_RET_ALLOW),
+            "socket(AF_UNIX) must remain allowed"
         );
     }
 
     #[test]
-    fn filter_allows_unrelated_syscalls() {
-        let program = filter_program();
-        // A spread of benign syscall numbers with benign arg0 values must
-        // all be allowed — including large arg0 values (the old buggy
-        // JGE-range filter wrongly denied these).
-        let personality = u32::try_from(syscall_numbers::PERSONALITY).unwrap_or(u32::MAX);
-        for nr in [
-            0u32, 1, 2, 3, 5, 9, 11, 16, 41, 60, 61, 158, 200, 1000, 4242,
-        ] {
-            if nr == personality {
-                continue;
-            }
-            for arg0 in [1u32, 2, 100, 0xFFFF_FFFF] {
+    fn filter_allows_benign_syscalls_even_with_af_inet_shaped_arg0() {
+        let program = build_filter_program();
+        let benign = [
+            libc::SYS_read,
+            libc::SYS_write,
+            libc::SYS_close,
+            libc::SYS_openat,
+            libc::SYS_mmap,
+            libc::SYS_mprotect,
+            libc::SYS_brk,
+            libc::SYS_exit_group,
+        ];
+        for raw_nr in benign {
+            let nr = u32::try_from(raw_nr).unwrap_or(u32::MAX);
+            for arg0 in [
+                0u64,
+                u64::from(AF_INET),
+                u64::from(AF_INET6),
+                0xFFFF_FFFF_FFFF_FFFF,
+            ] {
                 assert_eq!(
-                    verdict_for(&program, nr, arg0),
-                    SECCOMP_RET_ALLOW,
-                    "syscall {nr} arg0={arg0} must be allowed"
+                    eval_filter(&program, EXPECTED_AUDIT_ARCH, nr, arg0),
+                    Some(SECCOMP_RET_ALLOW),
+                    "benign syscall {nr} with arg0={arg0} must be allowed"
                 );
             }
         }
     }
 
     #[test]
-    fn personality_denied_unless_persona_default() {
-        let program = filter_program();
-        let personality = u32::try_from(syscall_numbers::PERSONALITY).unwrap_or(u32::MAX);
+    fn personality_allows_default_and_query_but_denies_changes() {
+        let program = build_filter_program();
+        let sys_personality = u32::try_from(libc::SYS_personality).unwrap_or(u32::MAX);
         assert_eq!(
-            verdict_for(&program, personality, 0),
-            SECCOMP_RET_ALLOW,
-            "personality(PERSONA_DEFAULT) must be allowed"
+            eval_filter(&program, EXPECTED_AUDIT_ARCH, sys_personality, 0),
+            Some(SECCOMP_RET_ALLOW)
         );
         assert_eq!(
-            verdict_for(&program, personality, 8),
-            SECCOMP_RET_ERRNO | EPERM,
-            "personality(non-default) must be denied"
+            eval_filter(&program, EXPECTED_AUDIT_ARCH, sys_personality, 0xFFFF_FFFF),
+            Some(SECCOMP_RET_ALLOW)
         );
-    }
-
-    #[test]
-    fn denied_numbers_are_sorted_without_arch_assumptions() {
-        let denied = denied_syscall_numbers();
-        let mut sorted = denied;
-        sorted.sort_unstable();
-        assert_eq!(denied, sorted);
+        assert_eq!(
+            eval_filter(&program, EXPECTED_AUDIT_ARCH, sys_personality, 0x0008),
+            Some(SECCOMP_DENY_EPERM)
+        );
+        assert_eq!(
+            eval_filter(&program, EXPECTED_AUDIT_ARCH, sys_personality, 1u64 << 32),
+            Some(SECCOMP_DENY_EPERM)
+        );
     }
 }

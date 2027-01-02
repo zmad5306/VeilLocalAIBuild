@@ -16,8 +16,10 @@ serde = { workspace = true }
 getrandom = { workspace = true }
 subtle = { workspace = true }
 zeroize = { workspace = true }
-# Linux-only direct syscall bindings (clone3/clone, unshare, pivot_root,
-# mount, statfs, setrlimit, prctl, seccomp, execve) confined to
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux-only direct syscall bindings (unshare, pivot_root, mount, umount2,
+# statfs, setrlimit, prctl, seccomp, fork, execve) confined to
 # crates/veil-sandbox/src/linux/ffi.rs (exact-file unsafe allowlist).
 libc = { workspace = true }
 

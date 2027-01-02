@@ -1,582 +1,539 @@
-//! Safe orchestration for the Linux namespace / pivot_root / tmpfs
-//! confinement backend (Issue #84).
+//! Safe orchestration for the Linux namespace / `pivot_root` / RAM-backed
+//! `tmpfs` / `seccomp-bpf` confinement backend (Issue #84).
 //!
-//! This file contains ZERO `unsafe` code: every raw syscall is reached
-//! through the safe wrappers in [`super::ffi`] (`unshare`, `mount`,
-//! `pivot_root`, `umount2`, `statfs`, `setrlimit`, `prctl2`, `execve`,
-//! `clone3`, `getuid_raw`, `getgid_raw`, `pipe2_cloexec`, `kill_raw`,
-//! `waitpid_raw`, and `adopt_fd_owned`). Raw file descriptors are
-//! adopted into `OwnedFd` exactly once via the safe std adoption
-//! boundary, and the child context is handed across the clone boundary
-//! through a process-global `Mutex` instead of a raw boxed pointer. The spawn sequence is:
+//! This module contains ZERO `unsafe` code. Every raw Linux syscall lives in
+//! [`super::ffi`] (the exact-file allowlist enforced by
+//! `scripts/audit-unsafe.sh`).
 //!
-//! 1. `clone3` the child with `CLONE_NEWUSER` only.
-//! 2. The child maps its own uid/gid via `/proc/self/{uid,gid}_map`,
-//!    then `unshare`s `CLONE_NEWNET|CLONE_NEWPID|CLONE_NEWIPC|CLONE_NEWUTS|CLONE_NEWNS`.
-//! 3. The child makes all mounts private (`MS_PRIVATE|MS_REC`), creates a
-//!    private root, mounts a size-bounded RAM tmpfs at `<root>/tmp`,
-//!    bind-mounts `/usr` and `/lib`(,`lib64`) read-only, `pivot_root`s
+//! [`LinuxNamespaceSandboxExecutor`] implements [`SandboxExecutor`] for
+//! `BackendKind::Native` on Linux:
+//!
+//! 1. Validates [`SandboxPolicy`] and builds a redacted [`LinuxLaunchConfig`].
+//! 2. Creates a unique mode-`0700` private root directory (atomic
+//!    `DirBuilder`, zero TOCTOU) removed on every teardown path.
+//! 3. Pre-resolves read-only runtime mounts (`/usr`, `/bin`, `/sbin`, `/lib`,
+//!    `/lib64`, preserving merged-`/usr` symlinks), minimal `/dev` entries
+//!    (`/dev/null`, `/dev/zero`, `/dev/urandom`), and (when the executable
+//!    lives outside the read-only runtime tree) a single-file read-only bind
+//!    mount at `/__veil_worker` so host home/Documents/vault paths are never
+//!    exposed.
+//! 4. Pre-builds the `seccomp-bpf` filter via [`super::seccomp::build_filter_program`].
+//! 5. Launches the confined process through [`super::ffi::spawn_confined_process`],
+//!    which enters `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWIPC |
+//!    CLONE_NEWUTS | CLONE_NEWNS`, mounts a size-bounded RAM-backed `tmpfs` at
+//!    `/tmp` verified with `statfs` (`TMPFS_MAGIC`/`RAMFS_MAGIC`), `pivot_root`s
 //!    into the private root, applies `RLIMIT_AS`/`RLIMIT_NPROC`, sets
-//!    `PR_SET_NO_NEW_PRIVS`, and `execve`s the policy executable with a
-//!    NULL environment.
-//! 4. The parent waits on the child's status pipe: if the child reports a
-//!    startup failure, the parent kills + reaps it and removes the private
-//!    root before surfacing a typed [`SandboxError`].
-//!
-//! Any failure before `execve` is fail-closed: the child exits with status
-//! 111 over its status pipe, and the parent converts that into
-//! [`SandboxError::NativeBackendUnavailable`] (Strict posture refuses
-//! silent downgrade).
-//!
-//! The Linux namespace backend's spawn orchestration is wired into the
-//! executor seam in a later story of Issue #84; until then the module is
-//! compiled but not yet called from the public executor path, so the
-//! workspace-wide `dead_code` deny policy is relaxed at module scope.
+//!    `PR_SET_NO_NEW_PRIVS`, installs `seccomp-bpf`, and `execve`s with an
+//!    empty environment.
+//! 6. Bootstraps the 256-bit `VMEM` channel token over the anonymous `stdin`
+//!    pipe (never via CLI args or env vars) and returns [`LinuxNamespaceWorker`].
 
 use std::ffi::CString;
-use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::fmt;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-
-/// Raw file-descriptor integer type used across the namespace spawn seam.
-pub(crate) type RawFd = std::os::unix::io::RawFd;
-
-/// Signal constant used to terminate the confined child (`SIGKILL`).
-pub(crate) const SIGKILL: i32 = libc::SIGKILL;
 
 use crate::error::{Result, SandboxError};
-use crate::linux::ffi;
+use crate::executor::{SandboxExecutor, SandboxWorker};
+use crate::linux::ffi::{self, ChildSpawnPlan, RootMountEntry, SpawnedConfinedProcess};
+use crate::linux::seccomp;
+use crate::linux::worker::LinuxNamespaceWorker;
+use crate::policy::{BackendKind, IsolationMode, SandboxPolicy};
+use crate::vmem::VmemChannel;
 
-// ---------------------------------------------------------------------------
-// Linux ABI constants (plain integers; no unsafe required)
-// ---------------------------------------------------------------------------
+pub use crate::linux::ffi::{RAMFS_MAGIC, TMPFS_MAGIC};
 
-const CLONE_NEWNS: u64 = 0x0002_0000;
-const CLONE_NEWUTS: u64 = 0x0400_0000;
-const CLONE_NEWIPC: u64 = 0x0800_0000;
-const CLONE_NEWUSER: u64 = 0x1000_0000;
-const CLONE_NEWPID: u64 = 0x2000_0000;
-const CLONE_NEWNET: u64 = 0x4000_0000;
-const SIGCHLD: u64 = 17;
+/// Default virtual address-space (`RLIMIT_AS`) cap per worker (512 MiB),
+/// matching [`crate::windows::DEFAULT_WORKER_MEMORY_LIMIT_BYTES`] on Windows.
+pub const DEFAULT_WORKER_MEMORY_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
-const MS_REC: i64 = 16384;
-const MS_PRIVATE: i64 = 1 << 18;
-const MS_BIND: i64 = 4096;
-const MS_REMOUNT: i64 = 32768;
-const MS_RDONLY: i64 = 1;
-const MNT_DETACH: i32 = 2;
-const TMPFS_MAGIC: u64 = 0x0102_1994;
-const RAMFS_MAGIC: u64 = 0x8584_58f3;
+/// Default `RLIMIT_NPROC` cap applied to each confined Linux worker.
+pub const DEFAULT_WORKER_NPROC_LIMIT: u64 = 64;
 
-const RLIMIT_AS: i32 = 9;
-const RLIMIT_NPROC: i32 = 6;
-const PR_SET_NO_NEW_PRIVS: i32 = 38;
-
-/// Exit status the child uses to report a startup failure to the parent.
-const CHILD_STARTUP_FAILURE_STATUS: i32 = 111;
-
-/// Bytes of stack the child runs on between `clone` and `execve`.
-const CHILD_STACK_BYTES: u64 = 256 * 1024;
-
-/// Process counter used to make private-root paths unique.
+/// Process-local monotonic counter for unique private-root directory names.
 static ROOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Upper bound on the address-space rlimit applied in the child, derived
-/// from the policy scratch bound so the tmpfs + heap stay bounded.
-fn address_space_limit(max_scratch_bytes: u64) -> u64 {
-    max_scratch_bytes
-        .saturating_add(64 * 1024 * 1024)
-        .max(128 * 1024 * 1024)
+/// Path inside the pivoted root where an executable located outside the
+/// standard read-only runtime directories is single-file bind-mounted.
+const EXTERNAL_WORKER_PATH_IN_ROOT: &str = "/__veil_worker";
+
+/// Standard host runtime top-level entries mirrored read-only into the
+/// confined root (preserving merged-`/usr` symlinks when present).
+const RUNTIME_ENTRIES: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64"];
+
+/// Verify that a `statfs(2)` filesystem magic value (`f_type`) represents a
+/// RAM-backed filesystem (`TMPFS_MAGIC` or `RAMFS_MAGIC`).
+///
+/// Fails closed with [`SandboxError::NativeBackendUnavailable`] for any
+/// disk-backed filesystem magic (e.g. ext4, xfs, btrfs, overlayfs).
+///
+/// # Errors
+///
+/// Returns [`SandboxError::NativeBackendUnavailable`] when `f_type` is neither
+/// [`TMPFS_MAGIC`] nor [`RAMFS_MAGIC`].
+pub fn verify_ram_backed_magic(f_type: u64) -> Result<()> {
+    if f_type == TMPFS_MAGIC || f_type == RAMFS_MAGIC {
+        return Ok(());
+    }
+    Err(SandboxError::NativeBackendUnavailable)
 }
 
-/// Upper bound on the process rlimit applied in the child.
-const NPROC_LIMIT: u64 = 64;
+/// Verify via `statfs(2)` that `path` resides on a RAM-backed filesystem
+/// (`TMPFS_MAGIC` or `RAMFS_MAGIC`).
+///
+/// # Errors
+///
+/// Returns [`SandboxError::InvalidComponent`] if `path` contains a NUL byte,
+/// [`SandboxError::Io`] if `statfs(2)` fails, or
+/// [`SandboxError::NativeBackendUnavailable`] if the filesystem is disk-backed.
+pub fn verify_ram_backed_path(path: &Path) -> Result<()> {
+    let c_path = cstr_path(path)?;
+    let magic = ffi::statfs_magic(&c_path)?;
+    verify_ram_backed_magic(magic)
+}
 
-// ---------------------------------------------------------------------------
-// Private root bookkeeping
-// ---------------------------------------------------------------------------
+/// Compile-checked projection of [`SandboxPolicy`] onto the Linux confinement
+/// launch parameters.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LinuxLaunchConfig {
+    /// Worker executable path (validated non-empty, redacted from `Debug`).
+    pub executable: PathBuf,
+    /// Requested isolation mode (`Strict` or `PlatformAdaptive`).
+    pub isolation: IsolationMode,
+    /// Requested backend kind.
+    pub backend: BackendKind,
+    /// Maximum `VMEM` frame payload size in bytes (`1..=65_536`).
+    pub max_frame_bytes: u64,
+    /// Maximum RAM-backed `/tmp` `tmpfs` size in bytes (`>= 1`).
+    pub max_scratch_bytes: u64,
+    /// `RLIMIT_AS` virtual memory ceiling in bytes (`>= 1`).
+    pub max_memory_bytes: u64,
+    /// `RLIMIT_NPROC` process/thread ceiling (`>= 1`).
+    pub max_processes: u64,
+}
 
-/// The private root directory created for one spawn, removed on every
-/// teardown path (startup failure, worker close, and `Drop`).
+impl LinuxLaunchConfig {
+    /// Validate `policy` and explicit resource caps, returning a launch config.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::InvalidPolicy`] if `policy` fails validation or
+    /// either resource cap is zero.
+    pub fn from_policy(
+        policy: &SandboxPolicy,
+        max_memory_bytes: u64,
+        max_processes: u64,
+    ) -> Result<Self> {
+        policy.validate()?;
+        if max_memory_bytes == 0 {
+            return Err(SandboxError::invalid_policy("rlimit-as-zero"));
+        }
+        if max_processes == 0 {
+            return Err(SandboxError::invalid_policy("rlimit-nproc-zero"));
+        }
+        let allow_network = policy.allow_network();
+        if allow_network {
+            return Err(SandboxError::invalid_policy("network-access-forbidden"));
+        }
+        Ok(Self {
+            executable: PathBuf::from(policy.executable()),
+            isolation: policy.isolation(),
+            backend: policy.backend(),
+            max_frame_bytes: policy.max_frame_bytes(),
+            max_scratch_bytes: policy.max_scratch_bytes(),
+            max_memory_bytes,
+            max_processes,
+        })
+    }
+}
+
+impl fmt::Debug for LinuxLaunchConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinuxLaunchConfig")
+            .field("executable", &"<redacted>")
+            .field("isolation", &self.isolation)
+            .field("backend", &self.backend)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("max_scratch_bytes", &self.max_scratch_bytes)
+            .field("max_memory_bytes", &self.max_memory_bytes)
+            .field("max_processes", &self.max_processes)
+            .finish()
+    }
+}
+
+/// Private root directory on the host used as the mount-point anchor for one
+/// confined spawn. Removed on every teardown path (startup failure, `close`,
+/// and panic-safe `Drop`).
 pub(crate) struct PrivateRoot {
     path: PathBuf,
     removed: bool,
 }
 
 impl PrivateRoot {
-    /// Create the private root with a 0700 mode.
-    ///
-    /// [`unique_root_path`] creates the directory atomically (mode 0700),
-    /// so no separate create/chmod step (and no TOCTOU window) is needed.
-    fn acquire() -> Result<Self> {
-        let path = unique_root_path()?;
-        Ok(Self {
-            path,
-            removed: false,
-        })
+    /// Atomically create a unique mode-`0700` directory under the system temp
+    /// directory (zero TOCTOU between probe and creation).
+    pub(crate) fn acquire() -> Result<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64u32 {
+            let seq = ROOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("veil-sandbox-root-{pid}-{seq}"));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path: candidate,
+                        removed: false,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(SandboxError::NativeBackendUnavailable),
+            }
+        }
+        Err(SandboxError::NativeBackendUnavailable)
     }
 
-    /// The root path.
+    /// Path to the private root anchor directory.
     #[must_use]
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Remove the private root once (idempotent).
-    pub fn remove(&mut self) -> Result<()> {
+    /// Remove the private root directory once (idempotent).
+    pub(crate) fn remove(&mut self) -> Result<()> {
         if self.removed {
             return Ok(());
         }
         self.removed = true;
-        std::fs::remove_dir_all(&self.path)?;
-        Ok(())
+        match std::fs::remove_dir_all(&self.path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 }
 
 impl Drop for PrivateRoot {
     fn drop(&mut self) {
-        // Best-effort: teardown must never panic.
         let _ = self.remove();
     }
 }
-
-/// Build a unique private-root path under the system temp directory.
-///
-/// Uniqueness is decided by the FILESYSTEM, not by a pre-check: the
-/// directory is created atomically with mode 0700 and the loop retries on
-/// `AlreadyExists`, so two concurrent spawns can never clobber each
-/// other's private root (no TOCTOU window between a probe and a create).
-fn unique_root_path() -> Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-
-    let base = std::env::temp_dir();
-    let pid = std::process::id();
-    for _ in 0..64u32 {
-        let seq = ROOT_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = base.join(format!("veil-sandbox-root-{pid}-{seq}"));
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        match builder.create(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err(SandboxError::NativeBackendUnavailable),
-        }
-    }
-    Err(SandboxError::NativeBackendUnavailable)
-}
-
-fn set_mode_0700(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// C string helpers (safe: std::ffi only)
-// ---------------------------------------------------------------------------
 
 fn cstr_path(path: &Path) -> Result<CString> {
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| SandboxError::invalid_component("path-contains-nul"))
 }
 
-// ---------------------------------------------------------------------------
-// Child-side confinement (runs in the freshly cloned process)
-// ---------------------------------------------------------------------------
-
-/// Flags the child unshares after establishing its user namespace.
-const CHILD_UNSHARE_FLAGS: i32 =
-    (CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWNS) as i32;
-
-/// Run the child-side confinement sequence and `execve` the target.
-///
-/// This function runs in the cloned child process. It never returns on
-/// success; on failure it returns a typed [`SandboxError`] and the child
-/// entry point exits with [`CHILD_STARTUP_FAILURE_STATUS`].
-fn run_child_confinement(executable: &str, max_scratch_bytes: u64, root: &Path) -> Result<()> {
-    // 1. Map our own uid/gid inside the new user namespace.
-    write_uid_gid_maps()?;
-
-    // 2. Enter the remaining namespaces.
-    ffi::unshare(CHILD_UNSHARE_FLAGS)?;
-
-    // 3. Make every existing mount private so our mounts never propagate
-    //    back into the host mount namespace.
-    let slash = cstr_path(Path::new("/"))?;
-    ffi::mount(
-        None::<&std::ffi::CStr>,
-        &slash,
-        None::<&std::ffi::CStr>,
-        MS_PRIVATE | MS_REC,
-        None::<&std::ffi::CStr>,
-    )?;
-
-    // 4. Private root with a RAM-backed, size-bounded /tmp.
-    let root_c = cstr_path(root)?;
-    let tmp_dir = root.join("tmp");
-    std::fs::create_dir(&tmp_dir)?;
-    let tmp_dir_c = cstr_path(&tmp_dir)?;
-    let tmpfs_type =
-        CString::new("tmpfs").map_err(|_| SandboxError::invalid_component("static-fstype"))?;
-    let size_opt = CString::new(format!("size={max_scratch_bytes},mode=0700,nr_inodes=4096"))
-        .map_err(|_| SandboxError::invalid_component("static-mount-data"))?;
-    ffi::mount(
-        Some(tmpfs_type.as_c_str()),
-        &tmp_dir_c,
-        Some(tmpfs_type.as_c_str()),
-        0,
-        Some(size_opt.as_c_str()),
-    )?;
-    verify_ram_backed(&tmp_dir_c)?;
-
-    // 5. Read-only bind mounts of the runtime library paths.
-    bind_read_only(root, Path::new("/usr"))?;
-    bind_read_only(root, Path::new("/lib"))?;
-    bind_read_only(root, Path::new("/lib64"))?;
-
-    // 5b. A fresh proc instance for the worker's private root: without it
-    //     the confined process cannot resolve users (/etc/passwd lookups
-    //     via NSS), cannot read /proc/net/* (network-isolation tests), and
-    //     cannot introspect its own pid namespace. Paths intentionally
-    //     ABSENT inside the private root: /home, /root (the invoking
-    //     user's home/Documents), /etc (host configuration and any vault
-    //     key material), and every host mount outside the root.
-    let proc_dir = root.join("proc");
-    std::fs::create_dir(&proc_dir)?;
-    let proc_dir_c = cstr_path(&proc_dir)?;
-    let proc_type =
-        CString::new("proc").map_err(|_| SandboxError::invalid_component("static-fstype"))?;
-    ffi::mount(
-        Some(proc_type.as_c_str()),
-        &proc_dir_c,
-        Some(proc_type.as_c_str()),
-        0,
-        None::<&std::ffi::CStr>,
-    )?;
-
-    // 6. pivot_root into the private root.
-    let put_old = root.join(".old_root");
-    std::fs::create_dir(&put_old)?;
-    let put_old_c = cstr_path(&put_old)?;
-    ffi::pivot_root(&root_c, &put_old_c)?;
-
-    // 7. Detach the old root entirely (fail closed if it cannot be gone).
-    let old_root = cstr_path(Path::new("/.old_root"))?;
-    ffi::umount2(&old_root, MNT_DETACH)?;
-    let _ = std::fs::remove_dir_all("/.old_root");
-
-    // 8. Apply resource limits and no-new-privs.
-    apply_rlimits(max_scratch_bytes)?;
-    ffi::prctl2(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?;
-
-    // 8b. Install the seccomp-bpf filter: after PR_SET_NO_NEW_PRIVS and
-    //     before execve, per docs/05 §1. Fail-closed: if the kernel
-    //     refuses the filter the child never execs the target.
-    crate::linux::install_seccomp_filter()?;
-
-    // 9. Exec the policy executable with a NULL environment.
-    let exe = CString::new(executable.as_bytes())
-        .map_err(|_| SandboxError::invalid_component("executable-contains-nul"))?;
-    let argv0 = exe.clone();
-    let argv: &[*const std::os::raw::c_char] = &[argv0.as_ptr(), std::ptr::null()];
-    let envp: &[*const std::os::raw::c_char] = &[std::ptr::null()];
-    ffi::execve(&exe, argv, envp)?;
-    // execve only returns on failure, which ffi::execve surfaces as Err.
-    Err(SandboxError::NativeBackendUnavailable)
+fn is_under_runtime_tree(path: &Path) -> bool {
+    RUNTIME_ENTRIES
+        .iter()
+        .any(|prefix| path.starts_with(Path::new(prefix)))
 }
 
-/// Write the child's own uid/gid mappings so the unprivileged user
-/// namespace is usable from inside.
-fn write_uid_gid_maps() -> Result<()> {
-    // `libc::getuid`/`getgid` are `extern "C"` declarations in the libc
-    // crate, reached through the crate's confined unsafe seam.
-    let uid = ffi::getuid_raw();
-    let gid = ffi::getgid_raw();
-    let map = format!("0 {uid} 1\n");
-    write_proc_map("/proc/self/uid_map", &map)?;
-    let map = format!("0 {gid} 1\n");
-    write_proc_map("/proc/self/gid_map", &map)
-}
+/// Build the pre-allocated [`ChildSpawnPlan`] in safe Rust before `fork()`.
+fn build_spawn_plan(config: &LinuxLaunchConfig, root: &Path) -> Result<ChildSpawnPlan> {
+    let uid = ffi::current_uid();
+    let gid = ffi::current_gid();
+    let uid_map = format!("0 {uid} 1\n").into_bytes();
+    let gid_map = format!("0 {gid} 1\n").into_bytes();
 
-fn write_proc_map(path: &str, contents: &str) -> Result<()> {
-    // The child writes its own mappings before unsharing the remaining
-    // namespaces; the kernel validates the write atomically.
-    std::fs::write(path, contents.as_bytes())?;
-    Ok(())
-}
+    let tmpfs_opts = CString::new(format!(
+        "size={},mode=0700,nr_inodes=4096",
+        config.max_scratch_bytes
+    ))
+    .map_err(|_| SandboxError::invalid_component("tmpfs-mount-opts"))?;
 
-/// Verify the mounted scratch filesystem is RAM-backed via `statfs`.
-fn verify_ram_backed(path: &CString) -> Result<()> {
-    let stats = ffi::statfs(path.as_c_str())?;
-    if stats.f_type == TMPFS_MAGIC || stats.f_type == RAMFS_MAGIC {
-        return Ok(());
-    }
-    Err(SandboxError::NativeBackendUnavailable)
-}
+    let mut mount_entries = Vec::new();
 
-/// Bind-mount `source` read-only at the mirrored path inside the private
-/// root. Missing optional runtime paths (e.g. `/lib64`) are skipped.
-///
-/// The in-root target is computed by EXPLICITLY stripping the leading `/`
-/// from the absolute source path (never relying on `Path::join`'s
-/// absolute-argument quirk), so the mapping is correct for every source.
-fn bind_read_only(root: &Path, source: &Path) -> Result<()> {
-    if !source.exists() {
-        return Ok(());
-    }
-    let relative = source.strip_prefix("/").unwrap_or(source).to_path_buf();
-    let target = root.join(relative);
-    std::fs::create_dir_all(&target)?;
-    let source_c = cstr_path(source)?;
-    let target_c = cstr_path(&target)?;
-    ffi::mount(
-        Some(source_c.as_c_str()),
-        &target_c,
-        None::<&std::ffi::CStr>,
-        MS_BIND,
-        None::<&std::ffi::CStr>,
-    )?;
-    let ro = MS_BIND | MS_RDONLY | MS_REMOUNT;
-    ffi::mount(
-        Some(source_c.as_c_str()),
-        &target_c,
-        None::<&std::ffi::CStr>,
-        ro,
-        None::<&std::ffi::CStr>,
-    )
-}
-
-/// Apply `RLIMIT_AS` and `RLIMIT_NPROC` to the child.
-fn apply_rlimits(max_scratch_bytes: u64) -> Result<()> {
-    let as_limit = address_space_limit(max_scratch_bytes);
-    ffi::setrlimit(
-        RLIMIT_AS,
-        &ffi::Rlimit {
-            rlim_cur: as_limit,
-            rlim_max: as_limit,
-        },
-    )?;
-    ffi::setrlimit(
-        RLIMIT_NPROC,
-        &ffi::Rlimit {
-            rlim_cur: NPROC_LIMIT,
-            rlim_max: NPROC_LIMIT,
-        },
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Parent-side orchestration
-// ---------------------------------------------------------------------------
-
-/// Flags for the initial clone: a fresh user namespace plus a private mount
-/// namespace so the child can pivot_root without touching the host.
-const PARENT_CLONE_FLAGS: u64 = CLONE_NEWUSER | CLONE_NEWNS;
-
-/// Spawn the confined child and wait for its startup handshake.
-///
-/// On any failure the child is killed + reaped and the private root is
-/// removed before the typed error is returned.
-pub(crate) fn spawn_confined_child(
-    executable: &str,
-    max_scratch_bytes: u64,
-) -> Result<(u32, PrivateRoot)> {
-    let mut root = PrivateRoot::acquire()?;
-    match clone_child(executable, max_scratch_bytes, root.path()) {
-        Ok(pid) => Ok((pid, root)),
-        Err(err) => {
-            let _ = root.remove();
-            Err(err)
+    // 1. Read-only runtime directories (preserving merged-/usr symlinks).
+    for raw_entry in RUNTIME_ENTRIES {
+        let host_path = Path::new(raw_entry);
+        let Ok(meta) = std::fs::symlink_metadata(host_path) else {
+            continue;
+        };
+        let rel = host_path.strip_prefix("/").unwrap_or(host_path);
+        let dst = root.join(rel);
+        if meta.file_type().is_symlink() {
+            if let Ok(link_target) = std::fs::read_link(host_path) {
+                mount_entries.push(RootMountEntry::Symlink {
+                    target: cstr_path(&link_target)?,
+                    link_path: cstr_path(&dst)?,
+                });
+            }
+        } else if meta.file_type().is_dir() {
+            mount_entries.push(RootMountEntry::ReadOnlyDir {
+                src: cstr_path(host_path)?,
+                dst: cstr_path(&dst)?,
+            });
         }
     }
-}
 
-/// Perform the clone and wait for the child's startup status byte.
-fn clone_child(executable: &str, max_scratch_bytes: u64, root: &Path) -> Result<u32> {
-    let executable = executable.to_owned();
-    let root = root.to_path_buf();
-    let (parent_fd, child_fd) = pipe_cloexec()?;
-    let parent_file = adopt_fd(parent_fd)?;
-    let mut child_file = adopt_fd(child_fd)?;
+    // 2. Minimal device nodes under `<root>/dev` (zero host device exposure).
+    for (dev_path, read_only) in [
+        ("/dev/null", false),
+        ("/dev/zero", true),
+        ("/dev/urandom", true),
+    ] {
+        let host_dev = Path::new(dev_path);
+        if host_dev.exists() {
+            let rel = host_dev.strip_prefix("/").unwrap_or(host_dev);
+            mount_entries.push(RootMountEntry::BindFile {
+                src: cstr_path(host_dev)?,
+                dst: cstr_path(&root.join(rel))?,
+                read_only,
+                no_exec: true,
+            });
+        }
+    }
 
-    let mut stack = vec![0u8; CHILD_STACK_BYTES as usize];
-    let stack_top = stack_top_ptr(stack.as_mut_ptr(), stack.len());
-
-    let args = ffi::CloneArgs {
-        flags: PARENT_CLONE_FLAGS,
-        stack: stack_top,
-        stack_size: CHILD_STACK_BYTES,
-        exit_signal: SIGCHLD,
-        ..ffi::CloneArgs::default()
+    // 3. Executable path inside the pivoted root:
+    //    - If the executable lives inside the read-only runtime tree
+    //      (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`), execute it in place.
+    //    - Otherwise (e.g. an app-bundled worker binary or test helper),
+    //      single-file bind-mount ONLY that file read-only at
+    //      `/__veil_worker` so zero parent directories (home, vault, host
+    //      `/tmp`) are ever mounted into the sandbox.
+    let exec_path_in_root = if is_under_runtime_tree(&config.executable) {
+        cstr_path(&config.executable)?
+    } else if config.executable.is_file() {
+        let dst_rel = EXTERNAL_WORKER_PATH_IN_ROOT
+            .strip_prefix('/')
+            .unwrap_or(EXTERNAL_WORKER_PATH_IN_ROOT);
+        mount_entries.push(RootMountEntry::BindFile {
+            src: cstr_path(&config.executable)?,
+            dst: cstr_path(&root.join(dst_rel))?,
+            read_only: true,
+            no_exec: false,
+        });
+        CString::new(EXTERNAL_WORKER_PATH_IN_ROOT)
+            .map_err(|_| SandboxError::invalid_component("static-worker-path"))?
+    } else {
+        // Nonexistent path: pass through so `execve` surfaces ENOENT cleanly
+        // after confinement setup (matching OsPipeSandboxExecutor).
+        cstr_path(&config.executable)?
     };
 
-    // The child context travels across the clone boundary through a
-    // process-global mutex (no raw boxed pointer is ever formed).
-    set_child_context(ChildContext {
-        executable,
-        max_scratch_bytes,
-        root,
-        child_fd,
-        stack_keepalive: stack,
-    });
+    let argv0 = exec_path_in_root.clone();
 
-    // `ffi::clone3` invokes the clone syscall with a valid stack pointer;
-    // the child entry function reads the shared context from the mutex.
-    let pid = match ffi::clone3(&args) {
-        Ok(pid) => pid as u32,
-        Err(err) => {
-            // The clone failed, so the child never started; the shared
-            // context (if any) is reclaimed exactly once here.
-            take_child_context();
+    Ok(ChildSpawnPlan {
+        root_dir: cstr_path(root)?,
+        tmp_dir: cstr_path(&root.join("tmp"))?,
+        proc_dir: cstr_path(&root.join("proc"))?,
+        dev_dir: cstr_path(&root.join("dev"))?,
+        put_old_dir: cstr_path(&root.join(".old_root"))?,
+        tmpfs_opts,
+        uid_map,
+        gid_map,
+        mount_entries,
+        exec_path_in_root,
+        argv0,
+        rlimit_as_bytes: config.max_memory_bytes,
+        rlimit_nproc: config.max_processes,
+        seccomp_filter: seccomp::build_filter_program(),
+    })
+}
+
+/// Native Linux sandbox executor backed by kernel namespaces
+/// (`CLONE_NEWUSER`, `CLONE_NEWNET`, `CLONE_NEWPID`, `CLONE_NEWIPC`,
+/// `CLONE_NEWUTS`, `CLONE_NEWNS`), `pivot_root`, read-only runtime mounts,
+/// `statfs`-verified RAM-backed `tmpfs` `/tmp`, `RLIMIT_AS`/`RLIMIT_NPROC`,
+/// `PR_SET_NO_NEW_PRIVS`, and `seccomp-bpf` syscall filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinuxNamespaceSandboxExecutor {
+    memory_limit_bytes: u64,
+    max_processes: u64,
+}
+
+impl Default for LinuxNamespaceSandboxExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxNamespaceSandboxExecutor {
+    /// Construct the executor with default `RLIMIT_AS`
+    /// ([`DEFAULT_WORKER_MEMORY_LIMIT_BYTES`]) and `RLIMIT_NPROC`
+    /// ([`DEFAULT_WORKER_NPROC_LIMIT`]) ceilings.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            memory_limit_bytes: DEFAULT_WORKER_MEMORY_LIMIT_BYTES,
+            max_processes: DEFAULT_WORKER_NPROC_LIMIT,
+        }
+    }
+
+    /// Construct the executor with explicit `RLIMIT_AS` and `RLIMIT_NPROC` caps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::InvalidPolicy`] when either limit is zero.
+    pub fn with_limits(memory_limit_bytes: u64, max_processes: u64) -> Result<Self> {
+        if memory_limit_bytes == 0 {
+            return Err(SandboxError::invalid_policy("rlimit-as-zero"));
+        }
+        if max_processes == 0 {
+            return Err(SandboxError::invalid_policy("rlimit-nproc-zero"));
+        }
+        Ok(Self {
+            memory_limit_bytes,
+            max_processes,
+        })
+    }
+
+    /// Configured `RLIMIT_AS` limit in bytes.
+    #[must_use]
+    pub const fn memory_limit_bytes(&self) -> u64 {
+        self.memory_limit_bytes
+    }
+
+    /// Configured `RLIMIT_NPROC` limit.
+    #[must_use]
+    pub const fn max_processes(&self) -> u64 {
+        self.max_processes
+    }
+}
+
+impl SandboxExecutor for LinuxNamespaceSandboxExecutor {
+    fn spawn(&self, policy: &SandboxPolicy) -> Result<Box<dyn SandboxWorker>> {
+        let config =
+            LinuxLaunchConfig::from_policy(policy, self.memory_limit_bytes, self.max_processes)?;
+        let mut root = PrivateRoot::acquire()?;
+        let plan = match build_spawn_plan(&config, root.path()) {
+            Ok(plan) => plan,
+            Err(err) => {
+                let _ = root.remove();
+                return Err(err);
+            }
+        };
+
+        let channel = match VmemChannel::new(config.max_frame_bytes) {
+            Ok(channel) => channel,
+            Err(err) => {
+                let _ = root.remove();
+                return Err(err);
+            }
+        };
+
+        let SpawnedConfinedProcess {
+            supervisor_pid,
+            worker_pid,
+            mut stdin,
+            stdout,
+        } = match ffi::spawn_confined_process(&plan) {
+            Ok(spawned) => spawned,
+            Err(err) => {
+                let _ = root.remove();
+                return Err(err);
+            }
+        };
+
+        // Bootstrap: transmit the 256-bit channel token over the anonymous
+        // stdin pipe (never via argv or environment variables).
+        if let Err(err) = channel.write_frame(&mut stdin, channel.token().as_bytes()) {
+            let _ = ffi::kill_process(worker_pid, libc::SIGKILL);
+            let _ = ffi::kill_process(supervisor_pid, libc::SIGKILL);
+            let _ = ffi::wait_process(supervisor_pid);
+            let _ = root.remove();
             return Err(err);
         }
-    };
 
-    // The child writes exactly one status byte (0 = exec succeeded,
-    // 111 = startup failure) and closes its copy.
-    let mut status = [0u8; 1];
-    let read_result = child_file.read_exact(&mut status);
-    drop(child_file);
-    if read_result.is_err() || status[0] != 0 {
-        // Startup failed: kill + reap the child, remove the root.
-        let _ = kill_pid(pid as i32);
-        let _ = wait_status(pid as i32);
-        return Err(SandboxError::NativeBackendUnavailable);
-    }
-    drop(parent_file);
-    Ok(pid)
-}
-
-/// Context handed to the cloned child entry point via [`CHILD_CONTEXT`].
-struct ChildContext {
-    executable: String,
-    max_scratch_bytes: u64,
-    root: PathBuf,
-    child_fd: RawFd,
-    /// The child stack allocation must outlive the clone call.
-    stack_keepalive: Vec<u8>,
-}
-
-/// Process-global handoff slot for the child context. The clone boundary
-/// never carries a raw pointer: the parent stores the boxed context here
-/// before `clone3`, and the child entry point takes it exactly once.
-static CHILD_CONTEXT: OnceLock<Mutex<Option<ChildContext>>> = OnceLock::new();
-
-fn child_context_slot() -> &'static Mutex<Option<ChildContext>> {
-    CHILD_CONTEXT.get_or_init(|| Mutex::new(None))
-}
-
-fn set_child_context(ctx: ChildContext) {
-    // The mutex guards the single handoff slot; poisoning cannot occur
-    // because the confined child never runs user Rust code that could
-    // panic while holding it.
-    if let Ok(mut slot) = child_context_slot().lock() {
-        *slot = Some(ctx);
+        Ok(Box::new(LinuxNamespaceWorker::new(
+            supervisor_pid,
+            worker_pid,
+            stdin,
+            stdout,
+            root,
+            channel,
+        )))
     }
 }
 
-fn take_child_context() -> Option<ChildContext> {
-    child_context_slot()
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
-}
-
-/// The child entry point (runs in the freshly cloned process).
-extern "C" fn child_entry(_ctx_ptr: *mut std::ffi::c_void) -> i32 {
-    // The context is reclaimed exactly once from the shared slot.
-    let Some(ctx) = take_child_context() else {
-        // The parent-side handoff failed; report a startup failure.
-        std::process::exit(CHILD_STARTUP_FAILURE_STATUS);
-    };
-    let result = run_child_confinement(&ctx.executable, ctx.max_scratch_bytes, &ctx.root);
-    let status: u8 = u8::try_from(if result.is_ok() {
-        0
-    } else {
-        CHILD_STARTUP_FAILURE_STATUS
-    })
-    .unwrap_or(CHILD_STARTUP_FAILURE_STATUS as u8);
-    // Best-effort handshake over the anonymous pipe; the parent treats any
-    // pipe failure as a startup failure too.
-    let _ = write_status_byte(ctx.child_fd, status);
-    // The child must never return into the parent's code path.
-    std::process::exit(i32::from(status))
-}
-
-fn write_status_byte(fd: RawFd, status: u8) -> Result<()> {
-    let mut file = adopt_fd(fd)?;
-    file.write_all(&[status])?;
-    file.flush()?;
-    // The fd is closed when `file` drops.
-    Ok(())
-}
-
-fn adopt_fd(fd: RawFd) -> Result<std::fs::File> {
-    // The fd is owned by this process and is transferred into an `OwnedFd`
-    // exactly once here, so it is closed exactly once.
-    let owned = adopt_raw_fd(fd);
-    Ok(std::fs::File::from(owned))
-}
-
-fn pipe_cloexec() -> Result<(RawFd, RawFd)> {
-    let mut fds = [0i32; 2];
-    // `ffi::pipe2_cloexec` confines the raw `libc::pipe2` call; it writes
-    // two valid fds into `fds` and validates the flags itself.
-    let rc = ffi::pipe2_cloexec(fds.as_mut_ptr());
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok((fds[0], fds[1]))
-}
-
-/// Terminate the confined child with `SIGKILL` (via the ffi boundary).
+/// Terminate a Linux process with `SIGKILL` via the confined FFI seam.
 pub(crate) fn kill_pid(pid: i32) -> Result<()> {
-    // `ffi::kill_raw` confines the raw `libc::kill` call; `pid` is a
-    // process id and SIGKILL a valid signal constant.
-    let rc = ffi::kill_raw(pid, SIGKILL);
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
+    ffi::kill_process(pid, libc::SIGKILL)
 }
 
-/// Reap the confined child and return its exit status (via the ffi boundary).
+/// Reap a direct child process via the confined FFI seam.
 pub(crate) fn wait_status(pid: i32) -> Option<i32> {
-    let mut status: i32 = 0;
-    // `ffi::waitpid_raw` confines the raw `libc::waitpid` call; it writes
-    // the exit status into the caller-provided integer and never retains
-    // the pointer.
-    let rc = ffi::waitpid_raw(pid, &mut status as *mut i32, 0);
-    if rc < 0 {
-        return None;
-    }
-    if status & 0x7F != 0 {
-        Some(status & 0x7F)
-    } else {
-        Some((status >> 8) & 0xFF)
-    }
+    ffi::wait_process(pid)
 }
 
-pub(crate) fn adopt_raw_fd(fd: RawFd) -> std::os::unix::io::OwnedFd {
-    // The fd is a valid, open file descriptor owned by this process and is
-    // not otherwise tracked, so ownership transfers into the `OwnedFd`
-    // exactly once here (closing it exactly once on drop). The raw-fd
-    // adoption itself is confined to [`super::ffi::adopt_fd_owned`].
-    ffi::adopt_fd_owned(fd)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Compute the top-of-stack pointer for the child's clone stack.
-///
-/// The returned pointer is `base.add(len)`, which is in-bounds for the
-/// allocation (`len` past the base is the one-past-end pointer, which is
-/// valid to form). The caller keeps the allocation alive for the duration
-/// of the clone call.
-fn stack_top_ptr(base: *mut u8, len: usize) -> u64 {
-    // Safe pointer arithmetic: `base.add(len)` forms the one-past-end
-    // pointer of the allocation, which is valid to form and cast to an
-    // integer. The allocation itself is kept alive by the caller for the
-    // duration of the clone call.
-    base.wrapping_add(len) as u64
+    #[test]
+    fn verify_ram_backed_magic_accepts_tmpfs_and_ramfs_and_rejects_disk_fs() {
+        assert!(verify_ram_backed_magic(TMPFS_MAGIC).is_ok());
+        assert!(verify_ram_backed_magic(RAMFS_MAGIC).is_ok());
+        // ext4 (0xEF53), xfs (0x58465342), overlayfs (0x794C7630), zero.
+        for non_ram in [0u64, 0xEF53, 0x5846_5342, 0x794C_7630] {
+            assert_eq!(
+                verify_ram_backed_magic(non_ram),
+                Err(SandboxError::NativeBackendUnavailable),
+                "non-RAM fs magic {non_ram:#x} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_config_validates_limits_and_redacts_executable() {
+        let policy = match SandboxPolicy::new(
+            "/secret/veil-lok-worker",
+            IsolationMode::Strict,
+            BackendKind::Native,
+            64 * 1024,
+            1024 * 1024,
+            false,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                #[allow(clippy::panic)]
+                {
+                    panic!("valid policy failed: {err}");
+                }
+            }
+        };
+        assert_eq!(
+            LinuxLaunchConfig::from_policy(&policy, 0, 64),
+            Err(SandboxError::InvalidPolicy("rlimit-as-zero"))
+        );
+        assert_eq!(
+            LinuxLaunchConfig::from_policy(&policy, 1024 * 1024, 0),
+            Err(SandboxError::InvalidPolicy("rlimit-nproc-zero"))
+        );
+        let cfg = match LinuxLaunchConfig::from_policy(&policy, 256 * 1024 * 1024, 32) {
+            Ok(c) => c,
+            Err(err) => {
+                #[allow(clippy::panic)]
+                {
+                    panic!("valid launch config failed: {err}");
+                }
+            }
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("<redacted>"), "debug: {rendered}");
+        assert!(
+            !rendered.contains("/secret/veil-lok-worker"),
+            "debug leaked executable path: {rendered}"
+        );
+    }
+
+    #[test]
+    fn executor_rejects_zero_limits() {
+        assert_eq!(
+            LinuxNamespaceSandboxExecutor::with_limits(0, 64),
+            Err(SandboxError::InvalidPolicy("rlimit-as-zero"))
+        );
+        assert_eq!(
+            LinuxNamespaceSandboxExecutor::with_limits(1024 * 1024, 0),
+            Err(SandboxError::InvalidPolicy("rlimit-nproc-zero"))
+        );
+        let exec = LinuxNamespaceSandboxExecutor::new();
+        assert_eq!(exec.memory_limit_bytes(), DEFAULT_WORKER_MEMORY_LIMIT_BYTES);
+        assert_eq!(exec.max_processes(), DEFAULT_WORKER_NPROC_LIMIT);
+    }
 }
