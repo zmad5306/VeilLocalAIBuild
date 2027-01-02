@@ -956,9 +956,15 @@ pub async fn resolve_authority_signer_pk(
         Err(error) => return Err(error),
     };
     let incoming = decode_authority_raw(raw)?;
+    if incoming.workspace_id != workspace_id {
+        return Err(verification_failed());
+    }
     let trusted_owner = match &current {
         Some(record) => {
             let current_statement = decode_authority_statement(record)?;
+            if current_statement.workspace_id != workspace_id {
+                return Err(verification_failed());
+            }
             Some(unique_owner_user_id(&current_statement)?)
         }
         None => Some(unique_owner_user_id(&incoming)?),
@@ -1033,10 +1039,12 @@ pub async fn resolve_rotator_signer_pk(
                 // Duplicate device ids inside a verified roster fail closed.
                 return Err(verification_failed());
             }
-            if device.status != DeviceStatus::Active {
-                continue;
-            }
             if verify_wkek_epoch_commitment(raw, &device.ed25519_dpk).is_ok() {
+                if device.status != DeviceStatus::Active {
+                    // Mirror veil_cli::pre_decrypt::rotator_epoch_dpk: a
+                    // revoked device matching the signature fails closed.
+                    return Err(verification_failed());
+                }
                 matches += 1;
                 resolved = Some(device.ed25519_dpk);
             }
@@ -1156,7 +1164,7 @@ async fn pinned_root_pk(identity: &dyn DynIdentityStore, user_id: &UserId) -> Re
     let root = identity
         .get_identity_root(user_id, roster.root_generation)
         .await
-        .map_err(|_| identity_not_found())?;
+        .map_err(|_| verification_failed())?;
     validate_root_pk(&root.root_pk)?;
     Ok(root.root_pk)
 }
