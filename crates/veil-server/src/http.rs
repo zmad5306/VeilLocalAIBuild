@@ -34,7 +34,7 @@ use veil_core::{ResourceId, UserId, WorkspaceId};
 
 use crate::config::ServerConfig;
 use crate::error::{ErrorCode, ServerError};
-use crate::store::{DynIdentityStore, KeyVaultStore};
+use crate::store::{DynAccountIdentityStore, DynIdentityStore, KeyVaultStore};
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
     OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WrappedKeyEnvelope,
@@ -441,7 +441,10 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
 #[derive(Clone)]
 pub struct AppState {
     store: Arc<dyn DynKeyVaultStore>,
+    /// User-scoped TOFU identity root-key / roster authority (story #91).
     identity_store: Arc<dyn DynIdentityStore>,
+    /// Account-scoped binding mirror for the account/session flow (story #94).
+    account_identity_store: Arc<dyn DynAccountIdentityStore>,
     /// SHA-256 digest of the expected bearer token (fixed width — token
     /// comparison never leaks length or plaintext).
     token_digest: Arc<zeroize::Zeroizing<[u8; 32]>>,
@@ -482,7 +485,12 @@ impl AppState {
         store: Arc<dyn DynKeyVaultStore>,
         config: &ServerConfig,
     ) -> Result<Self, ServerError> {
-        Self::with_identity_store(store, Arc::new(crate::InMemoryIdentityStore::new()), config)
+        Self::with_identity_store(
+            store,
+            Arc::new(crate::InMemoryIdentityStore::new()),
+            Arc::new(crate::InMemoryAccountIdentityStore::new()),
+            config,
+        )
     }
 
     /// Construct the shared state with an explicit identity store, re-validating
@@ -496,6 +504,7 @@ impl AppState {
     pub fn with_identity_store(
         store: Arc<dyn DynKeyVaultStore>,
         identity_store: Arc<dyn DynIdentityStore>,
+        account_identity_store: Arc<dyn DynAccountIdentityStore>,
         config: &ServerConfig,
     ) -> Result<Self, ServerError> {
         // Re-validate at the state seam so programmatic ServerConfig
@@ -507,6 +516,7 @@ impl AppState {
         Ok(Self {
             store,
             identity_store,
+            account_identity_store,
             token_digest: Arc::new(token_digest),
             authority_signer_pk: Arc::new(authority_signer_pk),
         })
@@ -518,10 +528,16 @@ impl AppState {
         Arc::clone(&self.store)
     }
 
-    /// The object-safe identity store.
+    /// The object-safe user-scoped identity store (root keys + rosters).
     #[must_use]
     pub fn identity_store(&self) -> Arc<dyn DynIdentityStore> {
         Arc::clone(&self.identity_store)
+    }
+
+    /// The object-safe account-scoped identity store (accounts/devices).
+    #[must_use]
+    pub fn account_identity_store(&self) -> Arc<dyn DynAccountIdentityStore> {
+        Arc::clone(&self.account_identity_store)
     }
 
     fn token_digest(&self) -> &[u8; 32] {

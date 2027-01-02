@@ -4,7 +4,7 @@
 //! (`docs/architecture/03-server-api-and-storage-design.md` §1): the
 //! SQLSTATE-safe typed error surface, the KeyVault domain types, the shared
 //! canonical-statement verification helper, and the embedded contiguous SQLx
-//! schema migration `migrations/0001_key_vault_schema.sql`.
+//! schema migrations `migrations/0001..0005_*.sql`.
 //!
 //! This crate forbids `unsafe` entirely (`#![forbid(unsafe_code)]`) and
 //! inherits the workspace lint policy denying `unwrap_used`, `expect_used`,
@@ -25,11 +25,26 @@ pub use config::ServerConfig;
 pub use error::{ErrorCode, Result, ServerError};
 pub use http::{build_router, mounted_routes, AppState, DynKeyVaultStore};
 
-pub use memory::{InMemoryIdentityStore, InMemoryKeyVaultStore};
-pub use postgres::{PostgresIdentityStore, PostgresKeyVaultStore};
-pub use store::{IdentityStore, KeyVaultStore};
+pub use memory::{
+    in_memory_identity_session_pair, InMemoryAccountIdentityStore, InMemoryIdentityStore,
+    InMemoryKeyVaultStore, InMemorySessionStore,
+};
+// Note: main (#91) ships the user-scoped `IdentityStore` trait; the
+// account/session flow of story #94 uses the renamed `AccountIdentityStore`
+// (exported above) to avoid the name collision after the merge.
+pub use postgres::{
+    PostgresAccountIdentityStore, PostgresIdentityStore, PostgresKeyVaultStore,
+    PostgresSessionStore,
+};
+pub use store::{
+    AccountId, AccountIdentityStore, AccountRegistration, DevicePublicKeyRecord, DeviceStatus,
+    DynAccountIdentityStore, DynIdentityStore, DynSessionStore, IdentityAccount,
+    IdentitySessionState, IdentityStore, KeyVaultStore, PublicKey32, RosterSubmission,
+    SessionCreation, SessionId, SessionRecord, SessionStore,
+};
 pub use types::{
-    AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    CommitmentRevision, DeviceRosterRecord, IdentityRootKey, OpaqueResource, WkekEpoch,
-    WkekEpochCommitmentRecord, WkekEpochStatus, WrappedKeyEnvelope,
+    AccountHandle, AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
+    CommitmentRevision, DeviceRosterRecord, IdentityRootKey, OpaqueResource, PasswordHash,
+    RotationPolicy, SessionTokenHash, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation,
+    WkekEpochStatus, WrappedKeyEnvelope,
 };
