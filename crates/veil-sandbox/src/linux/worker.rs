@@ -9,11 +9,9 @@
 //! manager's submit/read seams are unchanged.
 //!
 //! The Linux namespace backend's spawn orchestration is wired into the
-//! executor seam in a later story of Issue #84; until then the module is
-//! compiled but not yet called from the public executor path, so the
-//! workspace-wide `dead_code` deny policy is relaxed at module scope.
-#![allow(dead_code)]
-#![allow(clippy::duplicated_attributes)]
+//! public executor seam via [`LinuxNamespaceSandboxExecutor`] (below), so
+//! every item in this module is reachable from the crate's public API and
+//! the workspace-wide `dead_code` deny policy enforces reachability.
 
 use crate::error::{Result, SandboxError};
 use crate::executor::SandboxWorker;

@@ -107,10 +107,11 @@ pub(crate) struct PrivateRoot {
 
 impl PrivateRoot {
     /// Create the private root with a 0700 mode.
+    ///
+    /// [`unique_root_path`] creates the directory atomically (mode 0700),
+    /// so no separate create/chmod step (and no TOCTOU window) is needed.
     fn acquire() -> Result<Self> {
         let path = unique_root_path()?;
-        std::fs::create_dir(&path)?;
-        set_mode_0700(&path)?;
         Ok(Self {
             path,
             removed: false,
@@ -142,14 +143,25 @@ impl Drop for PrivateRoot {
 }
 
 /// Build a unique private-root path under the system temp directory.
+///
+/// Uniqueness is decided by the FILESYSTEM, not by a pre-check: the
+/// directory is created atomically with mode 0700 and the loop retries on
+/// `AlreadyExists`, so two concurrent spawns can never clobber each
+/// other's private root (no TOCTOU window between a probe and a create).
 fn unique_root_path() -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+
     let base = std::env::temp_dir();
     let pid = std::process::id();
     for _ in 0..64u32 {
         let seq = ROOT_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = base.join(format!("veil-sandbox-root-{pid}-{seq}"));
-        if !candidate.exists() {
-            return Ok(candidate);
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(SandboxError::NativeBackendUnavailable),
         }
     }
     Err(SandboxError::NativeBackendUnavailable)
@@ -224,6 +236,26 @@ fn run_child_confinement(executable: &str, max_scratch_bytes: u64, root: &Path) 
     bind_read_only(root, Path::new("/lib"))?;
     bind_read_only(root, Path::new("/lib64"))?;
 
+    // 5b. A fresh proc instance for the worker's private root: without it
+    //     the confined process cannot resolve users (/etc/passwd lookups
+    //     via NSS), cannot read /proc/net/* (network-isolation tests), and
+    //     cannot introspect its own pid namespace. Paths intentionally
+    //     ABSENT inside the private root: /home, /root (the invoking
+    //     user's home/Documents), /etc (host configuration and any vault
+    //     key material), and every host mount outside the root.
+    let proc_dir = root.join("proc");
+    std::fs::create_dir(&proc_dir)?;
+    let proc_dir_c = cstr_path(&proc_dir)?;
+    let proc_type =
+        CString::new("proc").map_err(|_| SandboxError::invalid_component("static-fstype"))?;
+    ffi::mount(
+        Some(proc_type.as_c_str()),
+        &proc_dir_c,
+        Some(proc_type.as_c_str()),
+        0,
+        None::<&std::ffi::CStr>,
+    )?;
+
     // 6. pivot_root into the private root.
     let put_old = root.join(".old_root");
     std::fs::create_dir(&put_old)?;
@@ -286,11 +318,16 @@ fn verify_ram_backed(path: &CString) -> Result<()> {
 
 /// Bind-mount `source` read-only at the mirrored path inside the private
 /// root. Missing optional runtime paths (e.g. `/lib64`) are skipped.
+///
+/// The in-root target is computed by EXPLICITLY stripping the leading `/`
+/// from the absolute source path (never relying on `Path::join`'s
+/// absolute-argument quirk), so the mapping is correct for every source.
 fn bind_read_only(root: &Path, source: &Path) -> Result<()> {
     if !source.exists() {
         return Ok(());
     }
-    let target = root.join(source);
+    let relative = source.strip_prefix("/").unwrap_or(source).to_path_buf();
+    let target = root.join(relative);
     std::fs::create_dir_all(&target)?;
     let source_c = cstr_path(source)?;
     let target_c = cstr_path(&target)?;
