@@ -496,6 +496,27 @@ fn raw_expected_revision_json(expected_revision: u64, statement_hex: &str) -> St
     )
 }
 
+/// Pin an identity root key TOFU-immutable over HTTP so strictly-signed
+/// statements from that signer verify against the pinned root.
+async fn pin_identity_root_http(
+    router: Router,
+    user_id: &str,
+    root_generation: u64,
+    root_pk: &[u8; 32],
+) -> TestResult {
+    let uri = "/v1/identity/root";
+    let body = format!(
+        r#"{{"user_id":"{user_id}","root_generation":{root_generation},"root_pk_hex":"{}"}}"#,
+        hex_encode(root_pk)
+    );
+    let req = authed_req("POST", uri, Body::from(body))?;
+    let (status, _body) = send(router, req).await?;
+    check(
+        status == StatusCode::OK || status == StatusCode::CREATED,
+        format!("pin identity root for {user_id}, got {status}"),
+    )
+}
+
 fn test_config() -> ServerConfig {
     ServerConfig {
         database_url: None,
