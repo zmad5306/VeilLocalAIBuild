@@ -35,13 +35,13 @@ use crate::store::{
     check_authority_transition, check_blob_commitment, check_roster_monotonic,
     check_roster_transition, conflict, dpop_nonce_expiry_seconds, epoch_is_stale,
     gate_workspace_epoch, invalid_input, not_found, now_epoch_seconds, unauthorized,
-    validate_device_key, validate_dpop_clock_skew, validate_root_pk, validate_roster_binding,
-    validate_session_creation, validate_step_up_ttl, verification_failed,
-    verify_authority_statement_input, verify_blob_freshness_input, verify_device_roster_input,
-    verify_roster_submission, AccountId, AccountIdentityStore, AccountRegistration,
-    DevicePublicKeyRecord, DeviceStatus, DpopNonceStore, IdentityAccount, IdentityStore,
-    KeyVaultStore, PublicKey32, RosterSubmission, SessionCreation, SessionId, SessionRecord,
-    SessionStore, StepUpTokenRecord, TotpEnrollment, TotpStepAdvance, TotpStore,
+    validate_device_key, validate_root_pk, validate_roster_binding, validate_session_creation,
+    validate_step_up_ttl, verification_failed, verify_authority_statement_input,
+    verify_blob_freshness_input, verify_device_roster_input, verify_roster_submission, AccountId,
+    AccountIdentityStore, AccountRegistration, DevicePublicKeyRecord, DeviceStatus, DpopNonceStore,
+    IdentityAccount, IdentityStore, KeyVaultStore, PublicKey32, RosterSubmission, SessionCreation,
+    SessionId, SessionRecord, SessionStore, StepUpTokenRecord, TotpEnrollment, TotpStepAdvance,
+    TotpStore,
 };
 use crate::types::{
     AccountHandle, AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
@@ -49,7 +49,9 @@ use crate::types::{
     SessionTokenHash, StepUpTokenHash, TotpSeed, WkekEpoch, WkekEpochCommitmentRecord,
     WkekEpochRotation, WkekEpochStatus, WrappedKeyEnvelope,
 };
-use crate::verify::{verify_totp_code, verify_wkek_epoch_commitment};
+use crate::verify::{
+    verify_totp_code, verify_totp_code_matched_step, verify_wkek_epoch_commitment,
+};
 
 /// Dedicated non-zero advisory-lock domain seed for workspace authority
 /// governance serialization (`pg_advisory_xact_lock(hashtextextended(workspace_id, seed))`).
@@ -1921,7 +1923,10 @@ impl TotpStore for PostgresTotpStore {
         // the PASSED seed BEFORE acquiring any lock — identical pre-verification
         // ordering to the InMemory backend.
         verify_totp_code(seed.as_bytes(), code, time_seconds)?;
-        let accepted_step = time_seconds / crate::types::TOTP_PERIOD_SECONDS;
+        // Persist the MATCHED RFC 6238 counter step as the replay floor, not the
+        // wall-clock step: a +1 drift-window code accepted at t=59 carries
+        // counter 2, and recording 1 would allow replay at t=60.
+        let accepted_step = verify_totp_code_matched_step(seed.as_bytes(), code, time_seconds)?;
         let accepted_step_i64 = i64_try(accepted_step)?;
 
         // SINGLE atomic guarded UPDATE: the replay floor comparison and the
@@ -2001,12 +2006,15 @@ impl TotpStore for PostgresTotpStore {
         if locked.is_none() {
             return Err(unauthorized());
         }
-        // Expired tokens never occupy an active slot: prune first so expiry
-        // always frees per-user capacity.
+        // Expired tokens never occupy an active slot: prune this account's
+        // expired tokens first so expiry always frees per-user capacity. Global
+        // cleanup of other accounts' expired rows is left to
+        // `prune_expired_step_up_tokens`.
         sqlx::query(
             "DELETE FROM totp_step_up_tokens \
-             WHERE expires_at <= to_timestamp(($1::bigint)::double precision)",
+             WHERE account_id = $1 AND expires_at <= to_timestamp(($2::bigint)::double precision)",
         )
+        .bind(i64_try(account_id.get())?)
         .bind(i64_try(now)?)
         .execute(&mut *tx)
         .await
@@ -2144,9 +2152,9 @@ impl PostgresDpopNonceStore {
 
 impl DpopNonceStore for PostgresDpopNonceStore {
     async fn record_nonce(&self, device_id: &DeviceId, nonce: &str, now: u64) -> Result<()> {
-        // The shared ±60s clock-skew boundary is enforced identically on both
-        // backends at the store contract level (03 §2.4).
-        validate_dpop_clock_skew(now, now)?;
+        // Shared nonce shape gate runs BEFORE any SQL statement (parity with
+        // the InMemory backend).
+        crate::store::validate_dpop_nonce(nonce)?;
         let expires_at = dpop_nonce_expiry_seconds(now);
         // Atomic replay guard on PRIMARY KEY (device_id, nonce): a
         // still-retained (non-expired) row for the same key makes the guarded
@@ -2176,6 +2184,9 @@ impl DpopNonceStore for PostgresDpopNonceStore {
     }
 
     async fn has_nonce(&self, device_id: &DeviceId, nonce: &str, now: u64) -> Result<bool> {
+        // Shared nonce shape gate runs BEFORE any SQL statement (parity with
+        // the InMemory backend).
+        crate::store::validate_dpop_nonce(nonce)?;
         // `SELECT 1` is typed INT4 by PostgreSQL; decode it as `(i32,)` so the
         // sqlx column decode matches the wire type exactly (decoding it as
         // `(i64,)` raises a ColumnDecode error mapped to INTERNAL).

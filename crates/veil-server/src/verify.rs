@@ -213,23 +213,48 @@ pub fn compute_totp_code(seed: &[u8], time_seconds: u64) -> [u8; 6] {
 /// Returns [`ErrorCode::VerificationFailed`] when the code does not match any
 /// accepted window or violates the strict 6-ASCII-digit format.
 pub fn verify_totp_code(seed: &[u8], code: &str, time_seconds: u64) -> Result<(), ServerError> {
+    verify_totp_code_matched_step(seed, code, time_seconds).map(|_| ())
+}
+
+/// Verify a client-supplied 6-digit TOTP code and return the highest matched
+/// RFC 6238 counter step, accepting the current window plus ±[`crate::types::TOTP_WINDOW_DRIFT`]
+/// steps.
+///
+/// Identical format gate and constant-time comparison to [`verify_totp_code`],
+/// but the matched window counter is recorded so callers can persist it as the
+/// replay floor. Recording the wall-clock step (`time_seconds / period`) instead
+/// would let a +1 drift-window code accepted at `t=59` be replayed at `t=60`,
+/// because the floor would sit one step behind the code's real counter.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::VerificationFailed`] when the code does not match any
+/// accepted window or violates the strict 6-ASCII-digit format.
+pub fn verify_totp_code_matched_step(
+    seed: &[u8],
+    code: &str,
+    time_seconds: u64,
+) -> Result<u64, ServerError> {
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return Err(verification_failed());
     }
     let candidate = code.as_bytes();
     let counter = time_seconds / crate::types::TOTP_PERIOD_SECONDS;
-    let mut matched = subtle::Choice::from(0u8);
+    let mut matched_step: Option<u64> = None;
     for drift in -crate::types::TOTP_WINDOW_DRIFT..=crate::types::TOTP_WINDOW_DRIFT {
         // Saturating so the earliest accepted window never panics on wrap.
         let window = counter.saturating_add_signed(drift);
         let expected = compute_totp_code(seed, window * crate::types::TOTP_PERIOD_SECONDS);
-        matched |= candidate.ct_eq(&expected);
+        if candidate.ct_eq(&expected).into() {
+            // Highest matched window wins, so the replay floor never trails the
+            // code's real counter step.
+            matched_step = Some(match matched_step {
+                Some(prev) if prev >= window => prev,
+                _ => window,
+            });
+        }
     }
-    if matched.into() {
-        Ok(())
-    } else {
-        Err(verification_failed())
-    }
+    matched_step.ok_or_else(verification_failed)
 }
 
 /// Verify a DPoP proof signature with strict Ed25519 verification.

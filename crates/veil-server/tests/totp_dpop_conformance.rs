@@ -23,6 +23,7 @@ use veil_server::postgres::{
 };
 use veil_server::store::{
     validate_dpop_clock_skew, AccountId, AccountRegistration, MAX_ACTIVE_STEP_UP_TOKENS_PER_USER,
+    MAX_DPOP_NONCE_LEN,
 };
 use veil_server::types::{PasswordHash, StepUpTokenHash, TotpSeed, TOTP_PERIOD_SECONDS};
 use veil_server::verify::{compute_totp_code, verify_dpop_proof_strict};
@@ -214,6 +215,87 @@ async fn same_window_replay_and_cross_window_advance(backend: &Backend) -> TestR
     let err = err.ok_or_else(|| TestFailure("past-window replay was accepted".into()))?;
     if err.code() != ErrorCode::Conflict {
         return fail("past-window replay did not map to Conflict");
+    }
+    Ok(())
+}
+
+/// A +1 drift-window code accepted at `t=59` must be rejected as a replay when
+/// re-presented at `t=60` on BOTH backends. Recording the wall-clock step
+/// (`time_seconds / period`) instead of the matched RFC 6238 counter step would
+/// let this replay through, because the floor would sit one step behind the
+/// code's real counter.
+async fn drift_window_replay_across_step_boundary(backend: &Backend) -> TestResult {
+    let seed = test_seed(0x3B)?;
+    backend.totp.enroll(backend.account_id, &seed).await?;
+
+    // t=59 sits in step 1, but the +1 drift window covers step 2's code, so a
+    // step-2 code is legitimately accepted here and must set the floor to 2.
+    let t59 = 60u64; // step 1
+    let t60 = 90u64; // step 2
+    let drift_code = totp_code(&seed, t60);
+
+    let advance = backend
+        .totp
+        .compare_and_advance_step(backend.account_id, &seed, &drift_code, t59)
+        .await?;
+    if advance.accepted_step != t60 / TOTP_PERIOD_SECONDS {
+        return fail("drift-window advance did not record the matched counter step");
+    }
+
+    // Replaying the exact same code at t=60 is now a past-step replay.
+    let err = backend
+        .totp
+        .compare_and_advance_step(backend.account_id, &seed, &drift_code, t60)
+        .await
+        .err();
+    let err = err.ok_or_else(|| TestFailure("drift-window replay was accepted".into()))?;
+    if err.code() != ErrorCode::Conflict {
+        return fail("drift-window replay did not map to Conflict");
+    }
+    Ok(())
+}
+
+async fn nonce_shape_validation_is_enforced(backend: &Backend) -> TestResult {
+    let device = test_device_id("nonce-shape")?;
+
+    // Empty and over-length nonces fail closed with InvalidInput on both
+    // backends, before any state mutation.
+    for bad in ["", &"n".repeat(MAX_DPOP_NONCE_LEN + 1)] {
+        let err = backend
+            .dpop
+            .record_nonce(&device, bad, 1_700_000_000)
+            .await
+            .err();
+        let err = err.ok_or_else(|| TestFailure("over-length/empty nonce was accepted".into()))?;
+        if err.code() != ErrorCode::InvalidInput {
+            return fail("invalid nonce did not map to InvalidInput");
+        }
+        let err = backend
+            .dpop
+            .has_nonce(&device, bad, 1_700_000_000)
+            .await
+            .err();
+        let err =
+            err.ok_or_else(|| TestFailure("over-length/empty nonce lookup succeeded".into()))?;
+        if err.code() != ErrorCode::InvalidInput {
+            return fail("invalid nonce lookup did not map to InvalidInput");
+        }
+    }
+
+    // A boundary-length nonce is still valid and replay-protected.
+    let max_nonce = "n".repeat(MAX_DPOP_NONCE_LEN);
+    backend
+        .dpop
+        .record_nonce(&device, &max_nonce, 1_700_000_000)
+        .await?;
+    let err = backend
+        .dpop
+        .record_nonce(&device, &max_nonce, 1_700_000_000)
+        .await
+        .err();
+    let err = err.ok_or_else(|| TestFailure("max-length nonce replay was accepted".into()))?;
+    if err.code() != ErrorCode::Conflict {
+        return fail("max-length nonce replay did not map to Conflict");
     }
     Ok(())
 }
@@ -549,6 +631,24 @@ async fn debug_redaction(backend: &Backend) -> TestResult {
 // Test entry points
 // ---------------------------------------------------------------------------
 
+/// Read `DATABASE_URL` when configured. Fails closed when unset if
+/// `VEIL_REQUIRE_POSTGRES=1` or `CI=true`; any non-UTF-8 value also fails closed.
+fn database_url() -> Result<Option<String>, TestFailure> {
+    match std::env::var("DATABASE_URL") {
+        Ok(url) => Ok(Some(url)),
+        Err(std::env::VarError::NotPresent) => {
+            let require_pg = std::env::var("VEIL_REQUIRE_POSTGRES").ok().as_deref() == Some("1");
+            let in_ci = std::env::var("CI").ok().as_deref() == Some("true");
+            if require_pg || in_ci {
+                fail("DATABASE_URL must be set when VEIL_REQUIRE_POSTGRES=1 or CI=true")
+            } else {
+                Ok(None)
+            }
+        }
+        Err(std::env::VarError::NotUnicode(_)) => fail("DATABASE_URL must be valid UTF-8"),
+    }
+}
+
 macro_rules! conformance_test {
     ($name:ident, $body:path) => {
         #[tokio::test]
@@ -557,8 +657,10 @@ macro_rules! conformance_test {
             let backend = inmemory_backend().await?;
             $body(&backend).await?;
 
-            // PostgreSQL backend runs when DATABASE_URL is set.
-            if let Ok(url) = std::env::var("DATABASE_URL") {
+            // PostgreSQL backend runs whenever DATABASE_URL is set; the
+            // reader fails closed when it is unset under VEIL_REQUIRE_POSTGRES=1
+            // or CI=true, and always fails closed on a non-UTF-8 value.
+            if let Some(url) = database_url()? {
                 let backend = postgres_backend(&url).await?;
                 $body(&backend).await?;
             }
@@ -570,6 +672,14 @@ macro_rules! conformance_test {
 conformance_test!(
     same_window_replay_is_rejected_and_cross_window_advances,
     same_window_replay_and_cross_window_advance
+);
+conformance_test!(
+    nonce_shape_validation_is_enforced_body,
+    nonce_shape_validation_is_enforced
+);
+conformance_test!(
+    drift_window_replay_across_step_boundary_is_rejected,
+    drift_window_replay_across_step_boundary
 );
 conformance_test!(
     test_invalid_code_and_wrong_seed_fail_closed,

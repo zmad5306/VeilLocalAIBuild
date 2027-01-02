@@ -1859,6 +1859,26 @@ pub fn validate_dpop_clock_skew(now: u64, token_time: u64) -> Result<()> {
     Ok(())
 }
 
+/// Hard bound (in bytes) on a DPoP proof nonce, enforced identically on every
+/// backend BEFORE any lock acquisition or SQL statement.
+pub const MAX_DPOP_NONCE_LEN: usize = 256;
+
+/// Validate a DPoP proof nonce: must be non-empty and at most
+/// [`MAX_DPOP_NONCE_LEN`] bytes.
+///
+/// Callers MUST invoke this strictly BEFORE any lock acquisition or SQL
+/// statement so malformed nonces never mutate store state on either backend.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidInput`] when the nonce is empty or over-length.
+pub fn validate_dpop_nonce(nonce: &str) -> Result<()> {
+    if nonce.is_empty() || nonce.len() > MAX_DPOP_NONCE_LEN {
+        return Err(invalid_input());
+    }
+    Ok(())
+}
+
 /// Compute the retention expiry (seconds since the Unix epoch) for a DPoP nonce
 /// recorded at `now`.
 ///

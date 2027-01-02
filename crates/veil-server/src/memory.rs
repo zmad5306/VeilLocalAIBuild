@@ -1310,7 +1310,11 @@ impl TotpStore for InMemoryTotpStore {
         // the PASSED seed BEFORE acquiring any lock — identical pre-verification
         // ordering to the PostgreSQL backend.
         crate::verify::verify_totp_code(seed.as_bytes(), code, time_seconds)?;
-        let accepted_step = time_seconds / crate::types::TOTP_PERIOD_SECONDS;
+        // Persist the MATCHED RFC 6238 counter step as the replay floor, not the
+        // wall-clock step: a +1 drift-window code accepted at t=59 carries
+        // counter 2, and recording 1 would allow replay at t=60.
+        let accepted_step =
+            crate::verify::verify_totp_code_matched_step(seed.as_bytes(), code, time_seconds)?;
 
         // L1: the account must exist (parity with the Postgres FOR UPDATE check).
         self.account_exists(account_id)?;
@@ -1467,6 +1471,9 @@ impl InMemoryDpopNonceStore {
 
 impl DpopNonceStore for InMemoryDpopNonceStore {
     async fn record_nonce(&self, device_id: &DeviceId, nonce: &str, now: u64) -> Result<()> {
+        // Shared nonce shape gate runs BEFORE any lock acquisition (parity with
+        // the PostgreSQL backend).
+        crate::store::validate_dpop_nonce(nonce)?;
         let mut state = self.lock_state()?;
         // Expired nonces never shadow a replay: prune first.
         state.retain(|_, expires_at| *expires_at > now);
@@ -1480,6 +1487,9 @@ impl DpopNonceStore for InMemoryDpopNonceStore {
     }
 
     async fn has_nonce(&self, device_id: &DeviceId, nonce: &str, now: u64) -> Result<bool> {
+        // Shared nonce shape gate runs BEFORE any lock acquisition (parity with
+        // the PostgreSQL backend).
+        crate::store::validate_dpop_nonce(nonce)?;
         let state = self
             .nonces
             .read()
