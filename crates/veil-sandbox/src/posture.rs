@@ -87,6 +87,15 @@ impl SandboxPostureManager {
             }
         }
         match backend {
+            #[cfg(target_os = "windows")]
+            BackendKind::Native => {
+                if self.native_available {
+                    Box::new(crate::windows::AppContainerSandboxExecutor::new())
+                } else {
+                    Box::new(NoNativeBackend)
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
             BackendKind::Native => Box::new(NoNativeBackend),
             BackendKind::OsPipe => Box::new(OsPipeSandboxExecutor::new()),
         }
@@ -117,10 +126,18 @@ impl SandboxPostureManager {
                     return Err(SandboxError::NativeBackendUnavailable);
                 }
                 if policy.backend() == BackendKind::Native {
-                    // The native backend itself is a sibling story; until it
-                    // lands, Strict + Native fails closed rather than silently
-                    // downgrading to a weaker isolation posture.
-                    return Err(SandboxError::NativeBackendUnavailable);
+                    #[cfg(target_os = "windows")]
+                    {
+                        let worker = self.executor_for(policy.backend()).spawn(policy)?;
+                        return Ok(WorkerSession::new(worker, policy));
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        // The Linux/macOS native backends land in sibling
+                        // stories; until they land, Strict + Native fails
+                        // closed rather than silently downgrading.
+                        return Err(SandboxError::NativeBackendUnavailable);
+                    }
                 }
                 let worker = self.executor_for(policy.backend()).spawn(policy)?;
                 Ok(WorkerSession::new(worker, policy))

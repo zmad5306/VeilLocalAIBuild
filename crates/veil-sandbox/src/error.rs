@@ -53,6 +53,12 @@ pub enum SandboxError {
     /// lease name could be generated. Fails closed everywhere: no
     /// fallback entropy source is ever used.
     EntropyUnavailable,
+    /// A native OS sandbox primitive failed on Windows (AppContainer
+    /// profile/SID creation, hidden desktop, Job Object limits or
+    /// assignment, protected DACL, anonymous pipes, or process thread
+    /// attribute lists). Carries only a static reason code — never raw
+    /// paths, SIDs, or Win32 error message strings.
+    NativeSandbox(&'static str),
     /// The underlying I/O operation failed. The source
     /// [`std::io::ErrorKind`] is preserved for programmatic inspection
     /// but the raw error payload is never rendered.
@@ -85,6 +91,14 @@ impl SandboxError {
     #[must_use]
     pub fn vmem_frame(reason: &'static str) -> Self {
         Self::VmemFrame(reason)
+    }
+
+    /// Construct a [`SandboxError::NativeSandbox`] variant with a static
+    /// machine-readable reason code (never echoes raw paths, SIDs, or
+    /// Win32 message strings).
+    #[must_use]
+    pub fn native_sandbox(reason: &'static str) -> Self {
+        Self::NativeSandbox(reason)
     }
 
     /// Construct a [`SandboxError::WorkerFailed`] variant from an
@@ -128,6 +142,9 @@ impl fmt::Display for SandboxError {
                 Some(code) => write!(f, "sandboxed worker failed (exit code: {code})"),
                 None => f.write_str("sandboxed worker failed"),
             },
+            Self::NativeSandbox(reason) => {
+                write!(f, "native sandbox primitive failed: {reason}")
+            }
             Self::EntropyUnavailable => f.write_str("OS CSPRNG unavailable (no entropy source)"),
             Self::Io(kind) => write!(f, "sandbox I/O error (kind: {kind:?})"),
         }
@@ -141,5 +158,28 @@ impl From<std::io::Error> for SandboxError {
         // Redaction boundary: retain only the error kind, never the raw
         // payload (which may embed filesystem paths or sensitive text).
         Self::Io(err.kind())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SandboxError;
+
+    #[test]
+    fn native_sandbox_variant_renders_only_static_reason_code() {
+        let err = SandboxError::native_sandbox("appcontainer_profile");
+        assert_eq!(
+            err.to_string(),
+            "native sandbox primitive failed: appcontainer_profile"
+        );
+        assert_eq!(err, SandboxError::NativeSandbox("appcontainer_profile"));
+        assert_eq!(err.io_kind(), None);
+    }
+
+    #[test]
+    fn native_sandbox_variant_is_clone_eq_debug() {
+        let err = SandboxError::NativeSandbox("job_object_limits");
+        assert_eq!(err.clone(), err);
+        assert!(format!("{err:?}").contains("job_object_limits"));
     }
 }
