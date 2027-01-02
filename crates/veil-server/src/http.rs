@@ -529,6 +529,7 @@ impl AppState {
     }
 
     /// The object-safe user-scoped identity store (root keys + rosters).
+    /// The object-safe identity store.
     #[must_use]
     pub fn identity_store(&self) -> Arc<dyn DynIdentityStore> {
         Arc::clone(&self.identity_store)

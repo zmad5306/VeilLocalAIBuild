@@ -15,6 +15,15 @@
 //! SQL errors are mapped strictly by SQLSTATE through
 //! [`crate::error::ErrorCode::from_sqlstate`]; raw SQL text, query
 //! parameters, and connection strings never surface in errors.
+//!
+//! Lifecycle guards enforced here (mirrored 1:1 by `memory.rs`):
+//! - `create_session` requires the bound device to be `DeviceStatus::Active`;
+//!   `PendingApproval` and `Revoked` devices are rejected with `UNAUTHORIZED`.
+//! - `put_device_public_key` rejects `Revoked` inbound status and refuses to
+//!   resurrect a stored `Revoked` row with `CONFLICT`, so device revocation is
+//!   strictly monotonic.
+//! - `pin_identity_root` enforces the `root_generation >= 1` floor and strict
+//!   monotonicity per user (regressing generations map to `CONFLICT`).
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};

@@ -6,6 +6,17 @@
 //! `.await` point (no lock is ever held across an await). Poisoned locks are
 //! rejected fail-closed with [`ErrorCode::Internal`] — state is NEVER silently
 //! rebuilt from a fresh default.
+//!
+//! Lifecycle guards enforced here (mirrored 1:1 by `postgres.rs`):
+//! - `create_session` requires the bound device to be [`DeviceStatus::Active`];
+//!   `PendingApproval` and `Revoked` devices are rejected with
+//!   [`ErrorCode::Unauthorized`].
+//! - `put_device_public_key` rejects `Revoked` inbound status and refuses to
+//!   resurrect a stored `Revoked` row with [`ErrorCode::Conflict`], so device
+//!   revocation is strictly monotonic.
+//! - `pin_identity_root` enforces the `root_generation >= 1` floor and strict
+//!   monotonicity per user (regressing generations map to
+//!   [`ErrorCode::Conflict`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
