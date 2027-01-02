@@ -580,19 +580,23 @@ impl SandboxExecutor for MockExecutor {
 
 #[test]
 fn strict_mode_with_native_available_still_fails_closed_on_non_macos() {
-    // On non-macOS the native backend is unavailable, so Strict must fail
-    // closed with zero fallback even when native_available is reported true
-    // (the manager then consults the NoNativeBackend executor).
-    if cfg!(target_os = "macos") {
-        // On macOS the real Seatbelt backend runs; behavior is covered by
-        // the macOS-gated tests below.
+    // On platforms without a native backend, Strict must fail closed with
+    // zero fallback even when native_available is reported true (the manager
+    // then consults the NoNativeBackend executor). Linux, Windows, and macOS
+    // all wire real native executors and verify Strict behavior in their own
+    // platform-gated suites.
+    if cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    )) {
         return;
     }
     let manager = SandboxPostureManager::new(true);
     let p = policy("/bin/true", IsolationMode::Strict, BackendKind::Native);
     let err = expect_err(
         manager.open_session(&p).map(|_| ()),
-        "strict must fail closed on non-macOS",
+        "strict must fail closed on unsupported platforms",
     );
     assert_eq!(err, SandboxError::NativeBackendUnavailable);
 }

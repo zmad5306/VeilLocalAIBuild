@@ -11,12 +11,15 @@
 //! directory — as described in
 //! `docs/architecture/05-os-sandboxing-ci-and-supply-chain.md`.
 //!
-//! `unsafe` is denied at the crate root. The only exception is the exact-file
-//! allowlisted Win32 FFI module `windows::ffi` (tracked by
-//! `scripts/audit-unsafe.sh`); `deny` (not `forbid`) is used here because
-//! Rust forbids overriding `forbid` in submodules, and the audit script
-//! permits omitting the root `forbid` line only once an allowlisted file
-//! under this crate exists on disk.
+//! `unsafe` is denied at the crate root (`#![deny(unsafe_code)]`, an
+//! overridable lint level). The ONLY overriders are the exact-file
+//! allowlist entries enforced by `scripts/audit-unsafe.sh`:
+//! `crates/veil-sandbox/src/linux/ffi.rs` (Linux namespace/tmpfs/seccomp
+//! syscalls) and `crates/veil-sandbox/src/windows/ffi.rs` (Win32
+//! AppContainer/Job/Desktop FFI). `deny` (not `forbid`) is used here
+//! because Rust forbids overriding `forbid` in submodules, and the audit
+//! script permits omitting the root `forbid` line only once an allowlisted
+//! file under this crate exists on disk.
 
 #![deny(unsafe_code)]
 
@@ -28,6 +31,8 @@ pub mod posture;
 pub mod scratch;
 pub mod vmem;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
