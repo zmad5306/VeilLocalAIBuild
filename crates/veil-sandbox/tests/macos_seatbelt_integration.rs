@@ -25,8 +25,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use veil_sandbox::error::SandboxError;
+#[cfg(any(feature = "__test-injection", target_os = "macos"))]
+use veil_sandbox::executor::SandboxExecutor;
 #[cfg(feature = "__test-injection")]
-use veil_sandbox::executor::{SandboxExecutor, SandboxWorker};
+use veil_sandbox::executor::SandboxWorker;
 use veil_sandbox::macos::{build_sbpl_profile, validate_sbpl_profile, WORKER_ENTITLEMENTS_PLIST};
 use veil_sandbox::policy::{BackendKind, IsolationMode, SandboxPolicy};
 use veil_sandbox::posture::SandboxPostureManager;
@@ -345,11 +347,30 @@ fn reorder_write_deny_after_lease_allow(profile: &str, root: &str) -> String {
     out
 }
 
-/// Move the `/Users` read deny BEFORE the system read-only allow rules. Under
-/// last-match-wins the /Users deny must come last to win; the tampered profile
-/// must differ from the canonical one and fail closed.
+/// Move the `/Users` read deny rule BEFORE the four system read-only allow
+/// rules. Under last-match-wins the deny must come after those allows to win;
+/// this tampering vector inverts that ordering so the deny is overridden by the
+/// later system allows. The result must differ from the canonical profile and
+/// fail closed under exact-equality validation.
 fn reorder_users_read_deny_after_system_allows(profile: &str) -> String {
-    profile.replace("(deny file-read* (subpath \"/Users\"))\n", "")
+    const DENY_LINE: &str = "(deny file-read* (subpath \"/Users\"))\n";
+    const FIRST_ALLOW_LINE: &str = "(allow file-read* (subpath \"/usr/lib\"))\n";
+    match (profile.find(DENY_LINE), profile.find(FIRST_ALLOW_LINE)) {
+        (Some(deny_pos), Some(allow_pos)) if deny_pos > allow_pos => {
+            let mut out = String::with_capacity(profile.len());
+            out.push_str(&profile[..allow_pos]);
+            out.push_str(DENY_LINE);
+            out.push_str(&profile[allow_pos..deny_pos]);
+            out.push_str(&profile[deny_pos + DENY_LINE.len()..]);
+            out
+        }
+        _ => {
+            #[allow(clippy::panic)]
+            {
+                panic!("reorder tampering vector requires both rules in the canonical profile");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1074,25 +1095,26 @@ fn seatbelt_executor_fails_closed_on_tampered_policy() {
         64 * 1024,
         true,
     );
-    let err = expect_err(bad.map(|_| ()), "tampered policy");
-    assert!(matches!(err, SandboxError::InvalidPolicy(_)), "err: {err}");
-
-    // The Seatbelt executor itself must return a typed error (never panic)
-    // when the policy is invalid.
-    let executor = veil_sandbox::macos::SeatbeltSandboxExecutor::new();
-    let bad_policy = match bad {
-        Ok(policy) => policy,
-        Err(_) => {
+    // Consume `bad` exactly once: whichever arm we take, the value is moved
+    // out of here (no use-after-move).
+    match bad {
+        Err(err) => {
             // SandboxPolicy::new already rejected the tampered policy —
-            // that is the fail-closed behavior under test; nothing to spawn.
+            // that is the fail-closed behavior under test.
+            assert!(matches!(err, SandboxError::InvalidPolicy(_)), "err: {err}");
             return;
         }
-    };
-    let err = expect_err(
-        executor.spawn(&bad_policy).map(|_| ()),
-        "seatbelt spawn with invalid policy",
-    );
-    assert!(matches!(err, SandboxError::InvalidPolicy(_)), "err: {err}");
+        Ok(bad_policy) => {
+            // The Seatbelt executor itself must return a typed error (never
+            // panic) when the policy is invalid.
+            let executor = veil_sandbox::macos::SeatbeltSandboxExecutor::new();
+            let err = expect_err(
+                executor.spawn(&bad_policy).map(|_| ()),
+                "seatbelt spawn with invalid policy",
+            );
+            assert!(matches!(err, SandboxError::InvalidPolicy(_)), "err: {err}");
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

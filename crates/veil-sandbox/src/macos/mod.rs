@@ -19,6 +19,17 @@
 //! allows are emitted LAST because Seatbelt is last-match-wins; the `/Users`
 //! read deny still wins over the system read-only allows because it is
 //! emitted after them.
+//!
+//! # Intentional trade-off
+//!
+//! `(allow process-exec)` and `(allow mach-lookup)` are deliberately
+//! **unscoped** (any executable, any Mach service). Scoping them to exact
+//! paths/service names is deferred until the real `veil-lok-worker` macOS CI
+//! harness can validate a tightened rule set against actual dyld/libSystem
+//! behavior; leaving them unscoped keeps the worker able to exec at all under
+//! `(deny default)` without risking a fail-closed lockout on Apple toolchain
+//! drift. The high-risk surfaces — `network*`, all `file-write*` outside the
+//! lease root, and `/Users` reads — remain denied regardless.
 
 use std::path::{Path, PathBuf};
 
