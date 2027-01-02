@@ -653,12 +653,16 @@ impl IdentityStore for InMemoryIdentityStore {
         let pinned = state
             .roots
             .get(&(user_id.clone(), statement.root_generation))
-            .map(|record| record.root_generation);
+            .map(|record| (record.root_generation, record.root_pk));
+        let (pinned_pk_generation, pinned_pk) = pinned.ok_or_else(crate::store::not_found)?;
+        if pinned_pk != *expected_root_pk {
+            return Err(crate::store::identity_conflict());
+        }
         let stored_max = state
             .rosters
             .get(user_id)
             .and_then(|rows| rows.iter().map(|record| record.roster_seq).max());
-        check_roster_transition(&statement, user_id, pinned, stored_max)?;
+        check_roster_transition(&statement, user_id, Some(pinned_pk_generation), stored_max)?;
         let record = DeviceRosterRecord {
             user_id: user_id.clone(),
             root_generation: statement.root_generation,

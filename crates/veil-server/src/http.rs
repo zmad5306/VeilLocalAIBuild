@@ -1509,6 +1509,13 @@ async fn post_identity_roster(
     // `user_id` is a typed `UserId` validated by serde (identical shape to
     // `IdentityRootRequest`); no extra string re-validation needed.
     let user_id = request.user_id;
+    // Upfront generation validation mirrors `post_identity_root`: reject
+    // `root_generation < 1` and i64-overflowing generations with 400
+    // INVALID_INPUT before any lookup or verification runs.
+    crate::store::i64_bound(request.root_generation)?;
+    if request.root_generation < 1 {
+        return Err(ServerError::new(ErrorCode::InvalidInput));
+    }
     let statement_bytes = decode_hex_body(request.raw_bytes_hex.as_bytes())?;
     // Pre-lock root lookup: an unpinned user fails closed with 404 before any
     // statement bytes are verified or persisted.
@@ -1516,6 +1523,12 @@ async fn post_identity_roster(
         .identity_store()
         .get_identity_root(&user_id, request.root_generation)
         .await?;
+    // Defense-in-depth: the store keys by the statement's own generation, so a
+    // mismatch between the requested and resolved generation can never occur;
+    // fail closed anyway so the handler contract is self-enforcing.
+    if pinned.root_generation != request.root_generation {
+        return Err(ServerError::new(ErrorCode::InvalidInput));
+    }
     crate::store::validate_root_pk(&pinned.root_pk)?;
     // Strict Ed25519 verification runs strictly BEFORE any lock is acquired
     // (inside the store); failed verification returns 403 VERIFICATION_FAILED.

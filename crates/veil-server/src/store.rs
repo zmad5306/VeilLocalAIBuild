@@ -650,10 +650,13 @@ pub fn verify_device_roster_input(
 /// # Errors
 ///
 /// - [`ErrorCode::Conflict`] when the statement's transcript user differs from
-///   the caller-supplied storage key, when the statement targets an unpinned or
-///   mismatched root generation, or when `roster_seq` does not strictly exceed
-///   the stored maximum.
+///   the caller-supplied storage key, or when `roster_seq` does not strictly
+///   exceed the stored maximum.
 /// - [`ErrorCode::NotFound`] when no root key is pinned for the user yet.
+///
+/// Note: backends additionally reject a mismatch between the caller-supplied
+/// expected root key and the pinned root key with [`ErrorCode::Conflict`]
+/// BEFORE this check runs.
 pub fn check_roster_transition(
     statement: &DeviceRosterStatement,
     caller_user_id: &UserId,

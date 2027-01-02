@@ -24,8 +24,8 @@ use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::blob_stream::OpaqueBlobName;
 use veil_crypto::kem_wrap::{unwrap_key, wrap_key, HybridRecipientKeypair, UnwrapPolicy};
 use veil_crypto::signing::{
-    CanonicalStatement, SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement,
-    WorkspaceMember, WorkspaceRole,
+    CanonicalStatement, DeviceRecord, DeviceRosterStatement, DeviceStatus, SignedStatement,
+    WkekEpochCommitment, WorkspaceAuthorityStatement, WorkspaceMember, WorkspaceRole,
 };
 use veil_server::error::{ErrorCode, ServerError};
 use veil_server::http::{build_router, mounted_routes, AppState, DynKeyVaultStore, MAX_BODY_BYTES};
@@ -3365,4 +3365,244 @@ async fn backend_matrix_http_keys_rotate_staleness_enforcement() -> TestResult {
         })
     })
     .await
+}
+
+// ---------------------------------------------------------------------------
+// Issue #91 — HTTP-level integration tests for the identity routes:
+// POST /v1/identity/root, POST /v1/identity/roster,
+// GET /v1/identity/roster/{user}.
+// ---------------------------------------------------------------------------
+
+/// Deterministic Ed25519 signer derived from a seed byte (used to sign
+/// `DeviceRosterStatement` transcripts in the identity route tests).
+fn identity_signer(seed: u8) -> TestResult<SigningKey> {
+    let mut seed_bytes = [0u8; 32];
+    seed_bytes[0] = seed;
+    Ok(SigningKey::from_bytes(&seed_bytes))
+}
+
+/// Build the canonical signed `DeviceRosterStatement` wire bytes for the given
+/// signer / user / generation / roster sequence.
+fn signed_roster_bytes(
+    signer: &SigningKey,
+    user: &str,
+    root_generation: u64,
+    roster_seq: u64,
+) -> TestResult<Vec<u8>> {
+    let device = DeviceRecord {
+        device_id: DeviceId::new("device-http-1").map_err(|_| fail("valid device id"))?,
+        x25519_pk: [0x11u8; 32],
+        ml_kem_ek: [0x22u8; 1184],
+        ed25519_dpk: [0x33u8; 32],
+        status: DeviceStatus::Active,
+    };
+    let statement = DeviceRosterStatement {
+        user_id: UserId::new(user).map_err(|_| fail("valid user id"))?,
+        root_generation,
+        roster_seq,
+        devices: vec![device],
+    };
+    SignedStatement::sign(signer, statement)
+        .map_err(|_| fail("sign device roster"))?
+        .encode()
+        .map_err(|_| fail("encode signed device roster"))
+}
+
+/// Router wired with a fresh [`InMemoryIdentityStore`] for the identity route
+/// tests.
+fn identity_app() -> TestResult<Router> {
+    app(Arc::new(InMemoryKeyVaultStore::new()))
+}
+
+/// POST /v1/identity/root happy path + input validation matrix.
+#[tokio::test]
+async fn http_identity_root_pin_matrix() -> TestResult {
+    let app = identity_app()?;
+    let signer = identity_signer(0x42)?;
+    let pk_hex = hex_encode(&signer.verifying_key().to_bytes());
+    let body =
+        format!(r#"{{"user_id":"user-http-1","root_generation":1,"root_pk_hex":"{pk_hex}"}}"#);
+
+    // 201 on the first pin.
+    let req = authed_req("POST", "/v1/identity/root", Body::from(body.clone()))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    check(
+        status == StatusCode::CREATED,
+        format!("expected 201 for first root pin, got {status}"),
+    )?;
+    assert_no_leakage(&resp_body)?;
+
+    // 409 on a conflicting re-pin with a DIFFERENT key for the same
+    // (user, root_generation).
+    let other = identity_signer(0x43)?;
+    let other_pk = hex_encode(&other.verifying_key().to_bytes());
+    let conflicting =
+        format!(r#"{{"user_id":"user-http-1","root_generation":1,"root_pk_hex":"{other_pk}"}}"#);
+    let req = authed_req("POST", "/v1/identity/root", Body::from(conflicting))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::CONFLICT, "CONFLICT")?;
+
+    // 400 malformed hex.
+    let bad_hex = r#"{"user_id":"user-http-1","root_generation":1,"root_pk_hex":"zz"}"#;
+    let req = authed_req("POST", "/v1/identity/root", Body::from(bad_hex))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // 400 short pk (not 32 bytes).
+    let short_pk = r#"{"user_id":"user-http-1","root_generation":1,"root_pk_hex":"aabb"}"#;
+    let req = authed_req("POST", "/v1/identity/root", Body::from(short_pk))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // 400 root_generation = 0 (below the >= 1 floor).
+    let zero_gen =
+        format!(r#"{{"user_id":"user-http-2","root_generation":0,"root_pk_hex":"{pk_hex}"}}"#);
+    let req = authed_req("POST", "/v1/identity/root", Body::from(zero_gen))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // 400 i64-overflowing root_generation.
+    let overflow_gen = format!(
+        r#"{{"user_id":"user-http-2","root_generation":99999999999999999999999,"root_pk_hex":"{pk_hex}"}}"#
+    );
+    let req = authed_req("POST", "/v1/identity/root", Body::from(overflow_gen))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // 400 deny_unknown_fields: extra fields fail closed.
+    let extra_field = format!(
+        r#"{{"user_id":"user-http-3","root_generation":1,"root_pk_hex":"{pk_hex}","extra":true}}"#
+    );
+    let req = authed_req("POST", "/v1/identity/root", Body::from(extra_field))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // 401 missing bearer token.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/identity/root")
+        .header("content-type", "application/json")
+        .body(Body::from(body.clone()))
+        .map_err(|_| fail("build unauthed root request"))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
+
+    Ok(())
+}
+
+/// POST /v1/identity/roster + GET /v1/identity/roster/{user} behavior matrix.
+#[tokio::test]
+async fn http_identity_roster_matrix() -> TestResult {
+    let app = identity_app()?;
+    let signer = identity_signer(0x42)?;
+    let pk_hex = hex_encode(&signer.verifying_key().to_bytes());
+
+    // 404 for an unpinned user before any root pin exists.
+    let raw = signed_roster_bytes(&signer, "user-http-4", 1, 1)?;
+    let roster_body = format!(
+        r#"{{"user_id":"user-http-4","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+        hex_encode(&raw)
+    );
+    let req = authed_req(
+        "POST",
+        "/v1/identity/roster",
+        Body::from(roster_body.clone()),
+    )?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+
+    // 400 request.root_generation = 0 rejected upfront.
+    let zero_gen_body = format!(
+        r#"{{"user_id":"user-http-4","root_generation":0,"raw_bytes_hex":"{}"}}"#,
+        hex_encode(&raw)
+    );
+    let req = authed_req("POST", "/v1/identity/roster", Body::from(zero_gen_body))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // Pin the root, then persist the roster: 201.
+    let pin_body =
+        format!(r#"{{"user_id":"user-http-4","root_generation":1,"root_pk_hex":"{pk_hex}"}}"#);
+    let req = authed_req("POST", "/v1/identity/root", Body::from(pin_body))?;
+    let (status, _) = send(app.clone(), req).await?;
+    check(
+        status == StatusCode::CREATED,
+        format!("expected 201 for root pin, got {status}"),
+    )?;
+
+    let req = authed_req(
+        "POST",
+        "/v1/identity/roster",
+        Body::from(roster_body.clone()),
+    )?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    check(
+        status == StatusCode::CREATED,
+        format!("expected 201 for first roster, got {status}"),
+    )?;
+    assert_no_leakage(&resp_body)?;
+
+    // 409 on a non-monotonic roster_seq (duplicate seq 1).
+    let req = authed_req("POST", "/v1/identity/roster", Body::from(roster_body))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::CONFLICT, "CONFLICT")?;
+
+    // 403 forged statement signed by a DIFFERENT key against the pinned
+    // root (strict Ed25519 verification against expected_root_pk).
+    let forged = signed_roster_bytes(&identity_signer(0x99)?, "user-http-4", 1, 2)?;
+    let forged_body = format!(
+        r#"{{"user_id":"user-http-4","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+        hex_encode(&forged)
+    );
+    let req = authed_req("POST", "/v1/identity/roster", Body::from(forged_body))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(
+        status,
+        &resp_body,
+        StatusCode::FORBIDDEN,
+        "VERIFICATION_FAILED",
+    )?;
+
+    // 400 malformed hex in raw_bytes_hex.
+    let bad_hex_body = r#"{"user_id":"user-http-4","root_generation":1,"raw_bytes_hex":"zz"}"#;
+    let req = authed_req("POST", "/v1/identity/roster", Body::from(bad_hex_body))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // GET /v1/identity/roster/{user} -> 200 with the persisted bytes.
+    let req = authed_req("GET", "/v1/identity/roster/user-http-4", Body::empty())?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    check(
+        status == StatusCode::OK,
+        format!("expected 200 for roster fetch, got {status}"),
+    )?;
+    assert_no_leakage(&resp_body)?;
+    let json: Value = serde_json::from_slice(&resp_body).map_err(|_| fail("json body"))?;
+    let raw_hex = json["raw_bytes_hex"]
+        .as_str()
+        .ok_or_else(|| fail("raw_bytes_hex string"))?;
+    check(
+        raw_hex == hex_encode(&raw),
+        "GET roster must return the persisted statement bytes",
+    )?;
+
+    // GET unknown user -> 404.
+    let req = authed_req(
+        "GET",
+        "/v1/identity/roster/user-http-unknown",
+        Body::empty(),
+    )?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+
+    // GET without a bearer token -> 401.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/identity/roster/user-http-4")
+        .body(Body::empty())
+        .map_err(|_| fail("build unauthed roster request"))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
+
+    Ok(())
 }

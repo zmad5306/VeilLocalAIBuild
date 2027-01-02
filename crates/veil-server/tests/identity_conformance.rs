@@ -598,10 +598,10 @@ async fn conf_root_generation_mismatch_rejected(store: &dyn DynIdentityStore) ->
     // Both backends resolve the pinned root for the statement's generation
     // (memory: keyed lookup of (user, statement.root_generation); postgres:
     // `WHERE root_generation = $gen FOR UPDATE`), so a generation that was
-    // never pinned surfaces as NOT_FOUND; when the generation IS pinned but
-    // the caller-supplied expected key does not bind to it, the backend
-    // rejects with CONFLICT. Either way the statement is rejected fail-closed
-    // and the store state is never mutated.
+    // never pinned surfaces as NOT_FOUND on BOTH backends (exact parity);
+    // when the generation IS pinned but the caller-supplied expected key does
+    // not bind to it, the backend rejects with CONFLICT. Either way the
+    // statement is rejected fail-closed and the store state is never mutated.
     let mismatched = signed_roster_bytes(&signer, &user, 2, 1, 1)?;
     let err = store
         .put_device_roster(&user, &mismatched, &pk)
@@ -609,9 +609,9 @@ async fn conf_root_generation_mismatch_rejected(store: &dyn DynIdentityStore) ->
         .err()
         .ok_or_else(|| fail("root-generation mismatch must be rejected"))?;
     check(
-        matches!(err.code(), ErrorCode::NotFound | ErrorCode::Conflict),
+        err.code() == ErrorCode::NotFound,
         format!(
-            "root-generation mismatch must be NOT_FOUND or CONFLICT, got {}",
+            "unpinned root generation must be NOT_FOUND on both backends, got {}",
             err.code()
         ),
     )?;
@@ -871,6 +871,67 @@ fn conf_cross_user_statement_rejected_entry() -> TestResult {
         },
         |store: PostgresIdentityStore| {
             Box::pin(async move { conf_cross_user_statement_rejected(&store).await })
+        },
+    )
+}
+
+/// Root-pk pinning parity: when (user, generation) IS pinned but the
+/// caller-supplied `expected_root_pk` does not bind to the pinned root, both
+/// backends reject with `CONFLICT` and mutate zero state.
+async fn conf_wrong_expected_root_pk_conflict(store: &dyn DynIdentityStore) -> TestResult {
+    let user = unique_user_id()?;
+    let signer_a = signer_from_seed(0xA1);
+    let signer_b = signer_from_seed(0xA2);
+    let pk_a = signer_pk(&signer_a);
+    let pk_b = signer_pk(&signer_b);
+    store
+        .pin_identity_root(&user, 1, &pk_a)
+        .await
+        .map_err(|e| fail(format!("pin root failed: {e}")))?;
+
+    // Valid statement signed by an UNPINNED key (pk_b), bound to the pinned
+    // generation 1: the caller supplies pk_b as expected_root_pk, but the
+    // pinned root for (user, 1) is pk_a, so both backends must reject with
+    // CONFLICT — the in-memory backend must not silently accept an unpinned
+    // key.
+    let raw_b = signed_roster_bytes(&signer_b, &user, 1, 1, 1)?;
+    let err = store
+        .put_device_roster(&user, &raw_b, &pk_b)
+        .await
+        .err()
+        .ok_or_else(|| fail("wrong expected root_pk must be rejected"))?;
+    check(
+        err.code() == ErrorCode::Conflict,
+        format!(
+            "wrong expected root_pk must be CONFLICT on both backends, got {}",
+            err.code()
+        ),
+    )?;
+
+    // Zero mutation: no roster was persisted.
+    let err = store
+        .get_latest_device_roster(&user)
+        .await
+        .err()
+        .ok_or_else(|| fail("rejected roster must leak zero state"))?;
+    check(
+        err.code() == ErrorCode::NotFound,
+        format!(
+            "rejected roster must leave the roster empty, got {}",
+            err.code()
+        ),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn conf_wrong_expected_root_pk_conflict_entry() -> TestResult {
+    run_dual(
+        |store: InMemoryIdentityStore| {
+            Box::pin(async move { conf_wrong_expected_root_pk_conflict(&store).await })
+        },
+        |store: PostgresIdentityStore| {
+            Box::pin(async move { conf_wrong_expected_root_pk_conflict(&store).await })
         },
     )
 }

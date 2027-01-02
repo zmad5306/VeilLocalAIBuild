@@ -1017,6 +1017,15 @@ impl IdentityStore for PostgresIdentityStore {
         let generation = i64_try(statement.root_generation)?;
         let roster_seq = i64_try(statement.roster_seq)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // Serialize all roster writes for this user with a transaction-scoped
+        // advisory lock so the stored_max read-then-insert below is atomic
+        // across DIFFERENT root_generation rows (the L1 FOR UPDATE row lock
+        // alone only serializes writers targeting the same generation).
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(user_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
         // L1: lock the pinned root-key row with FOR UPDATE (fail closed when
         // the user has no pinned root for the statement's generation), then
         // verify the caller-supplied expected key matches the pinned key.
@@ -1033,15 +1042,14 @@ impl IdentityStore for PostgresIdentityStore {
         if to_sha256(pinned_pk)? != *expected_root_pk {
             return Err(crate::store::identity_conflict());
         }
-        // L2: enforce strictly monotonic roster_seq across generations. The L1
-        // row lock serializes concurrent writers targeting the SAME
-        // (user_id, root_generation) tuple; cross-generation monotonicity is
-        // enforced structurally by the `identity_device_rosters_unique`
-        // UNIQUE (user_id, roster_seq) constraint — two concurrent writers
-        // under DIFFERENT generations lock two distinct L1 rows, and the
-        // constraint turns the loser's insert into `rows_affected == 0` ->
-        // CONFLICT, so the read-then-insert below can never persist a
-        // non-monotonic sequence on any backend.
+        // L2: enforce strictly monotonic roster_seq across generations. The
+        // per-user transaction-scoped advisory lock taken above serializes
+        // concurrent writers for the same user regardless of root_generation,
+        // so the stored_max read-then-insert below observes a consistent
+        // sequence; the `identity_device_rosters_unique` UNIQUE
+        // (user_id, roster_seq) constraint remains the exact-duplicate
+        // backstop (a duplicate roster_seq insert returns
+        // `rows_affected == 0` -> CONFLICT).
         let stored_max: Option<(i64,)> = sqlx::query_as(
             "SELECT roster_seq FROM identity_device_rosters WHERE user_id = $1 \
              ORDER BY roster_seq DESC LIMIT 1",
