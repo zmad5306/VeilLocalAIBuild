@@ -220,8 +220,10 @@ impl Argon2idHasher {
             return Err(ServerError::new(ErrorCode::InvalidInput));
         }
         // Precompute ONE production-cost decoy PHC string (identical
-        // m_cost/t_cost/parallelism) so the unknown-handle timing equalizer
-        // costs exactly one Argon2id verification pass, never a fresh hash.
+        // m_cost/t_cost/parallelism) hashed from a fresh CSPRNG secret so the
+        // unknown-handle timing equalizer always executes exactly one full
+        // Argon2id verification mismatch — never matching `DECOY_PASSWORD` or
+        // any caller-supplied input.
         let decoy_encoded: Arc<str> = {
             let argon2_instance = Argon2::new(
                 Algorithm::Argon2id,
@@ -230,9 +232,10 @@ impl Argon2idHasher {
                     .to_argon2()
                     .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?,
             );
+            let decoy_secret = SecretBytes::generate(32)?;
             let salt = SaltString::generate(&mut OsRng);
             let encoded = argon2_instance
-                .hash_password(DECOY_PASSWORD.as_bytes(), &salt)
+                .hash_password(decoy_secret.as_bytes(), &salt)
                 .map_err(|_| ServerError::new(ErrorCode::Unavailable))?
                 .to_string();
             // Fail closed if the precomputed decoy ever fails its own bounds
@@ -272,21 +275,18 @@ impl Argon2idHasher {
     /// Acquire a permit, failing closed after `queue_timeout`.
     async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit> {
         if self.queue_timeout.is_zero() {
-            // `acquire` on a finite semaphore can only fail if closed; we never
-            // close it, so this is unreachable-by-construction — but per policy
-            // we still return a typed error instead of panicking.
-            return self
-                .semaphore
+            self.semaphore
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| ServerError::new(ErrorCode::Unavailable));
-        }
-        match tokio::time::timeout(self.queue_timeout, self.semaphore.clone().acquire_owned()).await
-        {
-            Ok(Ok(permit)) => Ok(permit),
-            // Timed out OR closed semaphore: both fail closed as 503.
-            Ok(Err(_)) | Err(_) => Err(ServerError::new(ErrorCode::Unavailable)),
+                .map_err(|_| ServerError::new(ErrorCode::Unavailable))
+        } else {
+            match tokio::time::timeout(self.queue_timeout, self.semaphore.clone().acquire_owned())
+                .await
+            {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(_)) | Err(_) => Err(ServerError::new(ErrorCode::Unavailable)),
+            }
         }
     }
 
@@ -607,20 +607,27 @@ impl AuthRateLimiter {
     }
 
     /// Sliding-window reset + expired-lockout clearing for one entry.
+    ///
+    /// ABSENT KEYS ARE NEVER INSERTED HERE: pre-auth normalization must not
+    /// create tracked state for keys that have not yet been admitted by
+    /// [`Self::register_failure`]. Only the admission path
+    /// ([`Self::increment_entry`]) inserts entries, keeping `entries` and the
+    /// explicit LRU strictly synchronized on every mutation. While an entry
+    /// carries an ACTIVE lockout, neither the sliding-window failure reset nor
+    /// the lockout expiry clearing runs — an expired lockout clears the
+    /// failures and window together only once the lockout has lapsed.
     fn normalize_entry(&self, state: &mut LimiterState, key: &RateKey, now: Instant) {
         let Some(entry) = state.entries.get_mut(key) else {
-            state.entries.insert(
-                key.clone(),
-                RateEntry {
-                    failures: 0,
-                    window_end: now + self.window,
-                    last_seen: now,
-                    locked_until: None,
-                },
-            );
+            // Absent key: nothing to normalize. Never insert pre-admission.
             return;
         };
         entry.last_seen = now;
+        // An ACTIVE lockout freezes the entry: no sliding-window reset and no
+        // lockout clearing while `now < locked_until`. Once the lockout has
+        // expired, failures and the window are cleared TOGETHER.
+        if entry.locked_until.is_some_and(|until| now < until) {
+            return;
+        }
         // Sliding-window reset: once the window expires, the budget restarts.
         if now >= entry.window_end {
             entry.failures = 0;
@@ -641,13 +648,26 @@ impl AuthRateLimiter {
         }
     }
 
-    /// Increment one entry's failure count by exactly one and touch its LRU
-    /// position.
+    /// Insert-if-absent + increment one entry's failure count by exactly one,
+    /// then touch its LRU position — the ONLY path that creates tracked state.
+    ///
+    /// Insertion and the LRU touch happen together under the caller's single
+    /// lock acquisition, so `entries` and `lru` stay strictly synchronized:
+    /// every admitted mutation both exists in the map and occupies an LRU slot.
     fn increment_entry(&self, state: &mut LimiterState, key: &RateKey, now: Instant) {
-        if let Some(entry) = state.entries.get_mut(key) {
-            entry.failures = entry.failures.saturating_add(1);
-            entry.last_seen = now;
-        }
+        state
+            .entries
+            .entry(key.clone())
+            .and_modify(|entry| {
+                entry.failures = entry.failures.saturating_add(1);
+                entry.last_seen = now;
+            })
+            .or_insert_with(|| RateEntry {
+                failures: 1,
+                window_end: now + self.window,
+                last_seen: now,
+                locked_until: None,
+            });
         self.touch_lru(state, key);
     }
 
@@ -725,9 +745,12 @@ impl AuthRateLimiter {
     fn touch_lru(&self, state: &mut LimiterState, key: &RateKey) {
         // Rotate the key to the most-recently-used end of the explicit LRU
         // order (oldest first). Bounded work: at most `capacity` entries.
-        if let Some(pos) = state.lru.iter().position(|k| k == key) {
-            state.lru.remove(pos);
-        }
+        //
+        // The key is removed from EVERY matching LRU slot before re-insertion:
+        // the LRU must hold each tracked key exactly once, so the list length
+        // always equals the number of tracked entries and eviction can never
+        // double-count a key.
+        state.lru.retain(|k| k != key);
         state.lru.push(key.clone());
         if state.lru.len() > self.capacity {
             // Evict the least-recently-used keys beyond capacity.
@@ -981,8 +1004,10 @@ mod tests {
     #[tokio::test]
     async fn decoy_hash_runs_at_production_cost_shape() {
         let hasher = Argon2idHasher::new(test_params(), 2).unwrap();
-        // Decoy verification always fails closed but must complete without
-        // erroring (timing equalization executed a full KDF pass).
+        // Decoy verification always fails closed against the random precomputed
+        // hash, so even passing `DECOY_PASSWORD` (the production caller's dummy
+        // candidate) completes with Ok(()) after a full KDF pass.
+        assert!(decoy_hash_verify(&hasher, DECOY_PASSWORD).await.is_ok());
         assert!(decoy_hash_verify(&hasher, "decoy").await.is_ok());
         // Exactly ONE production-cost verification pass: a single permit is
         // held during the pass and fully released afterwards.
@@ -1174,6 +1199,103 @@ mod tests {
                 .map(|e| e.code()),
             Some(ErrorCode::TooManyRequests)
         );
+    }
+
+    #[test]
+    fn handle_spray_from_locked_ip_never_bypasses_capacity() {
+        // Capacity 8, handle budget 100, per-IP budget 2: exhaust the per-IP
+        // budget to arm the IP lockout, then spray 3x capacity distinct handles
+        // from that locked-out IP. Every attempt must be rejected with 429 and
+        // the internal state must stay bounded at capacity with `entries` and
+        // the LRU strictly synchronized — pre-auth normalization must never
+        // insert entries for absent (never-admitted) keys.
+        let limiter =
+            AuthRateLimiter::new(8, 100, 2, Duration::from_secs(60), Duration::from_secs(60))
+                .unwrap();
+        let ip = std::net::IpAddr::from([10, 7, 7, 7]);
+        let h = handle("alice@example.com");
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        // Per-IP budget exhausted: the IP lockout is armed.
+        assert_eq!(
+            limiter.register_failure(ip, &h).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+        assert!(limiter.ip_is_locked_out(ip));
+        // Spray 3x capacity distinct handles from the locked-out IP: every
+        // attempt is gated pre-Argon2id with 429 and NO entry is created.
+        for i in 0..24u8 {
+            let sprayed = handle(&format!("spray{i}@example.com"));
+            assert_eq!(
+                limiter
+                    .register_failure(ip, &sprayed)
+                    .err()
+                    .map(|e| e.code()),
+                Some(ErrorCode::TooManyRequests),
+                "sprayed handle {i} must be gated by the per-IP lockout"
+            );
+        }
+        // Capacity invariant: state stays bounded and entries/lru are in sync.
+        assert!(limiter.tracked_entries() <= 8);
+        let state = limiter.lock();
+        assert_eq!(state.entries.len(), state.lru.len());
+        for key in &state.lru {
+            assert!(state.entries.contains_key(key));
+        }
+        drop(state);
+        // The IP lockout is still active and gates every fresh handle.
+        assert!(limiter.ip_is_locked_out(ip));
+        assert!(limiter.is_locked_out(ip, &handle("fresh@example.com")));
+    }
+
+    #[test]
+    fn expired_window_does_not_reset_failures_while_lockout_active() {
+        // Handle budget 100, per-IP budget 1, window 20 ms, lockout 200 ms:
+        // exhaust the per-IP budget to arm the IP lockout, then wait past the
+        // WINDOW (but not the lockout). The sliding-window reset must NOT clear
+        // the failures while the lockout is active — the window and lockout
+        // clear together only once the lockout has expired.
+        let limiter = AuthRateLimiter::new(
+            8,
+            100,
+            1,
+            Duration::from_millis(20),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        let ip = std::net::IpAddr::from([10, 7, 7, 8]);
+        let h = handle("alice@example.com");
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert_eq!(
+            limiter.register_failure(ip, &h).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+        assert!(limiter.ip_is_locked_out(ip));
+        // Wait past the window only; the lockout is still active.
+        std::thread::sleep(Duration::from_millis(60));
+        // The per-IP entry is FROZEN while the lockout is active: the
+        // sliding-window expiry never resets its failures (verified directly
+        // against the internal state — `ip_failure_count` masks entries whose
+        // window has expired by design).
+        {
+            let state = limiter.lock();
+            let entry = state.entries.get(&RateKey::IpKey { ip });
+            assert!(entry.is_some(), "IpKey entry survives window expiry");
+            if let Some(entry) = entry {
+                assert_eq!(
+                    entry.failures, 1,
+                    "window expiry must not reset failures while the lockout is active"
+                );
+            }
+        }
+        assert!(limiter.ip_is_locked_out(ip));
+        assert_eq!(
+            limiter.register_failure(ip, &h).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+        // Once the lockout expires, failures + window clear together.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(limiter.register_failure(ip, &h).is_ok());
     }
 
     #[test]

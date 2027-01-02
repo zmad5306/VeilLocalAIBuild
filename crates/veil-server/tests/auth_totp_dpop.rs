@@ -1295,7 +1295,15 @@ async fn loopback_full_auth_lifecycle() -> TestResult<()> {
     let value = json_body(&body)?;
     let seed_hex = json_field_str(&value, "seed")?.to_owned();
     let seed_bytes: Vec<u8> = hex::decode(&seed_hex).map_err(|_| fail("loopback seed hex"))?;
-    let code = totp_code_at(&seed_bytes, now_epoch_seconds())?;
+    // Keep all three sequential RFC 6238 steps (S-1 for confirm, S for the
+    // first step-up, S+1 for the post-refresh step-up) inside the same 30 s
+    // epoch so each advances the replay floor strictly within ±1 drift.
+    let remaining = 30 - (now_epoch_seconds() % 30);
+    if remaining <= 2 {
+        tokio::time::sleep(std::time::Duration::from_secs(remaining + 1)).await;
+    }
+    let epoch_now = now_epoch_seconds();
+    let code = totp_code_at(&seed_bytes, epoch_now - 30)?;
     let confirm_body = format!(r#"{{"code":"{}"}}"#, code);
     let confirm_head = request_head(
         "POST",
@@ -1310,10 +1318,9 @@ async fn loopback_full_auth_lifecycle() -> TestResult<()> {
     check(status != 200, "loopback confirm replay rejected")?;
 
     // Step-up TTL cap: over-cap rejected, in-cap mints a single-use token.
-    // A FRESH TOTP code from the NEXT 30 s time step is needed because the
-    // confirm call already consumed the current-step code and advanced the
-    // replay floor — a same-window code cannot be replayed (409 CONFLICT).
-    let fresh_code = totp_code_at(&seed_bytes, now_epoch_seconds() + 30)?;
+    // A FRESH TOTP code from the current step (S) is strictly newer than the
+    // confirm call's S-1 replay floor.
+    let fresh_code = totp_code_at(&seed_bytes, epoch_now)?;
     let over_body = format!(r#"{{"code":"{}","ttl_seconds":301}}"#, fresh_code);
     let stepup_head = request_head(
         "POST",
@@ -1351,6 +1358,63 @@ async fn loopback_full_auth_lifecycle() -> TestResult<()> {
     );
     let (status, _) = loopback_request("127.0.0.1", server, &logout_head, b"{}").await?;
     check(status >= 400, "loopback logout without MFA rejected")?;
+
+    // Authenticated refresh: the minted step-up token satisfies the mandatory
+    // MFA gate via `X-Veil-Step-Up`, rotating the session (200 + a new
+    // non-empty access token distinct from the original).
+    let step_up_refresh_head = request_head(
+        "POST",
+        "/v1/auth/refresh",
+        &[
+            ("Authorization", &format!("Bearer {token}")),
+            ("X-Veil-Step-Up", &step_up),
+        ],
+    );
+    let (status, body) =
+        loopback_request("127.0.0.1", server, &step_up_refresh_head, b"{}").await?;
+    check_eq(status, 200, "loopback step-up refresh")?;
+    let value = json_body(&body)?;
+    let rotated_token = json_field_str(&value, "access_token")?.to_owned();
+    check(!rotated_token.is_empty(), "loopback rotated access token")?;
+    check(
+        rotated_token != token,
+        "loopback rotated token differs from the original",
+    )?;
+
+    // Logout with a FRESH step-up token succeeds (204) against the rotated
+    // session: a second step-up mint is required because step-up tokens are
+    // single-use. TOTP enrollment is account-scoped (not session-scoped), so
+    // the rotated session mints directly against the existing confirmed seed
+    // using step S+1 (strictly ahead of step S and within +1 drift).
+    let logout_code = totp_code_at(&seed_bytes, epoch_now + 30)?;
+    let logout_stepup_body = format!(r#"{{"code":"{}","ttl_seconds":60}}"#, logout_code);
+    let logout_stepup_head = request_head(
+        "POST",
+        "/v1/auth/totp/step-up",
+        &[("Authorization", &format!("Bearer {rotated_token}"))],
+    );
+    let (status, body) = loopback_request(
+        "127.0.0.1",
+        server,
+        &logout_stepup_head,
+        logout_stepup_body.as_bytes(),
+    )
+    .await?;
+    check_eq(status, 200, "loopback fresh step-up mint")?;
+    let value = json_body(&body)?;
+    let fresh_step_up = json_field_str(&value, "step_up_token")?.to_owned();
+    check(!fresh_step_up.is_empty(), "loopback fresh step-up token")?;
+
+    let step_up_logout_head = request_head(
+        "POST",
+        "/v1/auth/logout",
+        &[
+            ("Authorization", &format!("Bearer {rotated_token}")),
+            ("X-Veil-Step-Up", &fresh_step_up),
+        ],
+    );
+    let (status, _) = loopback_request("127.0.0.1", server, &step_up_logout_head, b"{}").await?;
+    check_eq(status, 204, "loopback step-up logout")?;
     Ok(())
 }
 
@@ -1455,14 +1519,15 @@ const DEFAULT_IP_FAILURE_BUDGET: u32 = 60;
 const STANDARD_CLIENT_IP: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
 /// The per-IP ceiling (`ip_failure_budget`) is the binding constraint for the
-/// single-slot refund: invalid logins against DISTINCT handles exhaust the
-/// per-IP budget to EXACTLY `ip_failure_budget` (the next attempt 429s and
-/// arms the per-IP lockout), a valid login is then gated by the ceiling
-/// WITHOUT clearing the lockout or the accumulated failures (the success path
-/// never runs, so the refund is correctly skipped while locked — the exact
-/// unlocked refund semantics are proven by the `auth.rs` unit tests), and the
-/// ceiling remains the binding constraint throughout: the count never drops
-/// below `ip_failure_budget` and is never reset to zero.
+/// single-slot refund. This test drives the shared per-IP budget end-to-end:
+/// registration succeeds and refunds its own reservation (count == 0), then
+/// `ip_failure_budget - 1` (59) ghost invalid logins against DISTINCT handles
+/// (batched 4-way concurrent, matching `max_concurrent_hashes = 4`) are all
+/// admitted (401) leaving count == 59 and unlocked; a valid login returns 200
+/// with count still 59 (exact single-slot refund, prior failures intact); one
+/// more invalid login returns 401 (count == 60); the next invalid login
+/// returns 429 and arms the per-IP lockout; a final valid login is gated with
+/// 429 leaving count == 60 and lockout intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loopback_valid_login_refunds_single_ip_slot() -> TestResult<()> {
     let state = app_state()?;
@@ -1487,26 +1552,106 @@ async fn loopback_valid_login_refunds_single_ip_slot() -> TestResult<()> {
     )
     .await?;
     check_eq(status, 201, "refund register")?;
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(STANDARD_CLIENT_IP),
+        0,
+        "successful registration refunded its single pre-reserved slot",
+    )?;
 
-    // Drive the per-IP ceiling to EXACTLY `ip_failure_budget` with invalid
-    // logins against DISTINCT ghost handles (each ghost has its own fresh
-    // HandleKey, so the per-IP ceiling is the only shared budget being probed).
+    // Send `ip_failure_budget - 1` (59) invalid logins against DISTINCT ghost
+    // handles in concurrent batches of 4 (matching the server's
+    // `max_concurrent_hashes = 4` Argon2id permits) to keep wall-clock time
+    // well under the merge-gate latency ceiling.
     let wrong_head = request_head(
         "POST",
         "/v1/auth/login",
         &[("Authorization", "Bearer test-bearer-token-0123456789abcdef")],
     );
-    for _ in 0..DEFAULT_IP_FAILURE_BUDGET {
+    let mut invalid_bodies = Vec::with_capacity(DEFAULT_IP_FAILURE_BUDGET as usize - 1);
+    for _ in 0..DEFAULT_IP_FAILURE_BUDGET - 1 {
         let ghost = unique_account_handle("rf-ghost")?;
-        let body = format!(
+        invalid_bodies.push(format!(
             r#"{{"handle":"{}","password":"{}"}}"#,
             ghost.as_str(),
             random_hex(16)?
-        );
-        let (status, _) =
-            loopback_request("127.0.0.1", server, &wrong_head, body.as_bytes()).await?;
-        check(status != 429, "pre-lockout attempts admitted")?;
+        ));
     }
+    let mut admitted_401 = 0usize;
+    for batch in invalid_bodies.chunks(4) {
+        let mut attempts = Vec::with_capacity(batch.len());
+        for body in batch {
+            let head = wrong_head.clone();
+            let body = body.clone();
+            attempts.push(tokio::spawn(async move {
+                loopback_request("127.0.0.1", server, &head, body.as_bytes()).await
+            }));
+        }
+        for attempt in attempts {
+            let result =
+                match tokio::time::timeout(std::time::Duration::from_secs(30), attempt).await {
+                    Ok(join) => join.map_err(|_| fail("refund task panic")),
+                    Err(_) => Err(fail("refund attempt timeout")),
+                };
+            let (status, _resp_body) = result??;
+            check_eq(status, 401, "ghost invalid login admitted with 401")?;
+            admitted_401 += 1;
+        }
+    }
+    check_eq(
+        admitted_401,
+        DEFAULT_IP_FAILURE_BUDGET as usize - 1,
+        "ghost invalid logins admitted up to budget - 1",
+    )?;
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(STANDARD_CLIENT_IP),
+        DEFAULT_IP_FAILURE_BUDGET - 1,
+        "IpKey failures accumulated to exactly budget - 1",
+    )?;
+    check(
+        !state
+            .auth_rate_limiter()
+            .ip_is_locked_out(STANDARD_CLIENT_IP),
+        "per-IP lockout not yet armed at budget - 1",
+    )?;
+
+    // A VALID login is admitted and refunds EXACTLY ONE pre-reserved slot:
+    // the count stays at `budget - 1` (prior failures intact) and the client
+    // remains unlocked.
+    let login_body = format!(
+        r#"{{"handle":"{}","password":"{}"}}"#,
+        handle.as_str(),
+        password
+    );
+    let (status, _) =
+        loopback_request("127.0.0.1", server, &wrong_head, login_body.as_bytes()).await?;
+    check_eq(status, 200, "valid login admitted below the ceiling")?;
+    check_eq(
+        state
+            .auth_rate_limiter()
+            .ip_failure_count(STANDARD_CLIENT_IP),
+        DEFAULT_IP_FAILURE_BUDGET - 1,
+        "valid login refunded exactly one slot (count unchanged)",
+    )?;
+    check(
+        !state
+            .auth_rate_limiter()
+            .ip_is_locked_out(STANDARD_CLIENT_IP),
+        "client still unlocked after the refund",
+    )?;
+
+    // One more INVALID login reaches the ceiling: admitted (401), count 60.
+    let ghost = unique_account_handle("rf-ceiling")?;
+    let body = format!(
+        r#"{{"handle":"{}","password":"{}"}}"#,
+        ghost.as_str(),
+        random_hex(16)?
+    );
+    let (status, _) = loopback_request("127.0.0.1", server, &wrong_head, body.as_bytes()).await?;
+    check_eq(status, 401, "ceiling-reaching invalid login admitted")?;
     check_eq(
         state
             .auth_rate_limiter()
@@ -1514,8 +1659,9 @@ async fn loopback_valid_login_refunds_single_ip_slot() -> TestResult<()> {
         DEFAULT_IP_FAILURE_BUDGET,
         "IpKey failures accumulated to exactly the per-IP budget",
     )?;
-    // The ceiling is now the binding constraint: the NEXT invalid attempt is
-    // 429-locked out without any increment, arming the per-IP lockout.
+
+    // The NEXT invalid attempt is 429-locked out without any increment,
+    // arming the per-IP lockout.
     let ghost = unique_account_handle("rf-locked")?;
     let body = format!(
         r#"{{"handle":"{}","password":"{}"}}"#,
@@ -1538,23 +1684,16 @@ async fn loopback_valid_login_refunds_single_ip_slot() -> TestResult<()> {
         "per-IP lockout armed",
     )?;
 
-    // A VALID login is now gated by the per-IP ceiling: the pre-hash gate
+    // A final VALID login is gated by the per-IP lockout: the pre-hash gate
     // returns 429 BEFORE any Argon2id work or counter increment. The success
     // path never runs, so neither the accumulated failures nor the active
     // per-IP lockout can be cleared by authenticating against the attacker's
     // own account. (The production lockout duration is
-    // `AuthConfig::default().lockout_duration` — minutes, not milliseconds —
-    // so the lockout is STILL active here; the unlocked single-slot refund
-    // semantics are proven by the `release_success_reservation` unit tests in
-    // `crates/veil-server/src/auth.rs`.)
-    let login_body = format!(
-        r#"{{"handle":"{}","password":"{}"}}"#,
-        handle.as_str(),
-        password
-    );
+    // `AuthConfig::default().lockout_duration` — minutes — so the lockout is
+    // STILL active here.)
     let (status, _) =
         loopback_request("127.0.0.1", server, &wrong_head, login_body.as_bytes()).await?;
-    check_eq(status, 429, "per-IP ceiling gates the login attempt")?;
+    check_eq(status, 429, "per-IP lockout gates the final login attempt")?;
     check_eq(
         state
             .auth_rate_limiter()
@@ -1567,38 +1706,6 @@ async fn loopback_valid_login_refunds_single_ip_slot() -> TestResult<()> {
             .auth_rate_limiter()
             .ip_is_locked_out(STANDARD_CLIENT_IP),
         "lockout survives the gated login",
-    )?;
-
-    // Prior accumulated failures remain intact: the per-IP lockout is armed
-    // for `AuthConfig::default().lockout_duration` (15 minutes), so EVERY
-    // subsequent attempt from this client IP — including a fresh-handle invalid
-    // login — is rejected immediately with 429 and NEVER increments the
-    // counter. The ceiling was never reset to zero: a successful
-    // authentication cannot clear the lockout, and the window/lockout expiry
-    // (not a short sleep) is what would eventually re-admit attempts.
-    for _ in 0..3 {
-        let ghost = unique_account_handle("rf-after")?;
-        let body = format!(
-            r#"{{"handle":"{}","password":"{}"}}"#,
-            ghost.as_str(),
-            random_hex(16)?
-        );
-        let (status, _) =
-            loopback_request("127.0.0.1", server, &wrong_head, body.as_bytes()).await?;
-        check_eq(status, 429, "post-lockout attempts stay gated")?;
-    }
-    check_eq(
-        state
-            .auth_rate_limiter()
-            .ip_failure_count(STANDARD_CLIENT_IP),
-        DEFAULT_IP_FAILURE_BUDGET,
-        "post-lockout attempts never re-armed or reset the per-IP ceiling",
-    )?;
-    check(
-        state
-            .auth_rate_limiter()
-            .ip_is_locked_out(STANDARD_CLIENT_IP),
-        "per-IP lockout remains armed after the gated attempts",
     )?;
     Ok(())
 }
