@@ -2,13 +2,14 @@
 //! confinement backend (Issue #84).
 //!
 //! This file contains ZERO `unsafe` code: every raw syscall is reached
-//! through the safe wrappers in [`super::ffi`] (`getuid_raw`,
-//! `getgid_raw`, `pipe2_cloexec`, `kill_raw`, `waitpid_raw`, and
-//! `adopt_fd_owned`). Raw file descriptors are never adopted into
-//! `OwnedFd` here directly; they are closed exactly once via the ffi
-//! adoption boundary, and the child context is handed across the clone
-//! boundary through a process-global `Mutex` instead of a raw boxed
-//! pointer. The spawn sequence is:
+//! through the safe wrappers in [`super::ffi`] (`unshare`, `mount`,
+//! `pivot_root`, `umount2`, `statfs`, `setrlimit`, `prctl2`, `execve`,
+//! and `clone3`) or through the safe `extern "C"` declarations in the
+//! `libc` crate (`getuid`, `getgid`, `pipe2`, `kill`, `waitpid`). Raw
+//! file descriptors are adopted into `OwnedFd` exactly once via the
+//! safe std adoption boundary, and the child context is handed across
+//! the clone boundary through a process-global `Mutex` instead of a raw
+//! boxed pointer. The spawn sequence is:
 //!
 //! 1. `clone3` the child with `CLONE_NEWUSER` only.
 //! 2. The child maps its own uid/gid via `/proc/self/{uid,gid}_map`,
@@ -253,8 +254,8 @@ fn run_child_confinement(executable: &str, max_scratch_bytes: u64, root: &Path) 
 /// Write the child's own uid/gid mappings so the unprivileged user
 /// namespace is usable from inside.
 fn write_uid_gid_maps() -> Result<()> {
-    // `libc::getuid`/`getgid` are safe `extern "C"` declarations in the
-    // libc crate; they read the process credentials by value.
+    // `libc::getuid`/`getgid` are `extern "C"` declarations in the libc
+    // crate, reached through the crate's confined unsafe seam.
     let uid = ffi::getuid_raw();
     let gid = ffi::getgid_raw();
     let map = format!("0 {uid} 1\n");
@@ -493,14 +494,14 @@ fn pipe_cloexec() -> Result<(RawFd, RawFd)> {
 pub(crate) fn kill_pid(pid: i32) -> Result<()> {
     // `ffi::kill_raw` confines the raw `libc::kill` call; `pid` is a
     // process id and SIGKILL a valid signal constant.
-    let rc = ffi::kill_raw(pid);
+    let rc = ffi::kill_raw(pid, SIGKILL);
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
 }
 
-/// Reap the confined child and return its exit status (safe libc binding).
+/// Reap the confined child and return its exit status (via the ffi boundary).
 pub(crate) fn wait_status(pid: i32) -> Option<i32> {
     let mut status: i32 = 0;
     // `ffi::waitpid_raw` confines the raw `libc::waitpid` call; it writes
@@ -518,7 +519,6 @@ pub(crate) fn wait_status(pid: i32) -> Option<i32> {
 }
 
 pub(crate) fn adopt_raw_fd(fd: RawFd) -> std::os::unix::io::OwnedFd {
-    use std::os::fd::{FromRawFd, OwnedFd};
     // The fd is a valid, open file descriptor owned by this process and is
     // not otherwise tracked, so ownership transfers into the `OwnedFd`
     // exactly once here (closing it exactly once on drop). The raw-fd
