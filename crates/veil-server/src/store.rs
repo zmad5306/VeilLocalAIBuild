@@ -48,7 +48,8 @@ pub const MAX_COMMITMENT_PAGE_LIMIT: u32 = 500;
 ///   column domain.
 ///
 /// Returns the validated `after_revision` as the `i64` SQL cursor value
-/// (`None` maps to `0`, i.e. "from the beginning of the chain").
+/// (`None` maps to `0`, i.e. "from the beginning of the chain"; the SQL
+/// predicate is always `revision > $cursor ORDER BY revision ASC`).
 ///
 /// # Errors
 ///
