@@ -8,17 +8,18 @@
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
-use veil_core::{ResourceId, WorkspaceId};
+use veil_core::{ResourceId, UserId, WorkspaceId};
 
 use crate::error::{ErrorCode, Result};
 use crate::store::{
-    check_authority_transition, check_blob_commitment, epoch_is_stale, validate_rotation_envelopes,
-    verify_authority_statement_input, verify_blob_freshness_input, KeyVaultStore,
+    check_authority_transition, check_blob_commitment, check_roster_transition, epoch_is_stale,
+    validate_root_pk, validate_rotation_envelopes, verify_authority_statement_input,
+    verify_blob_freshness_input, verify_device_roster_input, IdentityStore, KeyVaultStore,
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, RotationPolicy, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation,
-    WkekEpochStatus, WrappedKeyEnvelope,
+    DeviceRosterRecord, IdentityRootKey, OpaqueResource, RotationPolicy, WkekEpoch,
+    WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus, WrappedKeyEnvelope,
 };
 use crate::verify::{decode_wkek_epoch_version, verify_wkek_epoch_commitment};
 
@@ -548,5 +549,139 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
             .take(limit as usize)
             .collect();
         Ok(rows)
+    }
+}
+
+/// In-memory [`IdentityStore`] backend used for tests and local parity runs.
+///
+/// Uses the same `std::sync::RwLock` discipline as
+/// [`InMemoryKeyVaultStore`]: strict Ed25519 verification runs BEFORE any lock
+/// is acquired, and no lock is ever held across an `.await` point.
+#[derive(Default)]
+pub struct InMemoryIdentityStore {
+    state: RwLock<IdentityMemoryState>,
+}
+
+#[derive(Default)]
+struct IdentityMemoryState {
+    /// L1: pinned identity root keys keyed by (user, root_generation).
+    roots: BTreeMap<(UserId, u64), IdentityRootKey>,
+    /// L2: strictly monotonic signed device rosters keyed by user.
+    rosters: BTreeMap<UserId, Vec<DeviceRosterRecord>>,
+}
+
+impl InMemoryIdentityStore {
+    /// Construct an empty in-memory identity store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquire the exclusive state guard for a compound read-modify-write
+    /// critical section. Poisoned locks are rejected fail-closed with
+    /// [`ErrorCode::Internal`]; state is NEVER silently rebuilt.
+    fn lock_state(&self) -> Result<std::sync::RwLockWriteGuard<'_, IdentityMemoryState>> {
+        self.state
+            .write()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))
+    }
+}
+
+impl IdentityStore for InMemoryIdentityStore {
+    async fn pin_identity_root(
+        &self,
+        user_id: &UserId,
+        root_generation: u64,
+        root_pk: &[u8; 32],
+    ) -> Result<IdentityRootKey> {
+        // Validate the root key BEFORE acquiring any lock — identical rule to
+        // the PostgreSQL backend.
+        validate_root_pk(root_pk)?;
+        crate::store::i64_bound(root_generation)?;
+        if root_generation < 1 {
+            return Err(crate::store::invalid_input());
+        }
+        let mut state = self.lock_state()?;
+        let key = (user_id.clone(), root_generation);
+        // TOFU immutability: an identical re-pin is idempotent; a conflicting
+        // root_pk for the same tuple is rejected fail-closed.
+        if let Some(existing) = state.roots.get(&key) {
+            if existing.root_pk != *root_pk {
+                return Err(crate::store::identity_conflict());
+            }
+            return Ok(existing.clone());
+        }
+        let record = IdentityRootKey {
+            user_id: user_id.clone(),
+            root_generation,
+            root_pk: *root_pk,
+        };
+        state.roots.insert(key, record.clone());
+        Ok(record)
+    }
+
+    async fn get_identity_root(
+        &self,
+        user_id: &UserId,
+        root_generation: u64,
+    ) -> Result<IdentityRootKey> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .roots
+            .get(&(user_id.clone(), root_generation))
+            .cloned()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn put_device_roster(
+        &self,
+        user_id: &UserId,
+        raw_bytes: &[u8],
+        expected_root_pk: &[u8; 32],
+    ) -> Result<DeviceRosterRecord> {
+        // Strict Ed25519 verification runs STRICTLY BEFORE any lock is
+        // acquired: forged, truncated, trailing-byte, malleable, or wrong-key
+        // statements never mutate state.
+        let statement = verify_device_roster_input(raw_bytes, expected_root_pk)?;
+        // The caller-supplied expected root key must equal the pinned root for
+        // the statement's root generation (fail closed on unbound writes).
+        validate_root_pk(expected_root_pk)?;
+        let mut state = self.lock_state()?;
+        let pinned = state
+            .roots
+            .get(&(user_id.clone(), statement.root_generation))
+            .map(|record| record.root_generation);
+        let stored_max = state
+            .rosters
+            .get(user_id)
+            .and_then(|rows| rows.iter().map(|record| record.roster_seq).max());
+        check_roster_transition(&statement, user_id, pinned, stored_max)?;
+        let record = DeviceRosterRecord {
+            user_id: user_id.clone(),
+            root_generation: statement.root_generation,
+            roster_seq: statement.roster_seq,
+            statement_raw_bytes: raw_bytes.to_vec(),
+        };
+        state
+            .rosters
+            .entry(user_id.clone())
+            .or_default()
+            .push(record.clone());
+        Ok(record)
+    }
+
+    async fn get_latest_device_roster(&self, user_id: &UserId) -> Result<DeviceRosterRecord> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .rosters
+            .get(user_id)
+            .and_then(|rows| rows.iter().max_by_key(|record| record.roster_seq).cloned())
+            .ok_or_else(crate::store::not_found)
     }
 }

@@ -18,17 +18,18 @@
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
-use veil_core::{ResourceId, WorkspaceId};
+use veil_core::{ResourceId, UserId, WorkspaceId};
 
 use crate::error::{ErrorCode, Result, ServerError};
 use crate::store::{
-    check_authority_transition, check_blob_commitment, epoch_is_stale, gate_workspace_epoch,
-    verify_authority_statement_input, verify_blob_freshness_input, KeyVaultStore,
+    check_authority_transition, check_blob_commitment, check_roster_transition, epoch_is_stale,
+    gate_workspace_epoch, validate_root_pk, verify_authority_statement_input,
+    verify_blob_freshness_input, verify_device_roster_input, IdentityStore, KeyVaultStore,
 };
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, RotationPolicy, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation,
-    WkekEpochStatus, WrappedKeyEnvelope,
+    DeviceRosterRecord, IdentityRootKey, OpaqueResource, RotationPolicy, WkekEpoch,
+    WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus, WrappedKeyEnvelope,
 };
 use crate::verify::verify_wkek_epoch_commitment;
 
@@ -872,16 +873,247 @@ impl KeyVaultStore for PostgresKeyVaultStore {
     }
 }
 
-/// Convert a DB `i64` to a validated `u64`.
-fn u64_try(value: i64) -> Result<u64> {
-    u64::try_from(value).map_err(|_| ServerError::new(ErrorCode::Internal))
-}
-
 /// Convert a DB byte vector to a fixed 32-byte SHA-256 digest.
 fn to_sha256(bytes: Vec<u8>) -> Result<[u8; 32]> {
     bytes
         .try_into()
         .map_err(|_| ServerError::new(ErrorCode::Internal))
+}
+
+/// PostgreSQL [`IdentityStore`] backend.
+///
+/// Lock ordering (see `docs/architecture/03-server-api-and-storage-design.md`):
+/// the identity root key table (`identity_root_keys`) is the **L1** anchor of
+/// the identity chain; `identity_device_rosters` is **L2** and is only ever
+/// written after the L1 root row is locked with `FOR UPDATE`. Every query uses
+/// bound parameters (`$1`, `$2`, ...) only; SQL errors are mapped strictly by
+/// SQLSTATE through [`crate::error::ErrorCode::from_sqlstate`].
+#[derive(Clone)]
+pub struct PostgresIdentityStore {
+    pool: PgPool,
+}
+
+impl PostgresIdentityStore {
+    /// Connect to PostgreSQL and run migrations, then construct the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed, SQLSTATE-mapped [`ServerError`] when the pool cannot
+    /// be established or migrations fail; the connection string is never
+    /// surfaced.
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let store = PostgresKeyVaultStore::connect(database_url).await?;
+        Ok(Self {
+            pool: store.pool().clone(),
+        })
+    }
+
+    /// Construct from an existing pool (used by tests and future wiring).
+    #[must_use]
+    pub const fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+impl IdentityStore for PostgresIdentityStore {
+    async fn pin_identity_root(
+        &self,
+        user_id: &UserId,
+        root_generation: u64,
+        root_pk: &[u8; 32],
+    ) -> Result<IdentityRootKey> {
+        // Validate the root key BEFORE opening a transaction — identical rule
+        // to the in-memory backend.
+        validate_root_pk(root_pk)?;
+        let generation = i64_try(root_generation)?;
+        if generation < 1 {
+            return Err(crate::store::invalid_input());
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // L1: lock the root-key row (if present) with FOR UPDATE, then apply
+        // the TOFU immutability rule inside the same transaction.
+        let existing: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT root_generation, root_pk FROM identity_root_keys \
+             WHERE user_id = $1 AND root_generation = $2 FOR UPDATE",
+        )
+        .bind(user_id.as_str())
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if let Some((_, stored_pk)) = existing {
+            let stored_pk = to_sha256(stored_pk)?;
+            if stored_pk != *root_pk {
+                // Conflicting re-pin of an immutable tuple: rollback, no write.
+                return Err(crate::store::identity_conflict());
+            }
+            tx.commit().await.map_err(map_sqlx)?;
+            return Ok(IdentityRootKey {
+                user_id: user_id.clone(),
+                root_generation,
+                root_pk: *root_pk,
+            });
+        }
+        // First pin wins (TOFU): insert exactly once; a concurrent insert of a
+        // different key for the same tuple surfaces as a unique violation.
+        let inserted = sqlx::query(
+            "INSERT INTO identity_root_keys (user_id, root_generation, root_pk) \
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(user_id.as_str())
+        .bind(generation)
+        .bind(root_pk)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        if inserted != 1 {
+            return Err(crate::store::identity_conflict());
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(IdentityRootKey {
+            user_id: user_id.clone(),
+            root_generation,
+            root_pk: *root_pk,
+        })
+    }
+
+    async fn get_identity_root(
+        &self,
+        user_id: &UserId,
+        root_generation: u64,
+    ) -> Result<IdentityRootKey> {
+        let generation = i64_try(root_generation)?;
+        let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT root_generation, root_pk FROM identity_root_keys \
+             WHERE user_id = $1 AND root_generation = $2",
+        )
+        .bind(user_id.as_str())
+        .bind(generation)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        match row {
+            Some((stored_generation, stored_pk)) => Ok(IdentityRootKey {
+                user_id: user_id.clone(),
+                root_generation: u64_try(stored_generation)?,
+                root_pk: to_sha256(stored_pk)?,
+            }),
+            None => Err(crate::store::not_found()),
+        }
+    }
+
+    async fn put_device_roster(
+        &self,
+        user_id: &UserId,
+        raw_bytes: &[u8],
+        expected_root_pk: &[u8; 32],
+    ) -> Result<DeviceRosterRecord> {
+        // Strict Ed25519 verification runs STRICTLY BEFORE opening any
+        // transaction: forged, truncated, trailing-byte, malleable, or
+        // wrong-key statements never mutate state.
+        let statement = verify_device_roster_input(raw_bytes, expected_root_pk)?;
+        validate_root_pk(expected_root_pk)?;
+        let generation = i64_try(statement.root_generation)?;
+        let roster_seq = i64_try(statement.roster_seq)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // L1: lock the pinned root-key row with FOR UPDATE (fail closed when
+        // the user has no pinned root for the statement's generation), then
+        // verify the caller-supplied expected key matches the pinned key.
+        let pinned: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT root_generation, root_pk FROM identity_root_keys \
+             WHERE user_id = $1 AND root_generation = $2 FOR UPDATE",
+        )
+        .bind(user_id.as_str())
+        .bind(generation)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let (_, pinned_pk) = pinned.ok_or_else(crate::store::not_found)?;
+        if to_sha256(pinned_pk)? != *expected_root_pk {
+            return Err(crate::store::identity_conflict());
+        }
+        // L2: enforce strictly monotonic roster_seq across generations. The L1
+        // row lock serializes concurrent writers targeting the SAME
+        // (user_id, root_generation) tuple; cross-generation monotonicity is
+        // enforced structurally by the `identity_device_rosters_unique`
+        // UNIQUE (user_id, roster_seq) constraint — two concurrent writers
+        // under DIFFERENT generations lock two distinct L1 rows, and the
+        // constraint turns the loser's insert into `rows_affected == 0` ->
+        // CONFLICT, so the read-then-insert below can never persist a
+        // non-monotonic sequence on any backend.
+        let stored_max: Option<(i64,)> = sqlx::query_as(
+            "SELECT roster_seq FROM identity_device_rosters WHERE user_id = $1 \
+             ORDER BY roster_seq DESC LIMIT 1",
+        )
+        .bind(user_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let stored_max_seq = match stored_max {
+            Some((value,)) => Some(u64_try(value)?),
+            None => None,
+        };
+        check_roster_transition(
+            &statement,
+            user_id,
+            Some(statement.root_generation),
+            stored_max_seq,
+        )?;
+        let inserted = sqlx::query(
+            "INSERT INTO identity_device_rosters \
+                (user_id, root_generation, roster_seq, roster_bytes) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        )
+        .bind(user_id.as_str())
+        .bind(generation)
+        .bind(roster_seq)
+        .bind(raw_bytes)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        if inserted != 1 {
+            return Err(crate::store::identity_conflict());
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(DeviceRosterRecord {
+            user_id: user_id.clone(),
+            root_generation: statement.root_generation,
+            roster_seq: statement.roster_seq,
+            statement_raw_bytes: raw_bytes.to_vec(),
+        })
+    }
+
+    async fn get_latest_device_roster(&self, user_id: &UserId) -> Result<DeviceRosterRecord> {
+        let row: Option<(String, i64, i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT user_id, root_generation, roster_seq, roster_bytes \
+             FROM identity_device_rosters WHERE user_id = $1 \
+             ORDER BY roster_seq DESC LIMIT 1",
+        )
+        .bind(user_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        match row {
+            Some((stored_user, stored_generation, stored_seq, raw_bytes)) => {
+                let user_id =
+                    UserId::new(&stored_user).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+                Ok(DeviceRosterRecord {
+                    user_id,
+                    root_generation: u64_try(stored_generation)?,
+                    roster_seq: u64_try(stored_seq)?,
+                    statement_raw_bytes: raw_bytes,
+                })
+            }
+            None => Err(crate::store::not_found()),
+        }
+    }
+}
+
+/// Convert a DB `i64` to a validated `u64`.
+fn u64_try(value: i64) -> Result<u64> {
+    u64::try_from(value).map_err(|_| ServerError::new(ErrorCode::Internal))
 }
 
 /// Map a DB resource row to the typed record.

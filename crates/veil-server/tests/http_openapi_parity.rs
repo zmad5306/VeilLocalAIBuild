@@ -938,6 +938,16 @@ fn expected_response_statuses(method: &str, path: &str) -> &'static [&'static st
         ("GET", "/v1/workspaces/{id}/resources/{res}/commitment") => {
             &["200", "400", "401", "403", "404"]
         }
+        // Issue #91 — identity routes documented in docs/openapi/veil-server-v1.json.
+        // Issue #91 — identity root pinning: 201 on success, 400 for malformed
+        // input, 409 when a conflicting root_pk is already pinned TOFU.
+        ("POST", "/v1/identity/root") => &["201", "400", "401", "403", "409"],
+        // Issue #91 — signed DeviceRosterStatement persistence: 404 when the
+        // user root is unpinned, 403 on failed strict Ed25519 verification,
+        // 409 on a non-monotonic roster_seq or root-generation mismatch.
+        ("POST", "/v1/identity/roster") => &["201", "400", "401", "403", "404", "409"],
+        // Issue #91 — latest verified roster read: 404 when unknown.
+        ("GET", "/v1/identity/roster/{user}") => &["200", "400", "401", "403", "404"],
         _ => &[],
     }
 }

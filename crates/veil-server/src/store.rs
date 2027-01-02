@@ -19,17 +19,22 @@
 
 use veil_core::{ResourceId, WorkspaceId};
 
+use veil_core::UserId;
 use veil_crypto::signing::{
-    BlobFreshnessCommitment as SignedBlobCommitment, SignedStatement, WorkspaceAuthorityStatement,
+    BlobFreshnessCommitment as SignedBlobCommitment, DeviceRosterStatement, SignedStatement,
+    WorkspaceAuthorityStatement,
 };
 
 use crate::error::{ErrorCode, Result, ServerError};
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus,
-    WrappedKeyEnvelope,
+    DeviceRosterRecord, IdentityRootKey, OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord,
+    WkekEpochRotation, WkekEpochStatus, WrappedKeyEnvelope,
 };
-use crate::verify::{verify_blob_freshness_commitment, verify_workspace_authority_statement};
+use crate::verify::{
+    verify_blob_freshness_commitment, verify_device_roster_statement,
+    verify_workspace_authority_statement,
+};
 
 /// Default bounded page size for `get_blob_freshness_commitments` listings.
 pub const DEFAULT_COMMITMENT_PAGE_LIMIT: u32 = 100;
@@ -574,6 +579,267 @@ pub trait KeyVaultStore: Send + Sync {
         &self,
         workspace_id: WorkspaceId,
     ) -> impl std::future::Future<Output = Result<Vec<WkekEpochCommitmentRecord>>> + Send;
+}
+
+/// Construct the typed identity-conflict error (never carries raw bytes, SQL
+/// text, or key material).
+#[must_use]
+pub fn identity_conflict() -> ServerError {
+    ServerError::new(ErrorCode::Conflict)
+}
+
+/// Validate a caller-supplied identity root public key (`RSK_u`): must be a
+/// valid, non-weak Ed25519 verifying key (never all-zero, never the low-order
+/// identity point). Enforced identically on every backend BEFORE any lock is
+/// acquired.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidInput`] when `root_pk` is not a valid,
+/// non-weak Ed25519 verifying key.
+pub fn validate_root_pk(root_pk: &[u8; 32]) -> Result<()> {
+    let verifying_key =
+        ed25519_dalek::VerifyingKey::from_bytes(root_pk).map_err(|_| invalid_input())?;
+    if verifying_key.is_weak() {
+        return Err(invalid_input());
+    }
+    Ok(())
+}
+
+/// Shared pre-lock validation for a signed `DeviceRosterStatement` identity
+/// write: strict Ed25519 verification against the pinned user root key
+/// (`RSK_u`) via the single shared verifier, then the DB column-domain checks.
+///
+/// This MUST be invoked strictly BEFORE any `RwLock` write guard acquisition or
+/// SQLx transaction begin on both backends, so forged, truncated, trailing-byte,
+/// malleable, wrong-key, or unexpected-`pq_signature` statements never mutate
+/// store state.
+///
+/// # Errors
+///
+/// - [`ErrorCode::VerificationFailed`] when the statement is forged,
+///   truncated, malleable, wrong-key, or non-canonical.
+/// - [`ErrorCode::InvalidInput`] when `roster_seq` overflows the DB `i64`
+///   domain or `root_generation < 1`.
+pub fn verify_device_roster_input(
+    raw: &[u8],
+    expected_root_pk: &[u8; 32],
+) -> Result<DeviceRosterStatement> {
+    let statement = verify_device_roster_statement(raw, expected_root_pk)?;
+    // Fail closed on the DB column domain BEFORE any lock is acquired.
+    i64_bound(statement.roster_seq)?;
+    if statement.root_generation < 1 {
+        return Err(invalid_input());
+    }
+    Ok(statement)
+}
+
+/// Enforce the identity invariants of an ALREADY-verified
+/// [`DeviceRosterStatement`] against the caller-supplied storage key, the
+/// pinned root, and the stored roster sequence, shared by every backend so both
+/// fail closed identically:
+///
+/// - the statement's transcript `user_id` must equal the caller-supplied
+///   storage key (a statement signed for user A can never be appended to user
+///   B's roster chain);
+/// - the statement's `root_generation` must match the pinned root generation
+///   for the user;
+/// - `roster_seq` must be strictly greater than the highest stored sequence
+///   across every generation (no rollback, no duplicate replay).
+///
+/// # Errors
+///
+/// - [`ErrorCode::Conflict`] when the statement's transcript user differs from
+///   the caller-supplied storage key, when the statement targets an unpinned or
+///   mismatched root generation, or when `roster_seq` does not strictly exceed
+///   the stored maximum.
+/// - [`ErrorCode::NotFound`] when no root key is pinned for the user yet.
+pub fn check_roster_transition(
+    statement: &DeviceRosterStatement,
+    caller_user_id: &UserId,
+    pinned_generation: Option<u64>,
+    stored_max_seq: Option<u64>,
+) -> Result<()> {
+    // Identity binding: the signed transcript's authoritative user must equal
+    // the caller-supplied storage key, or the statement would silently extend a
+    // DIFFERENT user's identity chain.
+    if statement.user_id != *caller_user_id {
+        return Err(identity_conflict());
+    }
+    match pinned_generation {
+        Some(pinned) if pinned == statement.root_generation => {}
+        // Unpinned user or a statement bound to a different root generation:
+        // fail closed — a roster can only extend the pinned root chain.
+        _ => return Err(identity_conflict()),
+    }
+    if let Some(max_seq) = stored_max_seq {
+        if statement.roster_seq <= max_seq {
+            return Err(identity_conflict());
+        }
+    }
+    Ok(())
+}
+
+/// Driver-agnostic identity store contract: TOFU-immutable per-user root key
+/// pinning and strictly monotonic signed `DeviceRosterStatement` persistence,
+/// with full behavioral parity across the in-memory and PostgreSQL backends.
+///
+/// Lock-ordering chain (see `docs/architecture/03-server-api-and-storage-design.md`):
+/// the identity root key table is the **L1** anchor for the identity chain;
+/// `identity_device_rosters` is **L2** and is only ever written after the L1
+/// root row is locked.
+pub trait IdentityStore: Send + Sync {
+    /// Pin a user identity root key (`RSK_u`) TOFU-immutable per
+    /// `(user_id, root_generation)`.
+    ///
+    /// An identical re-pin of an existing `(user_id, root_generation)` tuple is
+    /// idempotent; a CONFLICTING `root_pk` for an existing tuple is rejected.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::InvalidInput`] when `root_pk` is not a valid, non-weak
+    ///   Ed25519 verifying key or `root_generation < 1`.
+    /// - [`ErrorCode::Conflict`] when a different `root_pk` is already pinned
+    ///   for `(user_id, root_generation)`.
+    fn pin_identity_root(
+        &self,
+        user_id: &UserId,
+        root_generation: u64,
+        root_pk: &[u8; 32],
+    ) -> impl std::future::Future<Output = Result<IdentityRootKey>> + Send;
+
+    /// Fetch the pinned identity root key for `(user_id, root_generation)`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when no root is pinned for the tuple.
+    fn get_identity_root(
+        &self,
+        user_id: &UserId,
+        root_generation: u64,
+    ) -> impl std::future::Future<Output = Result<IdentityRootKey>> + Send;
+
+    /// Persist a strictly verified `DeviceRosterStatement` bound to the pinned
+    /// root key of the statement's user.
+    ///
+    /// The statement bytes are verified strictly against the pinned root BEFORE
+    /// any lock/transaction; `roster_seq` must strictly exceed every stored
+    /// sequence for the user (no rollback, no duplicate replay).
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::VerificationFailed`] for forged/truncated/malleable/
+    ///   wrong-key statements.
+    /// - [`ErrorCode::InvalidInput`] for malformed input.
+    /// - [`ErrorCode::NotFound`] when no root key is pinned for the user.
+    /// - [`ErrorCode::Conflict`] on a non-monotonic `roster_seq` or a root
+    ///   generation mismatch.
+    fn put_device_roster(
+        &self,
+        user_id: &UserId,
+        raw_bytes: &[u8],
+        expected_root_pk: &[u8; 32],
+    ) -> impl std::future::Future<Output = Result<DeviceRosterRecord>> + Send;
+
+    /// Fetch the latest persisted signed roster for a user (highest
+    /// `roster_seq` across all generations).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when the user has no pinned root or no roster.
+    fn get_latest_device_roster(
+        &self,
+        user_id: &UserId,
+    ) -> impl std::future::Future<Output = Result<DeviceRosterRecord>> + Send;
+}
+
+/// Object-safe adapter over the RPITIT [`IdentityStore`] trait.
+///
+/// The blanket impl keeps every backend usable as
+/// `Arc<dyn DynIdentityStore>` without an `async-trait` dependency, mirroring
+/// [`DynKeyVaultStore`].
+pub trait DynIdentityStore: Send + Sync + 'static {
+    /// Pin a user identity root key TOFU-immutable (see [`IdentityStore`]).
+    fn pin_identity_root<'a>(
+        &'a self,
+        user_id: &'a UserId,
+        root_generation: u64,
+        root_pk: &'a [u8; 32],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<IdentityRootKey>> + Send + 'a>,
+    >;
+
+    /// Fetch a pinned identity root key (see [`IdentityStore`]).
+    fn get_identity_root<'a>(
+        &'a self,
+        user_id: &'a UserId,
+        root_generation: u64,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<IdentityRootKey>> + Send + 'a>,
+    >;
+
+    /// Persist a strictly verified `DeviceRosterStatement` (see
+    /// [`IdentityStore`]).
+    fn put_device_roster<'a>(
+        &'a self,
+        user_id: &'a UserId,
+        raw_bytes: &'a [u8],
+        expected_root_pk: &'a [u8; 32],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<DeviceRosterRecord>> + Send + 'a>,
+    >;
+
+    /// Fetch the latest persisted signed roster for a user (see
+    /// [`IdentityStore`]).
+    fn get_latest_device_roster<'a>(
+        &'a self,
+        user_id: &'a UserId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<DeviceRosterRecord>> + Send + 'a>,
+    >;
+}
+
+impl<T: IdentityStore + ?Sized + 'static> DynIdentityStore for T {
+    fn pin_identity_root<'a>(
+        &'a self,
+        user_id: &'a UserId,
+        root_generation: u64,
+        root_pk: &'a [u8; 32],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<IdentityRootKey>> + Send + 'a>,
+    > {
+        Box::pin(self.pin_identity_root(user_id, root_generation, root_pk))
+    }
+
+    fn get_identity_root<'a>(
+        &'a self,
+        user_id: &'a UserId,
+        root_generation: u64,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<IdentityRootKey>> + Send + 'a>,
+    > {
+        Box::pin(self.get_identity_root(user_id, root_generation))
+    }
+
+    fn put_device_roster<'a>(
+        &'a self,
+        user_id: &'a UserId,
+        raw_bytes: &'a [u8],
+        expected_root_pk: &'a [u8; 32],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<DeviceRosterRecord>> + Send + 'a>,
+    > {
+        Box::pin(self.put_device_roster(user_id, raw_bytes, expected_root_pk))
+    }
+
+    fn get_latest_device_roster<'a>(
+        &'a self,
+        user_id: &'a UserId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<DeviceRosterRecord>> + Send + 'a>,
+    > {
+        Box::pin(self.get_latest_device_roster(user_id))
+    }
 }
 
 /// Validate the mandatory [`WkekEpochRotation`] envelope set: non-empty,
