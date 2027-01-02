@@ -10,7 +10,7 @@
 //!   orphaned child processes after close, tab close, and panic/drop.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use veil_sandbox::error::SandboxError;
 use veil_sandbox::executor::{SandboxExecutor, SandboxWorker};
@@ -359,6 +359,18 @@ fn proc_process_count() -> usize {
         .count()
 }
 
+/// Serializes tests that sample the count of live `veil-scratch-*`
+/// directories in the shared system temp dir. Without this, concurrently
+/// running tests in this binary acquire/release leases while another test
+/// compares before/after counts, producing spurious `after > before`
+/// failures.
+fn scratch_dir_count_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Count residual `veil-scratch-*` directories in the system temp dir.
 fn scratch_dir_count() -> usize {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
@@ -378,6 +390,7 @@ fn scratch_dir_count() -> usize {
 #[cfg(target_os = "linux")]
 #[test]
 fn teardown_on_close_leaves_zero_residual_dirs_and_orphans() {
+    let _guard = scratch_dir_count_lock();
     let before_dirs = scratch_dir_count();
     let before_procs = proc_process_count();
 
@@ -389,10 +402,11 @@ fn teardown_on_close_leaves_zero_residual_dirs_and_orphans() {
     );
     let mut worker = expect_ok!(executor.spawn(&p), "spawn");
     expect_ok!(worker.submit_document_frame(b"payload"), "submit");
-    let lease_dir = {
-        // The child's cwd is the lease dir; find it via /proc/<child>/cwd.
-        find_child_cwd_of_scratch()
-    };
+    // Capture the lease dir via the child's cwd (/proc/<child>/cwd), pinned
+    // to this worker's exact pid so concurrent tests cannot collide.
+    let lease_dir = worker
+        .child_pid()
+        .and_then(|pid| child_cwd(pid).filter(|d| d.starts_with(std::env::temp_dir())));
     expect_ok!(worker.close(), "close");
 
     assert!(
@@ -413,30 +427,20 @@ fn teardown_on_close_leaves_zero_residual_dirs_and_orphans() {
     );
 }
 
+/// Read the working directory of a specific process via `/proc/<pid>/cwd`.
+///
+/// Unlike scanning every process in `/proc`, this is pinned to the exact
+/// child pid of the worker under test, so concurrently running tests in
+/// this binary (and other processes on the host) cannot collide.
 #[cfg(target_os = "linux")]
-fn find_child_cwd_of_scratch() -> Option<std::path::PathBuf> {
-    let entries = std::fs::read_dir("/proc").ok()?;
-    for entry in entries.filter_map(|entry| entry.ok()) {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let cwd_path = format!("/proc/{name}/cwd");
-        if let Ok(target) = std::fs::read_link(&cwd_path) {
-            if let Some(file_name) = target.file_name() {
-                if file_name.to_string_lossy().starts_with("veil-scratch-") {
-                    return Some(target);
-                }
-            }
-        }
-    }
-    None
+fn child_cwd(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn teardown_on_panic_catch_unwind_leaves_zero_residue() {
+    let _guard = scratch_dir_count_lock();
     let before_dirs = scratch_dir_count();
     // A lease dropped inside a panicking closure must still scrub and remove
     // its directory (panic-safe Drop).
@@ -463,6 +467,7 @@ fn teardown_on_panic_catch_unwind_leaves_zero_residue() {
 
 #[test]
 fn teardown_on_tab_close_and_drop_removes_contents() {
+    let _guard = scratch_dir_count_lock();
     let before_dirs = scratch_dir_count();
     let mut lease = expect_ok!(HostScratchLease::acquire(1024), "lease");
     expect_ok!(lease.write_file("tab1.bin", &[7u8; 128]), "write");

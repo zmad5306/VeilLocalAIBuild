@@ -12,8 +12,11 @@
 use std::sync::Arc;
 
 use veil_server::config::ServerConfig;
-use veil_server::http::{build_router, AppState};
-use veil_server::{InMemoryKeyVaultStore, PostgresKeyVaultStore};
+use veil_server::http::{build_in_memory_state, build_router, AppState};
+use veil_server::{
+    PostgresAccountIdentityStore, PostgresDpopNonceStore, PostgresIdentityStore,
+    PostgresKeyVaultStore, PostgresSessionStore, PostgresTotpStore,
+};
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -37,11 +40,26 @@ async fn run() -> veil_server::error::Result<()> {
     let bind_addr = config.bind_addr.clone();
     let state = if let Some(database_url) = config.database_url.as_deref() {
         let store = PostgresKeyVaultStore::connect(database_url).await?;
-        AppState::new(Arc::new(store), &config)?
+        // Every auth store shares the SAME SQLx pool, so sessions, TOTP secrets,
+        // and DPoP nonces are transactionally consistent with the account rows.
+        let pool = store.pool().clone();
+        let identity_store = PostgresIdentityStore::from_pool(pool.clone());
+        let account_identity_store = PostgresAccountIdentityStore::from_pool(pool.clone());
+        AppState::with_auth_stores(
+            Arc::new(store),
+            Arc::new(identity_store),
+            Arc::new(account_identity_store),
+            Arc::new(PostgresSessionStore::from_pool(pool.clone())),
+            Arc::new(PostgresTotpStore::from_pool(pool.clone())),
+            Arc::new(PostgresDpopNonceStore::from_pool(pool)),
+            &config,
+        )?
     } else if config.allow_in_memory {
         // Dev-only opt-in; `ServerConfig::from_env` already refused this in
-        // non-debug builds.
-        AppState::new(Arc::new(InMemoryKeyVaultStore::new()), &config)?
+        // non-debug builds. The shared startup-wiring helper wires the
+        // identity, session, and TOTP stores against ONE backing
+        // `IdentitySessionState` (identical wiring integration tests exercise).
+        build_in_memory_state(&config)?
     } else {
         return Err(veil_server::error::ServerError::new(
             veil_server::error::ErrorCode::InvalidInput,
@@ -54,8 +72,14 @@ async fn run() -> veil_server::error::Result<()> {
         .map_err(|_| {
             veil_server::error::ServerError::new(veil_server::error::ErrorCode::Internal)
         })?;
-    axum::serve(listener, app).await.map_err(|_| {
-        veil_server::error::ServerError::new(veil_server::error::ErrorCode::Internal)
-    })?;
+    // `into_make_service_with_connect_info` makes the authoritative peer
+    // `SocketAddr` available as `ConnectInfo` in request extensions;
+    // `X-Forwarded-For`/proxy headers are never trusted.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .map_err(|_| veil_server::error::ServerError::new(veil_server::error::ErrorCode::Internal))?;
     Ok(())
 }

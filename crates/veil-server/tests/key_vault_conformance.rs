@@ -2957,7 +2957,12 @@ async fn conf_blob_freshness_commitment_verification<S: KeyVaultStore + Send + S
     // Persisted read-back: ascending revision order, exact raw bytes, and
     // full metadata round-trip on BOTH backends.
     let all = store
-        .get_blob_freshness_commitments(workspace.clone(), resource.clone())
+        .get_blob_freshness_commitments(
+            workspace.clone(),
+            resource.clone(),
+            veil_server::store::DEFAULT_COMMITMENT_PAGE_LIMIT,
+            None,
+        )
         .await?;
     check(all.len() == 2, "must observe both persisted commitments")?;
     check(
@@ -3001,12 +3006,140 @@ async fn conf_blob_freshness_commitment_verification<S: KeyVaultStore + Send + S
     // An unknown (workspace, resource) pair yields an empty history, never an
     // error and never another resource's rows.
     let empty = store
-        .get_blob_freshness_commitments(workspace.clone(), resource_id()?)
+        .get_blob_freshness_commitments(
+            workspace.clone(),
+            resource_id()?,
+            veil_server::store::DEFAULT_COMMITMENT_PAGE_LIMIT,
+            None,
+        )
         .await?;
     check(
         empty.is_empty(),
         "unknown resource must yield an empty commitment history",
     )?;
+
+    // Bounded pagination semantics are IDENTICAL on both backends:
+    // - an empty resource yields an empty first page for any valid limit;
+    // - the first page respects `limit` and is ordered by ascending revision;
+    // - `after_revision` continues the chain without overlap or gaps;
+    // - a cursor past the last persisted revision yields an empty page;
+    // - exact page-boundary truncation never drops or duplicates rows.
+    let empty_page = store
+        .get_blob_freshness_commitments(
+            workspace.clone(),
+            resource_id()?,
+            veil_server::store::DEFAULT_COMMITMENT_PAGE_LIMIT,
+            None,
+        )
+        .await?;
+    check(
+        empty_page.is_empty(),
+        "empty resource must yield an empty first page",
+    )?;
+
+    // First page truncated to exactly one row.
+    let page1 = store
+        .get_blob_freshness_commitments(workspace.clone(), resource.clone(), 1, None)
+        .await?;
+    check(
+        page1.len() == 1 && page1[0].revision == 1,
+        "first page must contain exactly revision 1",
+    )?;
+
+    // Cursor continuation: after_revision=1 returns revision 2 only —
+    // no overlap with page 1 and no gap in the chain.
+    let page2 = store
+        .get_blob_freshness_commitments(workspace.clone(), resource.clone(), 1, Some(1))
+        .await?;
+    check(
+        page2.len() == 1 && page2[0].revision == 2,
+        "after_revision=1 must continue the chain with revision 2 only",
+    )?;
+
+    // A cursor past the last persisted revision yields an empty page.
+    let past_end = store
+        .get_blob_freshness_commitments(
+            workspace.clone(),
+            resource.clone(),
+            veil_server::store::DEFAULT_COMMITMENT_PAGE_LIMIT,
+            Some(2),
+        )
+        .await?;
+    check(
+        past_end.is_empty(),
+        "after_revision past the last revision must yield an empty page",
+    )?;
+
+    // Exact page-boundary truncation: limit equal to the remaining row count
+    // returns exactly that row; limit above the remaining count returns all.
+    let boundary = store
+        .get_blob_freshness_commitments(workspace.clone(), resource.clone(), 1, Some(1))
+        .await?;
+    check(
+        boundary.len() == 1,
+        "exact page-boundary truncation must return exactly one row",
+    )?;
+    let full_page = store
+        .get_blob_freshness_commitments(
+            workspace.clone(),
+            resource.clone(),
+            veil_server::store::MAX_COMMITMENT_PAGE_LIMIT,
+            None,
+        )
+        .await?;
+    check(
+        full_page.len() == 2 && full_page[0].revision == 1 && full_page[1].revision == 2,
+        "max-limit page must return the full chain in ascending order",
+    )?;
+
+    // Ascending revision ordering holds page by page.
+    for row in full_page.windows(2) {
+        check(
+            row[0].revision < row[1].revision,
+            "commitments must be strictly ascending by revision",
+        )?;
+    }
+
+    // The persisted chain ratchet round-trips as 64-char lowercase hex on
+    // both backends: prev(rev N+1) == sha256(rev N) digest bytes.
+    check(
+        all[1].prev_blob_sha256 == all[0].blob_sha256,
+        "chain ratchet: prev(rev 2) must equal the rev 1 blob digest",
+    )?;
+    for digest in [
+        all[0].blob_sha256,
+        all[0].prev_blob_sha256,
+        all[1].blob_sha256,
+    ] {
+        let hex = digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        check(
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "blob digests must render as 64-char lowercase hex",
+        )?;
+    }
+
+    // Out-of-domain pagination arguments fail closed with INVALID_INPUT on
+    // both backends before any rows are returned.
+    for (limit, after) in [
+        (0u32, None),
+        (veil_server::store::MAX_COMMITMENT_PAGE_LIMIT + 1, None),
+        (1u32, Some(0)),
+        (1u32, Some(i64::MAX as u64 + 1)),
+    ] {
+        let bad = store
+            .get_blob_freshness_commitments(workspace.clone(), resource.clone(), limit, after)
+            .await;
+        check(
+            bad.err().map(ServerError::code) == Some(ErrorCode::InvalidInput),
+            "out-of-domain pagination arguments must fail with INVALID_INPUT",
+        )?;
+    }
     Ok(())
 }
 

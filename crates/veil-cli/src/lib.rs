@@ -18,10 +18,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod api_client;
+pub mod dpop;
 pub mod error;
 pub mod identity_pin_store;
 pub mod pin_file;
 pub mod pre_decrypt;
+pub mod vault_session;
 pub mod workspace_state_store;
 
 pub use error::{CliError, Result};
