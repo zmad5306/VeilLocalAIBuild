@@ -35,13 +35,13 @@ use veil_crypto::signing::{
     SignedStatement,
 };
 use veil_server::store::{
-    AccountRegistration, DevicePublicKeyRecord, DeviceStatus, IdentityAccount, IdentityStore,
-    PublicKey32, RosterSubmission, SessionCreation, SessionStore,
+    AccountIdentityStore, AccountRegistration, DevicePublicKeyRecord, DeviceStatus,
+    IdentityAccount, PublicKey32, RosterSubmission, SessionCreation, SessionStore,
 };
 use veil_server::types::{AccountHandle, PasswordHash, SessionTokenHash};
 use veil_server::{
-    in_memory_identity_session_pair, ErrorCode, InMemoryIdentityStore, InMemorySessionStore,
-    PostgresIdentityStore, PostgresSessionStore, ServerError,
+    in_memory_identity_session_pair, ErrorCode, InMemoryAccountIdentityStore, InMemorySessionStore,
+    PostgresAccountIdentityStore, PostgresSessionStore, ServerError,
 };
 
 // ---------------------------------------------------------------------------
@@ -245,9 +245,9 @@ fn run_conf(body: impl FnOnce() -> Pin<Box<dyn Future<Output = TestResult> + Sen
 /// traits use RPITIT return types and are therefore not `dyn`-compatible, so
 /// the pair is carried as a generic type parameter through the test bodies.
 #[derive(Clone)]
-struct BackendPair<I: IdentityStore, S: SessionStore>(I, S);
+struct BackendPair<I: AccountIdentityStore, S: SessionStore>(I, S);
 
-fn in_memory_pair() -> TestResult<BackendPair<InMemoryIdentityStore, InMemorySessionStore>> {
+fn in_memory_pair() -> TestResult<BackendPair<InMemoryAccountIdentityStore, InMemorySessionStore>> {
     let (identity, session) = in_memory_identity_session_pair();
     Ok(BackendPair(identity, session))
 }
@@ -278,13 +278,13 @@ fn database_url() -> TestResult<Option<String>> {
 /// when `DATABASE_URL` is set, the identical body against PostgreSQL 16.
 fn run_dual(
     mem_body: impl Fn(
-            BackendPair<InMemoryIdentityStore, InMemorySessionStore>,
+            BackendPair<InMemoryAccountIdentityStore, InMemorySessionStore>,
         ) -> Pin<Box<dyn Future<Output = TestResult> + Send>>
         + Copy
         + Send
         + 'static,
     pg_body: impl Fn(
-            BackendPair<PostgresIdentityStore, PostgresSessionStore>,
+            BackendPair<PostgresAccountIdentityStore, PostgresSessionStore>,
         ) -> Pin<Box<dyn Future<Output = TestResult> + Send>>
         + Copy
         + Send
@@ -301,7 +301,7 @@ fn run_dual(
     if let Some(url) = database_url()? {
         run_conf(move || {
             Box::pin(async move {
-                let identity = PostgresIdentityStore::connect(&url).await?;
+                let identity = PostgresAccountIdentityStore::connect(&url).await?;
                 let session = PostgresSessionStore::connect(&url).await?;
                 pg_body(BackendPair(identity, session))
                     .await
@@ -318,7 +318,7 @@ fn run_dual(
 
 /// Duplicate normalized handles fail closed with CONFLICT on BOTH backends,
 /// while distinct handles that normalize identically collide.
-async fn conf_duplicate_normalized_handle_conflict<I: IdentityStore, S: SessionStore>(
+async fn conf_duplicate_normalized_handle_conflict<I: AccountIdentityStore, S: SessionStore>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     let BackendPair(identity, _session) = pair;
@@ -359,7 +359,7 @@ async fn conf_duplicate_normalized_handle_conflict<I: IdentityStore, S: SessionS
 }
 
 /// Malformed handle inputs fail closed with INVALID_INPUT on both backends.
-async fn conf_malformed_handle_rejected<I: IdentityStore, S: SessionStore>(
+async fn conf_malformed_handle_rejected<I: AccountIdentityStore, S: SessionStore>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     let BackendPair(identity, _session) = pair;
@@ -396,7 +396,7 @@ async fn conf_malformed_handle_rejected<I: IdentityStore, S: SessionStore>(
 
 /// Password verification: correct hash matches, wrong hash and unknown handles
 /// both fail closed with UNAUTHORIZED (no existence oracle).
-async fn conf_password_verification_no_oracle<I: IdentityStore, S: SessionStore>(
+async fn conf_password_verification_no_oracle<I: AccountIdentityStore, S: SessionStore>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     let BackendPair(identity, _session) = pair;
@@ -440,7 +440,7 @@ async fn conf_password_verification_no_oracle<I: IdentityStore, S: SessionStore>
 }
 
 /// Duplicate session token hashes fail closed with CONFLICT on both backends.
-async fn conf_duplicate_token_hash_conflict<I: IdentityStore, S: SessionStore>(
+async fn conf_duplicate_token_hash_conflict<I: AccountIdentityStore, S: SessionStore>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     let BackendPair(identity, session) = pair;
@@ -472,7 +472,7 @@ async fn conf_duplicate_token_hash_conflict<I: IdentityStore, S: SessionStore>(
 }
 
 /// Malformed token hashes fail closed with INVALID_INPUT.
-async fn conf_malformed_token_hash_rejected<I: IdentityStore, S: SessionStore>(
+async fn conf_malformed_token_hash_rejected<I: AccountIdentityStore, S: SessionStore>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     let BackendPair(_identity, _session) = pair;
@@ -493,7 +493,7 @@ async fn conf_malformed_token_hash_rejected<I: IdentityStore, S: SessionStore>(
 /// Session lifecycle: live lookup, single revoke, device-bound revoke cascade,
 /// device deletion detaching `device_id`, and expired-session pruning at the
 /// exact `expires_at == now` boundary.
-async fn conf_session_lifecycle_and_pruning<I: IdentityStore, S: SessionStore>(
+async fn conf_session_lifecycle_and_pruning<I: AccountIdentityStore, S: SessionStore>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     let BackendPair(identity, session) = pair;
@@ -650,7 +650,7 @@ async fn conf_session_lifecycle_and_pruning<I: IdentityStore, S: SessionStore>(
 
 /// Expiry-boundary parity: a session with `expires_at == now` is NOT live
 /// (strict `expires_at > now`), on both backends, via the shared predicate.
-async fn conf_expiry_boundary_predicate<I: IdentityStore, S: SessionStore>(
+async fn conf_expiry_boundary_predicate<I: AccountIdentityStore, S: SessionStore>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     check(
@@ -688,7 +688,10 @@ async fn conf_expiry_boundary_predicate<I: IdentityStore, S: SessionStore>(
 
 /// Device-bound session creation requires an existing, non-revoked device on
 /// both backends.
-async fn conf_device_bound_session_requires_active_device<I: IdentityStore, S: SessionStore>(
+async fn conf_device_bound_session_requires_active_device<
+    I: AccountIdentityStore,
+    S: SessionStore,
+>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     let BackendPair(identity, session) = pair;
@@ -750,7 +753,7 @@ async fn conf_device_bound_session_requires_active_device<I: IdentityStore, S: S
 
 /// Roster monotonicity: `roster_seq < 1` is INVALID_INPUT, non-advancing
 /// sequences are CONFLICT, and strictly-advancing sequences are accepted.
-async fn conf_roster_monotonicity<I: IdentityStore, S: SessionStore>(
+async fn conf_roster_monotonicity<I: AccountIdentityStore, S: SessionStore>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     let BackendPair(identity, _session) = pair;
@@ -808,7 +811,7 @@ async fn conf_roster_monotonicity<I: IdentityStore, S: SessionStore>(
 
 /// Forged/truncated/wrong-key/malleable `DeviceRosterStatement` submissions
 /// fail closed with VERIFICATION_FAILED before any state change.
-async fn conf_forged_roster_rejected<I: IdentityStore, S: SessionStore>(
+async fn conf_forged_roster_rejected<I: AccountIdentityStore, S: SessionStore>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     let BackendPair(identity, _session) = pair;
@@ -871,7 +874,7 @@ async fn conf_forged_roster_rejected<I: IdentityStore, S: SessionStore>(
 
 /// `revoke_device` transitions the device row to REVOKED and revokes every
 /// live session bound to it atomically on both backends.
-async fn conf_revoke_device_cascades_sessions<I: IdentityStore, S: SessionStore>(
+async fn conf_revoke_device_cascades_sessions<I: AccountIdentityStore, S: SessionStore>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     let BackendPair(identity, session) = pair;
@@ -921,7 +924,7 @@ async fn conf_revoke_device_cascades_sessions<I: IdentityStore, S: SessionStore>
 
 /// `format!("{:?}")` of secret-bearing types emits `[REDACTED]`, never the
 /// underlying material.
-async fn conf_debug_redaction<I: IdentityStore, S: SessionStore>(
+async fn conf_debug_redaction<I: AccountIdentityStore, S: SessionStore>(
     pair: BackendPair<I, S>,
 ) -> TestResult {
     let BackendPair(identity, session) = pair;
@@ -971,7 +974,7 @@ async fn conf_debug_redaction<I: IdentityStore, S: SessionStore>(
 /// workload: every outcome classifies to a typed code and ZERO
 /// [`ErrorCode::DeadlockDetected`] outcomes are tolerated on both backends.
 async fn conf_concurrent_identity_session_no_deadlock<
-    I: IdentityStore + 'static,
+    I: AccountIdentityStore + 'static,
     S: SessionStore + 'static,
 >(
     pair: BackendPair<I, S>,
@@ -1082,7 +1085,7 @@ async fn conf_concurrent_identity_session_no_deadlock<
 
 /// Register a fresh account whose handle is deterministic per test body so
 /// every lookup within the body resolves the SAME account on both backends.
-async fn register_account<I: IdentityStore>(
+async fn register_account<I: AccountIdentityStore>(
     identity: &I,
     tag: &str,
 ) -> TestResult<IdentityAccount> {

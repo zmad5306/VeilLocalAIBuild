@@ -1,8 +1,12 @@
--- 0004_identity_session.sql
+-- 0005_identity_session.sql
 -- Additive identity/session schema extension for veil-server
 -- (docs/architecture/03-server-api-and-storage-design.md §1.2).
 --
--- Migrations 0001..0003 remain byte-identical: this file ONLY adds columns,
+-- Renumbered from the original 0004 because main (#91) already occupies
+-- migration version 0004 with `0004_identity_roots_and_rosters.sql`;
+-- `sqlx::migrate!` requires unique contiguous versions.
+--
+-- Migrations 0001..0004 remain byte-identical: this file ONLY adds columns,
 -- CHECK constraints, and indexes via ALTER TABLE / CREATE INDEX IF NOT
 -- EXISTS. It never re-creates accounts, sessions, device_public_keys, or
 -- device_rosters (those tables already exist in 0001).

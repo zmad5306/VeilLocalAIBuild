@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use veil_core::{ResourceId, WorkspaceId};
+use veil_core::{ResourceId, UserId, WorkspaceId};
 use zeroize::Zeroizing;
 
 use crate::error::{ErrorCode, ServerError};
@@ -368,9 +368,54 @@ impl std::fmt::Debug for PasswordHash {
     }
 }
 
+/// A pinned user identity root key (`RSK_u`) for one root generation.
+///
+/// Root pinning is trust-on-first-use and IMMUTABLE per
+/// `(user_id, root_generation)`: the first verified pin wins, an identical
+/// re-pin is accepted as a no-op, and a conflicting pin for the same tuple is
+/// rejected with `409 CONFLICT`. Both
+/// [`crate::store::IdentityStore`] backends enforce this inside their single
+/// atomic critical section (L1 `identity_root_keys` lock in
+/// `PostgresIdentityStore`, a single `RwLock` write guard in
+/// `InMemoryIdentityStore`), AFTER the caller has strict-Ed25519-verified the
+/// binding statement via [`crate::verify::verify_device_roster_statement`].
+///
+/// Zero-knowledge boundary: only the 32-byte public root key is stored — never
+/// a private key, plaintext, filename, or folder path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityRootKey {
+    /// Owner of the root key pair.
+    pub user_id: UserId,
+    /// Monotonic root key generation (>= 1).
+    pub root_generation: u64,
+    /// The 32-byte Ed25519 identity root public key (`RSK_u`).
+    pub root_pk: [u8; 32],
+}
+
+/// A persisted, strictly verified `DeviceRosterStatement` row.
+///
+/// `statement_raw_bytes` holds the exact canonical signed statement bytes that
+/// verified successfully against the pinned root key; both backends only ever
+/// persist bytes that passed the shared strict verifier in
+/// [`crate::verify::verify_device_roster_statement`] BEFORE any lock was
+/// acquired. `roster_seq` is strictly monotonic per `(user_id, roster_seq)` —
+/// a rollback or replay is rejected with `409 CONFLICT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRosterRecord {
+    /// Owner of the roster.
+    pub user_id: UserId,
+    /// Root key generation the roster was signed under.
+    pub root_generation: u64,
+    /// Strictly monotonic roster sequence number (>= 1).
+    pub roster_seq: u64,
+    /// Exact canonical signed-statement bytes (verified strict Ed25519).
+    pub statement_raw_bytes: Vec<u8>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{WkekEpoch, WkekEpochStatus};
+    use crate::error::{ErrorCode, ServerError};
 
     #[test]
     fn wkek_epoch_status_variants_are_distinct() {
@@ -399,6 +444,20 @@ mod tests {
                 Some(crate::error::ErrorCode::InvalidInput)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn identity_root_key_is_backend_neutral_value() -> Result<(), ServerError> {
+        let user_id = veil_core::UserId::new("user-identity-1")
+            .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
+        let key = super::IdentityRootKey {
+            user_id,
+            root_generation: 1,
+            root_pk: [7u8; 32],
+        };
+        assert_eq!(key.root_pk, [7u8; 32]);
+        assert_eq!(key, key);
         Ok(())
     }
 
@@ -439,6 +498,21 @@ mod tests {
             PasswordHash::new("").err().map(|e| e.code()),
             Some(crate::error::ErrorCode::InvalidInput)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn device_roster_record_holds_verified_bytes_only() -> Result<(), ServerError> {
+        let user_id = veil_core::UserId::new("user-identity-1")
+            .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
+        let record = super::DeviceRosterRecord {
+            user_id,
+            root_generation: 1,
+            roster_seq: 3,
+            statement_raw_bytes: vec![0xab; 8],
+        };
+        assert_eq!(record.roster_seq, 3);
+        assert_eq!(record.statement_raw_bytes.len(), 8);
         Ok(())
     }
 }

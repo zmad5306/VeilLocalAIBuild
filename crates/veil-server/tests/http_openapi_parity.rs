@@ -24,8 +24,8 @@ use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 use veil_crypto::blob_stream::OpaqueBlobName;
 use veil_crypto::kem_wrap::{unwrap_key, wrap_key, HybridRecipientKeypair, UnwrapPolicy};
 use veil_crypto::signing::{
-    CanonicalStatement, SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement,
-    WorkspaceMember, WorkspaceRole,
+    CanonicalStatement, DeviceRecord, DeviceRosterStatement, DeviceStatus, SignedStatement,
+    WkekEpochCommitment, WorkspaceAuthorityStatement, WorkspaceMember, WorkspaceRole,
 };
 use veil_server::error::{ErrorCode, ServerError};
 use veil_server::http::{build_router, mounted_routes, AppState, DynKeyVaultStore, MAX_BODY_BYTES};
@@ -786,6 +786,122 @@ fn openapi_document_declares_bearer_security_scheme_and_error_codes() -> TestRes
     Ok(())
 }
 
+/// Issue #90 — the OpenAPI document must document the expanded
+/// `CommitmentResponse` schema (all 9 required fields with exact types) and
+/// the `limit`/`after_revision` bounded-pagination query parameters on
+/// GET /v1/workspaces/{id}/resources/{res}/commitment, matching the live
+/// handler contract in `veil_server::http`.
+#[test]
+fn openapi_commitment_response_schema_and_pagination_parity() -> TestResult {
+    let doc = openapi_document()?;
+    let schema = &doc["components"]["schemas"]["CommitmentResponse"];
+    let required = schema["required"]
+        .as_array()
+        .ok_or_else(|| fail("CommitmentResponse missing required array"))?;
+    let expected_required = [
+        "workspace_id",
+        "resource_id",
+        "revision",
+        "raw_bytes_hex",
+        "opaque_blob_id",
+        "blob_sha256_hex",
+        "prev_blob_sha256_hex",
+        "key_version",
+        "authority_seq",
+    ];
+    check(
+        required.len() == expected_required.len(),
+        format!("CommitmentResponse must require exactly {expected_required:?}, got {required:?}"),
+    )?;
+    for field in expected_required {
+        check(
+            required.iter().any(|v| v == field),
+            format!("CommitmentResponse must require {field}"),
+        )?;
+    }
+    // Exact types: string-typed hex/id fields vs integer-typed counters.
+    for field in [
+        "workspace_id",
+        "resource_id",
+        "raw_bytes_hex",
+        "opaque_blob_id",
+    ] {
+        check(
+            schema["properties"][field]["type"] == "string",
+            format!("CommitmentResponse.{field} must be a string"),
+        )?;
+    }
+    for field in ["blob_sha256_hex", "prev_blob_sha256_hex"] {
+        let prop = &schema["properties"][field];
+        check(
+            prop["type"] == "string" && prop["pattern"] == "^[0-9a-f]{64}$",
+            format!("CommitmentResponse.{field} must be 64-char lowercase hex"),
+        )?;
+    }
+    for field in ["revision", "key_version", "authority_seq"] {
+        check(
+            schema["properties"][field]["type"] == "integer",
+            format!("CommitmentResponse.{field} must be an integer"),
+        )?;
+    }
+
+    // GET commitment documents `limit` and `after_revision` query parameters
+    // with the exact documented bounds.
+    let params = doc["paths"]["/v1/workspaces/{id}/resources/{res}/commitment"]["get"]
+        ["parameters"]
+        .as_array()
+        .ok_or_else(|| fail("GET commitment missing parameters array"))?;
+    let mut limit_param: Option<&Value> = None;
+    let mut after_param: Option<&Value> = None;
+    for param in params {
+        match param["name"].as_str() {
+            Some("limit") => {
+                check(
+                    limit_param.is_none(),
+                    "duplicate limit query parameter documented",
+                )?;
+                limit_param = Some(param);
+            }
+            Some("after_revision") => {
+                check(
+                    after_param.is_none(),
+                    "duplicate after_revision query parameter documented",
+                )?;
+                after_param = Some(param);
+            }
+            _ => {}
+        }
+    }
+    let limit_param = limit_param.ok_or_else(|| fail("GET commitment missing limit parameter"))?;
+    let after_param =
+        after_param.ok_or_else(|| fail("GET commitment missing after_revision parameter"))?;
+    for param in [limit_param, after_param] {
+        check(
+            param["in"] == "query",
+            "pagination parameters must be query parameters",
+        )?;
+        check(
+            param["required"] == false,
+            "pagination parameters must be optional",
+        )?;
+        check(
+            param["schema"]["type"] == "integer",
+            "pagination parameters must be integers",
+        )?;
+    }
+    check(
+        limit_param["schema"]["minimum"] == 1
+            && limit_param["schema"]["maximum"] == veil_server::store::MAX_COMMITMENT_PAGE_LIMIT
+            && limit_param["schema"]["default"] == veil_server::store::DEFAULT_COMMITMENT_PAGE_LIMIT,
+        "limit must document minimum 1, maximum MAX_COMMITMENT_PAGE_LIMIT, default DEFAULT_COMMITMENT_PAGE_LIMIT",
+    )?;
+    check(
+        after_param["schema"]["minimum"] == 1,
+        "after_revision must document minimum 1",
+    )?;
+    Ok(())
+}
+
 /// The EXACT documented HTTP response status set for every mounted
 /// `(method, path)` route, derived from the handler contracts in
 /// `veil_server::http` (not from substring heuristics). An empty slice means
@@ -822,6 +938,16 @@ fn expected_response_statuses(method: &str, path: &str) -> &'static [&'static st
         ("GET", "/v1/workspaces/{id}/resources/{res}/commitment") => {
             &["200", "400", "401", "403", "404"]
         }
+        // Issue #91 — identity routes documented in docs/openapi/veil-server-v1.json.
+        // Issue #91 — identity root pinning: 201 on success, 400 for malformed
+        // input, 409 when a conflicting root_pk is already pinned TOFU.
+        ("POST", "/v1/identity/root") => &["201", "400", "401", "403", "409"],
+        // Issue #91 — signed DeviceRosterStatement persistence: 404 when the
+        // user root is unpinned, 403 on failed strict Ed25519 verification,
+        // 409 on a non-monotonic roster_seq or root-generation mismatch.
+        ("POST", "/v1/identity/roster") => &["201", "400", "401", "403", "404", "409"],
+        // Issue #91 — latest verified roster read: 404 when unknown.
+        ("GET", "/v1/identity/roster/{user}") => &["200", "400", "401", "403", "404"],
         _ => &[],
     }
 }
@@ -1857,6 +1983,138 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             )?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // -----------------------------------------------------------------
+            // Issue #90 — GET /commitment bounded pagination and the expanded
+            // CommitmentResponse schema.
+            // -----------------------------------------------------------------
+            // Default page: all 3 revisions, ascending, with the full 9-field
+            // schema and 64-char lowercase hex chain ratchet.
+            let req = authed_req("GET", &uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for default commitment page, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            let list = json
+                .as_array()
+                .ok_or_else(|| fail("commitment list array"))?;
+            check(list.len() == 3, "default page must return the full chain")?;
+            for (idx, expected_rev) in [1u64, 2, 3].into_iter().enumerate() {
+                let item = &list[idx];
+                check(
+                    item["revision"] == expected_rev,
+                    format!("GET page must be ascending by revision at index {idx}"),
+                )?;
+                for field in [
+                    "workspace_id",
+                    "resource_id",
+                    "revision",
+                    "raw_bytes_hex",
+                    "opaque_blob_id",
+                    "blob_sha256_hex",
+                    "prev_blob_sha256_hex",
+                    "key_version",
+                    "authority_seq",
+                ] {
+                    check(
+                        item[field].is_string() || item[field].is_u64(),
+                        format!("CommitmentResponse item must carry {field}"),
+                    )?;
+                }
+                for field in ["blob_sha256_hex", "prev_blob_sha256_hex"] {
+                    let hex = item[field]
+                        .as_str()
+                        .ok_or_else(|| fail(format!("missing {field}")))?;
+                    check(
+                        hex.len() == 64
+                            && hex
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                        format!("{field} must be 64-char lowercase hex"),
+                    )?;
+                }
+            }
+            // Chain ratchet: rev N+1 prev == rev N blob digest.
+            check(
+                list[1]["prev_blob_sha256_hex"] == list[0]["blob_sha256_hex"],
+                "rev 2 prev digest must equal rev 1 blob digest",
+            )?;
+            check(
+                list[2]["prev_blob_sha256_hex"] == list[1]["blob_sha256_hex"],
+                "rev 3 prev digest must equal rev 2 blob digest",
+            )?;
+
+            // First page truncated to exactly one row.
+            let req = authed_req("GET", &format!("{uri}?limit=1"), Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for limit=1 page, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            let page = json.as_array().ok_or_else(|| fail("page array"))?;
+            check(
+                page.len() == 1 && page[0]["revision"] == 1,
+                "limit=1 must return revision 1 only",
+            )?;
+
+            // Cursor continuation: after_revision=1 returns revisions 2 and 3.
+            let req = authed_req("GET", &format!("{uri}?after_revision=1"), Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for after_revision=1 page, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            let page = json.as_array().ok_or_else(|| fail("page array"))?;
+            check(
+                page.len() == 2,
+                "after_revision=1 must return revisions 2 and 3",
+            )?;
+            check(
+                page[0]["revision"] == 2 && page[1]["revision"] == 3,
+                "cursor continuation ordering",
+            )?;
+
+            // Cursor past the last revision -> empty page.
+            let req = authed_req("GET", &format!("{uri}?after_revision=3"), Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for past-the-end page, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json.as_array().is_some_and(|arr| arr.is_empty()),
+                "cursor past the end must be empty",
+            )?;
+
+            // Negative-case matrix: every malformed pagination query fails closed
+            // with 400 INVALID_INPUT BEFORE any store call.
+            for query in [
+                "limit=0",
+                "limit=-1",
+                "limit=501",
+                "limit=abc",
+                "limit=",
+                "limit=+1",
+                "limit=1&limit=2",
+                "after_revision=0",
+                "after_revision=-1",
+                "after_revision=abc",
+                "after_revision=",
+                "after_revision=9223372036854775808",
+                "after_revision=1&after_revision=2",
+                "unexpected=1",
+                "limit=1&unexpected=1",
+                "limit",
+            ] {
+                let req = authed_req("GET", &format!("{uri}?{query}"), Body::empty())?;
+                let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+                assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+            }
             Ok(())
         })
     })
@@ -3107,4 +3365,244 @@ async fn backend_matrix_http_keys_rotate_staleness_enforcement() -> TestResult {
         })
     })
     .await
+}
+
+// ---------------------------------------------------------------------------
+// Issue #91 — HTTP-level integration tests for the identity routes:
+// POST /v1/identity/root, POST /v1/identity/roster,
+// GET /v1/identity/roster/{user}.
+// ---------------------------------------------------------------------------
+
+/// Deterministic Ed25519 signer derived from a seed byte (used to sign
+/// `DeviceRosterStatement` transcripts in the identity route tests).
+fn identity_signer(seed: u8) -> TestResult<SigningKey> {
+    let mut seed_bytes = [0u8; 32];
+    seed_bytes[0] = seed;
+    Ok(SigningKey::from_bytes(&seed_bytes))
+}
+
+/// Build the canonical signed `DeviceRosterStatement` wire bytes for the given
+/// signer / user / generation / roster sequence.
+fn signed_roster_bytes(
+    signer: &SigningKey,
+    user: &str,
+    root_generation: u64,
+    roster_seq: u64,
+) -> TestResult<Vec<u8>> {
+    let device = DeviceRecord {
+        device_id: DeviceId::new("device-http-1").map_err(|_| fail("valid device id"))?,
+        x25519_pk: [0x11u8; 32],
+        ml_kem_ek: [0x22u8; 1184],
+        ed25519_dpk: [0x33u8; 32],
+        status: DeviceStatus::Active,
+    };
+    let statement = DeviceRosterStatement {
+        user_id: UserId::new(user).map_err(|_| fail("valid user id"))?,
+        root_generation,
+        roster_seq,
+        devices: vec![device],
+    };
+    SignedStatement::sign(signer, statement)
+        .map_err(|_| fail("sign device roster"))?
+        .encode()
+        .map_err(|_| fail("encode signed device roster"))
+}
+
+/// Router wired with a fresh [`InMemoryIdentityStore`] for the identity route
+/// tests.
+fn identity_app() -> TestResult<Router> {
+    app(Arc::new(InMemoryKeyVaultStore::new()))
+}
+
+/// POST /v1/identity/root happy path + input validation matrix.
+#[tokio::test]
+async fn http_identity_root_pin_matrix() -> TestResult {
+    let app = identity_app()?;
+    let signer = identity_signer(0x42)?;
+    let pk_hex = hex_encode(&signer.verifying_key().to_bytes());
+    let body =
+        format!(r#"{{"user_id":"user-http-1","root_generation":1,"root_pk_hex":"{pk_hex}"}}"#);
+
+    // 201 on the first pin.
+    let req = authed_req("POST", "/v1/identity/root", Body::from(body.clone()))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    check(
+        status == StatusCode::CREATED,
+        format!("expected 201 for first root pin, got {status}"),
+    )?;
+    assert_no_leakage(&resp_body)?;
+
+    // 409 on a conflicting re-pin with a DIFFERENT key for the same
+    // (user, root_generation).
+    let other = identity_signer(0x43)?;
+    let other_pk = hex_encode(&other.verifying_key().to_bytes());
+    let conflicting =
+        format!(r#"{{"user_id":"user-http-1","root_generation":1,"root_pk_hex":"{other_pk}"}}"#);
+    let req = authed_req("POST", "/v1/identity/root", Body::from(conflicting))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::CONFLICT, "CONFLICT")?;
+
+    // 400 malformed hex.
+    let bad_hex = r#"{"user_id":"user-http-1","root_generation":1,"root_pk_hex":"zz"}"#;
+    let req = authed_req("POST", "/v1/identity/root", Body::from(bad_hex))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // 400 short pk (not 32 bytes).
+    let short_pk = r#"{"user_id":"user-http-1","root_generation":1,"root_pk_hex":"aabb"}"#;
+    let req = authed_req("POST", "/v1/identity/root", Body::from(short_pk))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // 400 root_generation = 0 (below the >= 1 floor).
+    let zero_gen =
+        format!(r#"{{"user_id":"user-http-2","root_generation":0,"root_pk_hex":"{pk_hex}"}}"#);
+    let req = authed_req("POST", "/v1/identity/root", Body::from(zero_gen))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // 400 i64-overflowing root_generation.
+    let overflow_gen = format!(
+        r#"{{"user_id":"user-http-2","root_generation":99999999999999999999999,"root_pk_hex":"{pk_hex}"}}"#
+    );
+    let req = authed_req("POST", "/v1/identity/root", Body::from(overflow_gen))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // 400 deny_unknown_fields: extra fields fail closed.
+    let extra_field = format!(
+        r#"{{"user_id":"user-http-3","root_generation":1,"root_pk_hex":"{pk_hex}","extra":true}}"#
+    );
+    let req = authed_req("POST", "/v1/identity/root", Body::from(extra_field))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // 401 missing bearer token.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/identity/root")
+        .header("content-type", "application/json")
+        .body(Body::from(body.clone()))
+        .map_err(|_| fail("build unauthed root request"))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
+
+    Ok(())
+}
+
+/// POST /v1/identity/roster + GET /v1/identity/roster/{user} behavior matrix.
+#[tokio::test]
+async fn http_identity_roster_matrix() -> TestResult {
+    let app = identity_app()?;
+    let signer = identity_signer(0x42)?;
+    let pk_hex = hex_encode(&signer.verifying_key().to_bytes());
+
+    // 404 for an unpinned user before any root pin exists.
+    let raw = signed_roster_bytes(&signer, "user-http-4", 1, 1)?;
+    let roster_body = format!(
+        r#"{{"user_id":"user-http-4","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+        hex_encode(&raw)
+    );
+    let req = authed_req(
+        "POST",
+        "/v1/identity/roster",
+        Body::from(roster_body.clone()),
+    )?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+
+    // 400 request.root_generation = 0 rejected upfront.
+    let zero_gen_body = format!(
+        r#"{{"user_id":"user-http-4","root_generation":0,"raw_bytes_hex":"{}"}}"#,
+        hex_encode(&raw)
+    );
+    let req = authed_req("POST", "/v1/identity/roster", Body::from(zero_gen_body))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // Pin the root, then persist the roster: 201.
+    let pin_body =
+        format!(r#"{{"user_id":"user-http-4","root_generation":1,"root_pk_hex":"{pk_hex}"}}"#);
+    let req = authed_req("POST", "/v1/identity/root", Body::from(pin_body))?;
+    let (status, _) = send(app.clone(), req).await?;
+    check(
+        status == StatusCode::CREATED,
+        format!("expected 201 for root pin, got {status}"),
+    )?;
+
+    let req = authed_req(
+        "POST",
+        "/v1/identity/roster",
+        Body::from(roster_body.clone()),
+    )?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    check(
+        status == StatusCode::CREATED,
+        format!("expected 201 for first roster, got {status}"),
+    )?;
+    assert_no_leakage(&resp_body)?;
+
+    // 409 on a non-monotonic roster_seq (duplicate seq 1).
+    let req = authed_req("POST", "/v1/identity/roster", Body::from(roster_body))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::CONFLICT, "CONFLICT")?;
+
+    // 403 forged statement signed by a DIFFERENT key against the pinned
+    // root (strict Ed25519 verification against expected_root_pk).
+    let forged = signed_roster_bytes(&identity_signer(0x99)?, "user-http-4", 1, 2)?;
+    let forged_body = format!(
+        r#"{{"user_id":"user-http-4","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+        hex_encode(&forged)
+    );
+    let req = authed_req("POST", "/v1/identity/roster", Body::from(forged_body))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(
+        status,
+        &resp_body,
+        StatusCode::FORBIDDEN,
+        "VERIFICATION_FAILED",
+    )?;
+
+    // 400 malformed hex in raw_bytes_hex.
+    let bad_hex_body = r#"{"user_id":"user-http-4","root_generation":1,"raw_bytes_hex":"zz"}"#;
+    let req = authed_req("POST", "/v1/identity/roster", Body::from(bad_hex_body))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+    // GET /v1/identity/roster/{user} -> 200 with the persisted bytes.
+    let req = authed_req("GET", "/v1/identity/roster/user-http-4", Body::empty())?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    check(
+        status == StatusCode::OK,
+        format!("expected 200 for roster fetch, got {status}"),
+    )?;
+    assert_no_leakage(&resp_body)?;
+    let json: Value = serde_json::from_slice(&resp_body).map_err(|_| fail("json body"))?;
+    let raw_hex = json["raw_bytes_hex"]
+        .as_str()
+        .ok_or_else(|| fail("raw_bytes_hex string"))?;
+    check(
+        raw_hex == hex_encode(&raw),
+        "GET roster must return the persisted statement bytes",
+    )?;
+
+    // GET unknown user -> 404.
+    let req = authed_req(
+        "GET",
+        "/v1/identity/roster/user-http-unknown",
+        Body::empty(),
+    )?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
+
+    // GET without a bearer token -> 401.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/identity/roster/user-http-4")
+        .body(Body::empty())
+        .map_err(|_| fail("build unauthed roster request"))?;
+    let (status, resp_body) = send(app.clone(), req).await?;
+    assert_status_and_error(status, &resp_body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
+
+    Ok(())
 }

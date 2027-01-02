@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use veil_server::config::ServerConfig;
 use veil_server::http::{build_router, AppState};
-use veil_server::{InMemoryKeyVaultStore, PostgresKeyVaultStore};
+use veil_server::{
+    InMemoryAccountIdentityStore, InMemoryIdentityStore, InMemoryKeyVaultStore,
+    PostgresAccountIdentityStore, PostgresIdentityStore, PostgresKeyVaultStore,
+};
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -37,11 +40,23 @@ async fn run() -> veil_server::error::Result<()> {
     let bind_addr = config.bind_addr.clone();
     let state = if let Some(database_url) = config.database_url.as_deref() {
         let store = PostgresKeyVaultStore::connect(database_url).await?;
-        AppState::new(Arc::new(store), &config)?
+        let identity_store = PostgresIdentityStore::from_pool(store.pool().clone());
+        let account_identity_store = PostgresAccountIdentityStore::from_pool(store.pool().clone());
+        AppState::with_identity_store(
+            Arc::new(store),
+            Arc::new(identity_store),
+            Arc::new(account_identity_store),
+            &config,
+        )?
     } else if config.allow_in_memory {
         // Dev-only opt-in; `ServerConfig::from_env` already refused this in
         // non-debug builds.
-        AppState::new(Arc::new(InMemoryKeyVaultStore::new()), &config)?
+        AppState::with_identity_store(
+            Arc::new(InMemoryKeyVaultStore::new()),
+            Arc::new(InMemoryIdentityStore::new()),
+            Arc::new(InMemoryAccountIdentityStore::new()),
+            &config,
+        )?
     } else {
         return Err(veil_server::error::ServerError::new(
             veil_server::error::ErrorCode::InvalidInput,

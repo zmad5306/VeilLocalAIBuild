@@ -260,7 +260,7 @@
     "/v1/workspaces/{id}/resources/{res}/envelopes": {
       "post": {
         "summary": "Store a wrapped key envelope",
-        "description": "Stores a resource-scoped DEK wrapped key envelope addressed to the exact (workspace, resource, epoch, device) tuple. Inside ONE atomic critical section the store enforces, in strict L4 -> L5 order: (a) the workspace's current WKEK epoch gate — an absent, STALE, or superseded epoch fails closed with 409 WKEK_EPOCH_STALE; (b) the opaque resource must be registered — an unregistered resource fails closed with 404 NOT_FOUND and no state mutation; (c) the one-way blob commitment ratchet — a committed resource (revision > 0 or a head blob digest) fails closed with 409 BLOB_COMMITMENT_REQUIRED; (d) the immutable insert — a duplicate (workspace, resource, epoch, device) tuple fails closed with 409 CONFLICT. Envelopes written here are never mixed with the workspace-scoped WKEK rotation envelope namespace written by the epoch bootstrap and rotation routes.",
+        "description": "Stores a resource-scoped DEK wrapped key envelope addressed to the exact (workspace, resource, epoch, device) tuple. Inside ONE atomic critical section the store enforces, in strict L4 -> L5 order: (a) the workspace's current WKEK epoch gate \u2014 an absent, STALE, or superseded epoch fails closed with 409 WKEK_EPOCH_STALE; (b) the opaque resource must be registered \u2014 an unregistered resource fails closed with 404 NOT_FOUND and no state mutation; (c) the one-way blob commitment ratchet \u2014 a committed resource (revision > 0 or a head blob digest) fails closed with 409 BLOB_COMMITMENT_REQUIRED; (d) the immutable insert \u2014 a duplicate (workspace, resource, epoch, device) tuple fails closed with 409 CONFLICT. Envelopes written here are never mixed with the workspace-scoped WKEK rotation envelope namespace written by the epoch bootstrap and rotation routes.",
         "operationId": "postWrappedKeyEnvelope",
         "parameters": [
           {
@@ -363,6 +363,30 @@
           },
           {
             "$ref": "#/components/parameters/ResourceId"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of commitment rows to return. Strictly validated at the HTTP boundary: zero, negative, non-numeric, duplicate, or above-maximum values are rejected with 400 INVALID_INPUT before any store call.",
+            "schema": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          },
+          {
+            "name": "after_revision",
+            "in": "query",
+            "required": false,
+            "description": "Cursor for keyset pagination: return only commitments with revision strictly greater than this value, ordered by ascending revision. Zero, negative, non-numeric, duplicate, or malformed values are rejected with 400 INVALID_INPUT.",
+            "schema": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 1
+            }
           }
         ],
         "responses": {
@@ -567,7 +591,7 @@
             "$ref": "#/components/responses/Conflict"
           },
           "201": {
-            "description": "201 Created: the FIRST registration of the resource (revision 0 before the first commitment). Every subsequent PUT of the same resource is rejected with 409 BLOB_COMMITMENT_REQUIRED by the store's one-way ratchet — the row is admitted exactly once.",
+            "description": "201 Created: the FIRST registration of the resource (revision 0 before the first commitment). Every subsequent PUT of the same resource is rejected with 409 BLOB_COMMITMENT_REQUIRED by the store's one-way ratchet \u2014 the row is admitted exactly once.",
             "content": {
               "application/json": {
                 "schema": {
@@ -672,6 +696,137 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/identity/root": {
+      "post": {
+        "summary": "Pin a user identity root key (TOFU)",
+        "description": "Pins RSK_u TOFU immutably for one (user_id, root_generation) tuple. Identical re-pins are idempotent; a conflicting root key for the same tuple fails closed with 409 CONFLICT.",
+        "operationId": "postIdentityRoot",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "description": "IdentityRootRequest JSON object (deny_unknown_fields).",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdentityRootRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Root key pinned (or idempotent re-pin of an identical key).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityRootResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/v1/identity/roster": {
+      "post": {
+        "summary": "Persist a signed DeviceRosterStatement",
+        "description": "Pre-lock root lookup fails closed with 404 when the user root is unpinned; strict Ed25519 verification runs before any lock (403 VERIFICATION_FAILED); non-monotonic roster_seq or root-generation mismatch fails closed with 409 CONFLICT.",
+        "operationId": "postIdentityRoster",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "description": "IdentityRosterRequest JSON object (deny_unknown_fields).",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IdentityRosterRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Roster statement persisted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceRosterResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/v1/identity/roster/{user}": {
+      "get": {
+        "summary": "Fetch the latest verified device roster",
+        "description": "Returns the latest persisted, strictly verified signed DeviceRosterStatement for the user; 404 NOT_FOUND when unknown.",
+        "operationId": "getIdentityRoster",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "description": "Identifier of the roster owner.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest verified roster.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceRosterResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -858,7 +1013,12 @@
           "workspace_id",
           "resource_id",
           "revision",
-          "raw_bytes_hex"
+          "raw_bytes_hex",
+          "opaque_blob_id",
+          "blob_sha256_hex",
+          "prev_blob_sha256_hex",
+          "key_version",
+          "authority_seq"
         ],
         "properties": {
           "workspace_id": {
@@ -874,6 +1034,30 @@
           "raw_bytes_hex": {
             "type": "string",
             "description": "Exact canonical signed-statement bytes that verified successfully."
+          },
+          "opaque_blob_id": {
+            "type": "string",
+            "description": "Opaque storage blob identifier from the verified signed transcript."
+          },
+          "blob_sha256_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Hex-encoded SHA-256 digest of the committed blob (64 lowercase hex characters)."
+          },
+          "prev_blob_sha256_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Hex-encoded SHA-256 digest of the previous committed blob (64 lowercase hex characters; zero-filled before revision 1)."
+          },
+          "key_version": {
+            "type": "integer",
+            "format": "uint64",
+            "description": "WKEK key version the commitment is bound to."
+          },
+          "authority_seq": {
+            "type": "integer",
+            "format": "uint64",
+            "description": "Authority sequence of the signing statement."
           }
         }
       },
@@ -1012,6 +1196,108 @@
           "envelope_bytes_hex": {
             "type": "string",
             "pattern": "^[0-9a-fA-F]*$"
+          }
+        }
+      },
+      "IdentityRootRequest": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "root_generation",
+          "root_pk_hex"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "description": "Identifier of the root key owner."
+          },
+          "root_generation": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "Monotonic root key generation (>= 1)."
+          },
+          "root_pk_hex": {
+            "type": "string",
+            "description": "Hex-encoded 32-byte Ed25519 identity root public key."
+          }
+        }
+      },
+      "IdentityRootResponse": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "root_generation",
+          "root_pk_hex"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "description": "Identifier of the root key owner."
+          },
+          "root_generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Root key generation that was pinned."
+          },
+          "root_pk_hex": {
+            "type": "string",
+            "description": "Hex-encoded 32-byte identity root public key."
+          }
+        }
+      },
+      "IdentityRosterRequest": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "root_generation",
+          "raw_bytes_hex"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "description": "Identifier of the roster owner."
+          },
+          "root_generation": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1,
+            "description": "Root key generation the statement is bound to (>= 1)."
+          },
+          "raw_bytes_hex": {
+            "type": "string",
+            "description": "Hex-encoded canonical signed DeviceRosterStatement bytes."
+          }
+        }
+      },
+      "DeviceRosterResponse": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "root_generation",
+          "roster_seq",
+          "raw_bytes_hex"
+        ],
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "description": "Identifier of the roster owner."
+          },
+          "root_generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Root key generation the roster was signed under."
+          },
+          "roster_seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Strictly monotonic roster sequence number."
+          },
+          "raw_bytes_hex": {
+            "type": "string",
+            "description": "Hex-encoded canonical signed-statement bytes."
           }
         }
       }

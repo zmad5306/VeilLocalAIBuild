@@ -10,25 +10,26 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use veil_core::{DeviceId, ResourceId, WorkspaceId};
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId};
 
 use veil_crypto::signing::DeviceRosterStatement;
 
 use crate::error::{ErrorCode, Result};
 
 use crate::store::{
-    check_authority_transition, check_blob_commitment, check_roster_monotonic, conflict,
-    epoch_is_stale, lock_identity_state, now_epoch_seconds, read_identity_state, unauthorized,
-    validate_device_key, validate_roster_binding, validate_rotation_envelopes,
-    validate_session_creation, verify_authority_statement_input, verify_blob_freshness_input,
-    verify_roster_submission, AccountId, AccountRegistration, DevicePublicKeyRecord, DeviceStatus,
-    IdentityAccount, IdentitySessionState, IdentityStore, KeyVaultStore, RosterSubmission,
-    SessionCreation, SessionId, SessionRecord, SessionStore, SessionTokenKey,
+    check_authority_transition, check_blob_commitment, check_roster_monotonic,
+    check_roster_transition, conflict, epoch_is_stale, lock_identity_state, now_epoch_seconds,
+    read_identity_state, unauthorized, validate_device_key, validate_root_pk,
+    validate_roster_binding, validate_rotation_envelopes, validate_session_creation,
+    verify_authority_statement_input, verify_blob_freshness_input, verify_device_roster_input,
+    verify_roster_submission, AccountId, AccountIdentityStore, AccountRegistration,
+    DevicePublicKeyRecord, DeviceStatus, IdentityAccount, IdentitySessionState, KeyVaultStore,
+    RosterSubmission, SessionCreation, SessionId, SessionRecord, SessionStore, SessionTokenKey,
 };
 use crate::types::{
     AccountHandle, AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    OpaqueResource, RotationPolicy, SessionTokenHash, WkekEpoch, WkekEpochCommitmentRecord,
-    WkekEpochRotation, WkekEpochStatus, WrappedKeyEnvelope,
+    DeviceRosterRecord, IdentityRootKey, OpaqueResource, RotationPolicy, SessionTokenHash,
+    WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus, WrappedKeyEnvelope,
 };
 use crate::verify::{decode_wkek_epoch_version, verify_wkek_epoch_commitment};
 
@@ -540,16 +541,163 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         &self,
         workspace_id: WorkspaceId,
         resource_id: ResourceId,
+        limit: u32,
+        after_revision: Option<u64>,
     ) -> Result<Vec<BlobFreshnessCommitment>> {
+        let after = crate::store::validate_commitment_page(limit, after_revision)?;
         let state = self
             .state
             .read()
             .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
-        Ok(state
+        let rows: Vec<BlobFreshnessCommitment> = state
             .blob_freshness_commitments
             .get(&(workspace_id, resource_id))
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|commitment| commitment.revision as i64 > after)
+            .take(limit as usize)
+            .collect();
+        Ok(rows)
+    }
+}
+
+/// In-memory [`AccountIdentityStore`] backend used for tests and local parity
+/// runs.
+///
+/// Uses the same `std::sync::RwLock` discipline as
+/// [`InMemoryKeyVaultStore`]: strict Ed25519 verification runs BEFORE any lock
+/// is acquired, and no lock is ever held across an `.await` point.
+#[derive(Default)]
+pub struct InMemoryIdentityStore {
+    state: RwLock<IdentityMemoryState>,
+}
+
+#[derive(Default)]
+struct IdentityMemoryState {
+    /// L1: pinned identity root keys keyed by (user, root_generation).
+    roots: BTreeMap<(UserId, u64), IdentityRootKey>,
+    /// L2: strictly monotonic signed device rosters keyed by user.
+    rosters: BTreeMap<UserId, Vec<DeviceRosterRecord>>,
+}
+
+impl InMemoryIdentityStore {
+    /// Construct an empty in-memory identity store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acquire the exclusive state guard for a compound read-modify-write
+    /// critical section. Poisoned locks are rejected fail-closed with
+    /// [`ErrorCode::Internal`]; state is NEVER silently rebuilt.
+    fn lock_state(&self) -> Result<std::sync::RwLockWriteGuard<'_, IdentityMemoryState>> {
+        self.state
+            .write()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))
+    }
+}
+
+impl crate::store::IdentityStore for InMemoryIdentityStore {
+    async fn pin_identity_root(
+        &self,
+        user_id: &UserId,
+        root_generation: u64,
+        root_pk: &[u8; 32],
+    ) -> Result<IdentityRootKey> {
+        // Validate the root key BEFORE acquiring any lock — identical rule to
+        // the PostgreSQL backend.
+        validate_root_pk(root_pk)?;
+        crate::store::i64_bound(root_generation)?;
+        if root_generation < 1 {
+            return Err(crate::store::invalid_input());
+        }
+        let mut state = self.lock_state()?;
+        let key = (user_id.clone(), root_generation);
+        // TOFU immutability: an identical re-pin is idempotent; a conflicting
+        // root_pk for the same tuple is rejected fail-closed.
+        if let Some(existing) = state.roots.get(&key) {
+            if existing.root_pk != *root_pk {
+                return Err(crate::store::identity_conflict());
+            }
+            return Ok(existing.clone());
+        }
+        let record = IdentityRootKey {
+            user_id: user_id.clone(),
+            root_generation,
+            root_pk: *root_pk,
+        };
+        state.roots.insert(key, record.clone());
+        Ok(record)
+    }
+
+    async fn get_identity_root(
+        &self,
+        user_id: &UserId,
+        root_generation: u64,
+    ) -> Result<IdentityRootKey> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .roots
+            .get(&(user_id.clone(), root_generation))
+            .cloned()
+            .ok_or_else(crate::store::not_found)
+    }
+
+    async fn put_device_roster(
+        &self,
+        user_id: &UserId,
+        raw_bytes: &[u8],
+        expected_root_pk: &[u8; 32],
+    ) -> Result<DeviceRosterRecord> {
+        // Strict Ed25519 verification runs STRICTLY BEFORE any lock is
+        // acquired: forged, truncated, trailing-byte, malleable, or wrong-key
+        // statements never mutate state.
+        let statement = verify_device_roster_input(raw_bytes, expected_root_pk)?;
+        // The caller-supplied expected root key must equal the pinned root for
+        // the statement's root generation (fail closed on unbound writes).
+        validate_root_pk(expected_root_pk)?;
+        let mut state = self.lock_state()?;
+        let pinned = state
+            .roots
+            .get(&(user_id.clone(), statement.root_generation))
+            .map(|record| (record.root_generation, record.root_pk));
+        let (pinned_pk_generation, pinned_pk) = pinned.ok_or_else(crate::store::not_found)?;
+        if pinned_pk != *expected_root_pk {
+            return Err(crate::store::identity_conflict());
+        }
+        let stored_max = state
+            .rosters
+            .get(user_id)
+            .and_then(|rows| rows.iter().map(|record| record.roster_seq).max());
+        check_roster_transition(&statement, user_id, Some(pinned_pk_generation), stored_max)?;
+        let record = DeviceRosterRecord {
+            user_id: user_id.clone(),
+            root_generation: statement.root_generation,
+            roster_seq: statement.roster_seq,
+            statement_raw_bytes: raw_bytes.to_vec(),
+        };
+        state
+            .rosters
+            .entry(user_id.clone())
+            .or_default()
+            .push(record.clone());
+        Ok(record)
+    }
+
+    async fn get_latest_device_roster(&self, user_id: &UserId) -> Result<DeviceRosterRecord> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .rosters
+            .get(user_id)
+            .and_then(|rows| rows.iter().max_by_key(|record| record.roster_seq).cloned())
+            .ok_or_else(crate::store::not_found)
     }
 }
 
@@ -557,25 +705,25 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
 // InMemory identity & session stores (story #94)
 // ---------------------------------------------------------------------------
 
-/// In-memory [`IdentityStore`] backend.
+/// In-memory [`AccountIdentityStore`] backend.
 ///
 /// Shares its [`IdentitySessionState`] with the paired
-/// [`InMemorySessionStore`] (constructed via [`IdentitySessionStore::new_pair`]
-/// or [`InMemoryIdentityStore::new_with_state`]) so `revoke_device` atomically
-/// revokes the device's sessions and `delete_device` sets
+/// [`InMemorySessionStore`] (constructed via
+/// [`InMemoryAccountIdentityStore::new_with_state`]) so `revoke_device`
+/// atomically revokes the device's sessions and `delete_device` sets
 /// `sessions.device_id = None`, matching PostgreSQL's `ON DELETE SET NULL
 /// (device_id)` FK exactly.
-pub struct InMemoryIdentityStore {
+pub struct InMemoryAccountIdentityStore {
     state: Arc<RwLock<IdentitySessionState>>,
 }
 
-impl Default for InMemoryIdentityStore {
+impl Default for InMemoryAccountIdentityStore {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl InMemoryIdentityStore {
+impl InMemoryAccountIdentityStore {
     /// Construct a standalone in-memory identity store.
     #[must_use]
     pub fn new() -> Self {
@@ -598,7 +746,7 @@ impl InMemoryIdentityStore {
     }
 }
 
-impl IdentityStore for InMemoryIdentityStore {
+impl AccountIdentityStore for InMemoryAccountIdentityStore {
     async fn register_account(
         &self,
         registration: &AccountRegistration,
@@ -819,7 +967,7 @@ impl IdentityStore for InMemoryIdentityStore {
 }
 
 /// In-memory [`SessionStore`] backend sharing state with the paired
-/// [`InMemoryIdentityStore`].
+/// [`InMemoryAccountIdentityStore`].
 pub struct InMemorySessionStore {
     state: Arc<RwLock<IdentitySessionState>>,
 }
@@ -965,15 +1113,16 @@ impl SessionStore for InMemorySessionStore {
     }
 }
 
-/// Construct a paired `(InMemoryIdentityStore, InMemorySessionStore)` sharing a
+/// Construct a paired `(InMemoryAccountIdentityStore, InMemorySessionStore)`
+/// sharing a
 /// single [`IdentitySessionState`], so device revocation/detachment is atomic
 /// across both stores exactly as the PostgreSQL backend does in one
 /// transaction.
 #[must_use]
-pub fn in_memory_identity_session_pair() -> (InMemoryIdentityStore, InMemorySessionStore) {
+pub fn in_memory_identity_session_pair() -> (InMemoryAccountIdentityStore, InMemorySessionStore) {
     let state = Arc::new(RwLock::new(IdentitySessionState::new()));
     (
-        InMemoryIdentityStore::new_with_state(Arc::clone(&state)),
+        InMemoryAccountIdentityStore::new_with_state(Arc::clone(&state)),
         InMemorySessionStore::new_with_state(state),
     )
 }
