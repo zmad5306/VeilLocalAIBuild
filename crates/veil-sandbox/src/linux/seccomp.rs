@@ -49,9 +49,6 @@ const BPF_RET: u16 = 0x06;
 const SECCOMP_RET_ALLOW: u32 = 0x7FFF_FFFF;
 const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 
-/// `SECCOMP_SET_MODE_FILTER` operation (from `<linux/seccomp.h>`).
-const SECCOMP_SET_MODE_FILTER: c_long = 1;
-
 /// `PR_SET_SECCOMP` prctl option (from `<linux/prctl.h>`); the filter
 /// pointer is passed as its `arg2` word.
 const PR_SET_SECCOMP: c_int = 22;
@@ -147,7 +144,6 @@ mod syscall_numbers {
     pub const PERSONALITY: c_long = 135;
     pub const UNSHARE: c_long = 272;
     pub const SETNS: c_long = 308;
-    pub const SECCOMP: c_long = 317;
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -172,7 +168,6 @@ mod syscall_numbers {
     pub const PERSONALITY: c_long = 92;
     pub const UNSHARE: c_long = 97;
     pub const SETNS: c_long = 268;
-    pub const SECCOMP: c_long = 277;
 }
 
 /// Compile-time failure on any architecture this backend does not support.
