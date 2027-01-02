@@ -648,6 +648,36 @@ impl AppState {
     }
 }
 
+/// Build the dev-only in-memory [`AppState`] from a validated config.
+///
+/// The account-identity, session, and TOTP stores share ONE backing
+/// [`IdentitySessionState`] (mirroring [`AppState::new`]) so a session can
+/// always resolve its account + ACTIVE device row. This is the single
+/// startup-wiring seam used by both the `VEIL_ALLOW_IN_MEMORY=true` branch in
+/// `main.rs` and integration tests.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidInput`] when the bearer token is
+/// empty/whitespace-only or the signer key is not a valid, non-weak
+/// Ed25519 verifying key (fail-closed re-validation in
+/// [`AppState::with_auth_stores`]).
+pub fn build_in_memory_state(config: &ServerConfig) -> Result<AppState, ServerError> {
+    let (account_identity_store, session_store) = crate::in_memory_identity_session_pair();
+    let totp_store =
+        crate::InMemoryTotpStore::new_with_state(Arc::clone(account_identity_store.state()));
+    let account_identity_store: Arc<dyn DynAccountIdentityStore> = Arc::new(account_identity_store);
+    AppState::with_auth_stores(
+        Arc::new(crate::InMemoryKeyVaultStore::new()),
+        Arc::new(crate::InMemoryIdentityStore::new()),
+        Arc::clone(&account_identity_store),
+        Arc::new(session_store),
+        Arc::new(totp_store),
+        Arc::new(crate::InMemoryDpopNonceStore::new()),
+        config,
+    )
+}
+
 /// Deterministic [`ErrorCode`] -> HTTP status mapping (zero SQL/leakage).
 #[must_use]
 pub const fn http_status(code: ErrorCode) -> StatusCode {
@@ -1941,14 +1971,14 @@ async fn register_inner(
     // Normalize the handle BEFORE any expensive work.
     let handle = crate::store::validate_account_handle(raw_handle)?;
 
-    // Fail-closed gates BEFORE Argon2id: lockout, then duplicate handle.
-    // The locked-out branch returns 429 WITHOUT an additional failure
-    // reservation: the budget was already reserved by the request(s) that
-    // exhausted it, and re-reserving here would double-count a single
-    // request's failure budget.
-    if state.auth_rate_limiter().is_locked_out(ip, &handle) {
-        return Err(ServerError::new(ErrorCode::TooManyRequests));
-    }
+    // Fail-closed gate BEFORE any account lookup or Argon2id hashing: one
+    // atomic compare-and-reserve of the failure budget across BOTH the
+    // (client_ip, handle) key and the per-IP ceiling. An exhausted/locked-out
+    // budget returns 429 WITHOUT incrementing either counter and WITHOUT
+    // consuming an Argon2id permit. Each admitted attempt consumes exactly one
+    // budget slot here — no post-hash register_failure calls exist below.
+    state.auth_rate_limiter().register_failure(ip, &handle)?;
+
     // Duplicate-handle existence check BEFORE hashing (step invariant).
     // The identity backends signal "no such account" with either NOT_FOUND or
     // UNAUTHORIZED (the no-existence-oracle code); both mean the handle is
@@ -1958,10 +1988,7 @@ async fn register_inner(
         .get_account_by_handle(&handle)
         .await
     {
-        Ok(_) => {
-            state.auth_rate_limiter().register_failure(ip, &handle)?;
-            return Err(crate::store::conflict());
-        }
+        Ok(_) => return Err(crate::store::conflict()),
         Err(e) if matches!(e.code(), ErrorCode::NotFound | ErrorCode::Unauthorized) => {}
         Err(e) => return Err(e),
     }
@@ -1976,7 +2003,10 @@ async fn register_inner(
             password_hash,
         })
         .await?;
-    state.auth_rate_limiter().register_success(ip, &handle);
+    // Refund the single pre-reserved per-IP slot for this successful request.
+    state
+        .auth_rate_limiter()
+        .release_success_reservation(ip, &handle);
     Ok(account)
 }
 
@@ -2004,12 +2034,13 @@ async fn login_inner(
     let password = auth_str_field(&value, "password")?;
     let handle = crate::store::validate_account_handle(raw_handle)?;
 
-    // Fail-closed gate BEFORE Argon2id: an exhausted/locked-out budget is
-    // rejected with 429 without an additional failure reservation (the budget
-    // was already reserved by the request that exhausted it).
-    if state.auth_rate_limiter().is_locked_out(ip, &handle) {
-        return Err(ServerError::new(ErrorCode::TooManyRequests));
-    }
+    // Fail-closed gate BEFORE any account lookup or Argon2id hashing: one
+    // atomic compare-and-reserve of the failure budget across BOTH the
+    // (client_ip, handle) key and the per-IP ceiling. An exhausted/locked-out
+    // budget returns 429 WITHOUT incrementing either counter and WITHOUT
+    // consuming an Argon2id permit. Each admitted attempt consumes exactly one
+    // budget slot here — no post-hash register_failure calls exist below.
+    state.auth_rate_limiter().register_failure(ip, &handle)?;
 
     // Resolve the account's STORED PHC hash first. The submitted RAW password
     // is verified against it with the real Argon2id KDF — a freshly salted
@@ -2028,7 +2059,6 @@ async fn login_inner(
             // indistinguishable from a wrong-password response.
             crate::auth::decoy_hash_verify(&state.argon2_hasher(), crate::auth::DECOY_PASSWORD)
                 .await?;
-            state.auth_rate_limiter().register_failure(ip, &handle)?;
             // Return the SAME 401 UNAUTHORIZED as a wrong password so unknown
             // handles never become an account-existence oracle (matches
             // docs/openapi/veil-server-v1.json: /v1/auth/login documents
@@ -2041,16 +2071,10 @@ async fn login_inner(
     // Real Argon2id verification of the RAW submitted password against the
     // stored PHC hash (constant-time inside the argon2 crate, bounded by the
     // hashing semaphore). Fail closed on any error.
-    if let Err(err) = state
+    state
         .argon2_hasher()
         .verify_password(password, account.password_hash.as_str())
-        .await
-    {
-        if err.code() == ErrorCode::Unauthorized {
-            state.auth_rate_limiter().register_failure(ip, &handle)?;
-        }
-        return Err(err);
-    }
+        .await?;
 
     // Mint a fresh 32-byte session token; only its SHA-256 digest is stored.
     // The plaintext hex token is held in a zeroizing buffer: it is scrubbed
@@ -2075,7 +2099,10 @@ async fn login_inner(
             expires_at: now.saturating_add(ttl),
         })
         .await?;
-    state.auth_rate_limiter().register_success(ip, &handle);
+    // Refund the single pre-reserved per-IP slot for this successful request.
+    state
+        .auth_rate_limiter()
+        .release_success_reservation(ip, &handle);
     Ok(serde_json::json!({
         "access_token": token_hex.as_str(),
         "account_id": account.account_id.get(),
