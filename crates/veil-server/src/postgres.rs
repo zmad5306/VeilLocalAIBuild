@@ -33,21 +33,23 @@ use zeroize::Zeroizing;
 use crate::error::{ErrorCode, Result, ServerError};
 use crate::store::{
     check_authority_transition, check_blob_commitment, check_roster_monotonic,
-    check_roster_transition, conflict, epoch_is_stale, gate_workspace_epoch, now_epoch_seconds,
-    unauthorized, validate_device_key, validate_root_pk, validate_roster_binding,
-    validate_session_creation, verify_authority_statement_input, verify_blob_freshness_input,
-    verify_device_roster_input, verify_roster_submission, AccountId, AccountIdentityStore,
-    AccountRegistration, DevicePublicKeyRecord, DeviceStatus, IdentityAccount, IdentityStore,
+    check_roster_transition, conflict, dpop_nonce_expiry_seconds, epoch_is_stale,
+    gate_workspace_epoch, invalid_input, not_found, now_epoch_seconds, unauthorized,
+    validate_device_key, validate_dpop_clock_skew, validate_root_pk, validate_roster_binding,
+    validate_session_creation, validate_step_up_ttl, verification_failed,
+    verify_authority_statement_input, verify_blob_freshness_input, verify_device_roster_input,
+    verify_roster_submission, AccountId, AccountIdentityStore, AccountRegistration,
+    DevicePublicKeyRecord, DeviceStatus, DpopNonceStore, IdentityAccount, IdentityStore,
     KeyVaultStore, PublicKey32, RosterSubmission, SessionCreation, SessionId, SessionRecord,
-    SessionStore,
+    SessionStore, StepUpTokenRecord, TotpEnrollment, TotpStepAdvance, TotpStore,
 };
 use crate::types::{
     AccountHandle, AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
     DeviceRosterRecord, IdentityRootKey, OpaqueResource, PasswordHash, RotationPolicy,
-    SessionTokenHash, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus,
-    WrappedKeyEnvelope,
+    SessionTokenHash, StepUpTokenHash, TotpSeed, WkekEpoch, WkekEpochCommitmentRecord,
+    WkekEpochRotation, WkekEpochStatus, WrappedKeyEnvelope,
 };
-use crate::verify::verify_wkek_epoch_commitment;
+use crate::verify::{verify_totp_code, verify_wkek_epoch_commitment};
 
 /// Dedicated non-zero advisory-lock domain seed for workspace authority
 /// governance serialization (`pg_advisory_xact_lock(hashtextextended(workspace_id, seed))`).
@@ -1780,6 +1782,421 @@ impl SessionStore for PostgresSessionStore {
     async fn prune_expired_sessions(&self, now: u64) -> Result<u64> {
         let pruned = sqlx::query(
             "DELETE FROM sessions WHERE expires_at <= to_timestamp(($1::bigint)::double precision)",
+        )
+        .bind(i64_try(now)?)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        Ok(pruned as u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TOTP MFA & DPoP nonce stores (story #95).
+//
+// Lock discipline (03 §1.2): every multi-table transaction locks the L1
+// `accounts` row FOR UPDATE *before* touching `totp_enrollments` or
+// `totp_step_up_tokens`, preserving the strict ascending L1 -> L2 -> L3 order
+// used across the crate. `compare_and_advance_step` and
+// `consume_step_up_token` are each a SINGLE atomic guarded `UPDATE ... WHERE`
+// statement — never a separate read + write — so concurrent in-flight attempts
+// serialize in the database and a same-window TOTP code can never be replayed.
+//
+// `dpop_seen_nonces` carries NO foreign key onto `device_public_keys`
+// (03 §1.2): revoked/deleted devices never block nonce bookkeeping. Callers
+// MUST invoke [`crate::verify::verify_dpop_proof_strict`] STRICTLY BEFORE
+// [`crate::store::DpopNonceStore::record_nonce`] (03 §2.4 critical order).
+// ---------------------------------------------------------------------------
+
+/// A PostgreSQL [`TotpStore`] backend (L1 accounts -> TOTP tables).
+#[derive(Clone)]
+pub struct PostgresTotpStore {
+    pool: PgPool,
+}
+
+impl PostgresTotpStore {
+    /// Connect to PostgreSQL using `database_url` and apply embedded
+    /// migrations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`ServerError`] (SQLSTATE-mapped) when the pool cannot
+    /// be established or migrations fail; the connection string is never
+    /// surfaced.
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(database_url)
+            .await
+            .map_err(map_sqlx)?;
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .map_err(map_migrate)?;
+        Ok(Self { pool })
+    }
+
+    /// Construct from an existing pool (used by tests and future wiring).
+    #[must_use]
+    pub const fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Borrow the underlying connection pool.
+    #[must_use]
+    pub const fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+impl TotpStore for PostgresTotpStore {
+    async fn enroll(&self, account_id: AccountId, seed: &TotpSeed) -> Result<TotpEnrollment> {
+        // The seed length floor is enforced by `TotpSeed::new`; re-check the
+        // minimum here so a caller-constructed seed can never bypass it.
+        if seed.as_bytes().len() < crate::types::MIN_TOTP_SEED_LEN {
+            return Err(invalid_input());
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // L1: the account must exist (parity with the FK). Lock it FOR UPDATE so
+        // concurrent enrollment/re-enrollment for the same account serializes and
+        // the replay floor can never be observed mid-write.
+        let locked: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+                .bind(i64_try(account_id.get())?)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        if locked.is_none() {
+            return Err(unauthorized());
+        }
+        // Re-enrolment replaces the seed and resets the replay floor: a fresh
+        // enrollment is unconfirmed with no accepted step yet.
+        sqlx::query(
+            "INSERT INTO totp_enrollments (account_id, seed, confirmed, last_accepted_step) \
+             VALUES ($1, $2, FALSE, NULL) \
+             ON CONFLICT (account_id) DO UPDATE SET \
+                 seed = EXCLUDED.seed, confirmed = FALSE, last_accepted_step = NULL",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(seed.as_bytes())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(TotpEnrollment {
+            account_id,
+            seed: seed.clone(),
+            confirmed: false,
+            last_accepted_step: None,
+        })
+    }
+
+    async fn get_enrollment(&self, account_id: AccountId) -> Result<TotpEnrollment> {
+        let row: Option<(Vec<u8>, bool, Option<i64>)> = sqlx::query_as(
+            "SELECT seed, confirmed, last_accepted_step \
+             FROM totp_enrollments WHERE account_id = $1",
+        )
+        .bind(i64_try(account_id.get())?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let (seed, confirmed, last_accepted_step) = row.ok_or_else(not_found)?;
+        Ok(TotpEnrollment {
+            account_id,
+            seed: TotpSeed::new(&seed).map_err(|_| ServerError::new(ErrorCode::Internal))?,
+            confirmed,
+            last_accepted_step: last_accepted_step.map(u64_try).transpose()?,
+        })
+    }
+
+    async fn compare_and_advance_step(
+        &self,
+        account_id: AccountId,
+        seed: &TotpSeed,
+        code: &str,
+        time_seconds: u64,
+    ) -> Result<TotpStepAdvance> {
+        // Verify the 6-digit code (RFC 6238, ±1 window, constant-time) against
+        // the PASSED seed BEFORE acquiring any lock — identical pre-verification
+        // ordering to the InMemory backend.
+        verify_totp_code(seed.as_bytes(), code, time_seconds)?;
+        let accepted_step = time_seconds / crate::types::TOTP_PERIOD_SECONDS;
+        let accepted_step_i64 = i64_try(accepted_step)?;
+
+        // SINGLE atomic guarded UPDATE: the replay floor comparison and the
+        // advance happen in one statement (`WHERE last_accepted_step IS NULL OR
+        // last_accepted_step < $2`), so concurrent in-flight same-window
+        // attempts serialize in the database and a replay fails exactly once.
+        // The L1 `accounts` row is locked FOR UPDATE first (strict ascending
+        // lock order) so the enrollment row's existence is stable.
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let locked: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+                .bind(i64_try(account_id.get())?)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        if locked.is_none() {
+            return Err(unauthorized());
+        }
+        let advanced: Option<(i64,)> = sqlx::query_as(
+            "UPDATE totp_enrollments SET \
+                 last_accepted_step = $2, confirmed = TRUE, updated_at = now() \
+             WHERE account_id = $1 \
+               AND seed = $3 \
+               AND (last_accepted_step IS NULL OR last_accepted_step < $2) \
+             RETURNING last_accepted_step",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(accepted_step_i64)
+        .bind(seed.as_bytes())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if advanced.is_none() {
+            // Still holding the L1 account lock, so this classification cannot
+            // race another enrollment/advance for the same account. Matches
+            // InMemoryTotpStore: NotFound when unenrolled, VerificationFailed
+            // on seed mismatch (constant-time), Conflict on replay.
+            let stored: Option<(Vec<u8>,)> =
+                sqlx::query_as("SELECT seed FROM totp_enrollments WHERE account_id = $1")
+                    .bind(i64_try(account_id.get())?)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+            let (stored_seed,) = stored.ok_or_else(not_found)?;
+            let stored_seed =
+                TotpSeed::new(&stored_seed).map_err(|_| ServerError::new(ErrorCode::Internal))?;
+            if !stored_seed.constant_time_eq(seed) {
+                return Err(verification_failed());
+            }
+            return Err(conflict());
+        }
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(TotpStepAdvance {
+            account_id,
+            accepted_step,
+        })
+    }
+
+    async fn mint_step_up_token(
+        &self,
+        account_id: AccountId,
+        token_hash: &StepUpTokenHash,
+        ttl_seconds: u64,
+    ) -> Result<StepUpTokenRecord> {
+        // TTL hard cap (1..=300s) validated BEFORE any DB round-trip.
+        validate_step_up_ttl(ttl_seconds)?;
+        let now = now_epoch_seconds();
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        // L1: the account must exist; lock it FOR UPDATE so the per-user
+        // active-token bound check and insert serialize per account.
+        let locked: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM accounts WHERE id = $1 FOR UPDATE")
+                .bind(i64_try(account_id.get())?)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        if locked.is_none() {
+            return Err(unauthorized());
+        }
+        // Expired tokens never occupy an active slot: prune first so expiry
+        // always frees per-user capacity.
+        sqlx::query(
+            "DELETE FROM totp_step_up_tokens \
+             WHERE expires_at <= to_timestamp(($1::bigint)::double precision)",
+        )
+        .bind(i64_try(now)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        // Bounded per-user active token count.
+        let active: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM totp_step_up_tokens \
+             WHERE account_id = $1 AND consumed_at IS NULL",
+        )
+        .bind(i64_try(account_id.get())?)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        if u64_try(active.0)? >= crate::store::MAX_ACTIVE_STEP_UP_TOKENS_PER_USER as u64 {
+            return Err(conflict());
+        }
+        // UNIQUE token_hash: a duplicate digest fails closed with Conflict
+        // (SQLSTATE 23505 mapped through `map_sqlx`).
+        sqlx::query(
+            "INSERT INTO totp_step_up_tokens \
+                 (account_id, token_hash, expires_at, consumed_at, created_at) \
+             VALUES ($1, $2, to_timestamp(($3::bigint)::double precision), NULL, \
+                     to_timestamp(($4::bigint)::double precision))",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(token_hash.as_str())
+        .bind(i64_try(now.saturating_add(ttl_seconds))?)
+        .bind(i64_try(now)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(StepUpTokenRecord {
+            account_id,
+            token_hash: token_hash.clone(),
+            expires_at: now.saturating_add(ttl_seconds),
+            consumed_at: None,
+        })
+    }
+
+    async fn consume_step_up_token(
+        &self,
+        account_id: AccountId,
+        token_hash: &StepUpTokenHash,
+    ) -> Result<StepUpTokenRecord> {
+        let now = now_epoch_seconds();
+        // SINGLE atomic guarded UPDATE: lookup + consume happen in one
+        // statement (`WHERE consumed_at IS NULL AND expires_at > now`), never a
+        // separate read + revoke. Double consumption fails exactly once.
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "UPDATE totp_step_up_tokens SET \
+                 consumed_at = to_timestamp(($3::bigint)::double precision) \
+             WHERE account_id = $1 AND token_hash = $2 \
+               AND consumed_at IS NULL \
+               AND expires_at > to_timestamp(($3::bigint)::double precision) \
+             RETURNING \
+                 (EXTRACT(EPOCH FROM expires_at)::bigint), \
+                 (EXTRACT(EPOCH FROM consumed_at)::bigint)",
+        )
+        .bind(i64_try(account_id.get())?)
+        .bind(token_hash.as_str())
+        .bind(i64_try(now)?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let (expires_at, consumed_at) = row.ok_or_else(not_found)?;
+        Ok(StepUpTokenRecord {
+            account_id,
+            token_hash: token_hash.clone(),
+            expires_at: u64_try(expires_at)?,
+            consumed_at: Some(u64_try(consumed_at)?),
+        })
+    }
+
+    async fn prune_expired_step_up_tokens(&self, now: u64) -> Result<u64> {
+        let pruned = sqlx::query(
+            "DELETE FROM totp_step_up_tokens \
+             WHERE expires_at <= to_timestamp(($1::bigint)::double precision)",
+        )
+        .bind(i64_try(now)?)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        Ok(pruned as u64)
+    }
+}
+
+/// PostgreSQL [`DpopNonceStore`] backend.
+///
+/// Nonce rows are keyed by `(device_id, nonce)` with NO foreign key onto the
+/// device roster (03 §1.2): revoked/deleted devices never block or orphan
+/// nonce bookkeeping. Callers MUST invoke
+/// [`crate::verify::verify_dpop_proof_strict`] STRICTLY BEFORE
+/// [`DpopNonceStore::record_nonce`] (03 §2.4 critical order).
+#[derive(Clone)]
+pub struct PostgresDpopNonceStore {
+    pool: PgPool,
+}
+
+impl PostgresDpopNonceStore {
+    /// Connect to PostgreSQL using `database_url` and apply embedded
+    /// migrations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`ServerError`] (SQLSTATE-mapped) when the pool cannot
+    /// be established or migrations fail; the connection string is never
+    /// surfaced.
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(database_url)
+            .await
+            .map_err(map_sqlx)?;
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .map_err(map_migrate)?;
+        Ok(Self { pool })
+    }
+
+    /// Construct from an existing pool (used by tests and future wiring).
+    #[must_use]
+    pub const fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Borrow the underlying connection pool.
+    #[must_use]
+    pub const fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+impl DpopNonceStore for PostgresDpopNonceStore {
+    async fn record_nonce(&self, device_id: &DeviceId, nonce: &str, now: u64) -> Result<()> {
+        // The shared ±60s clock-skew boundary is enforced identically on both
+        // backends at the store contract level (03 §2.4).
+        validate_dpop_clock_skew(now, now)?;
+        let expires_at = dpop_nonce_expiry_seconds(now);
+        // Atomic replay guard on PRIMARY KEY (device_id, nonce): a
+        // still-retained (non-expired) row for the same key makes the guarded
+        // DO UPDATE fire on ZERO rows, which is the typed Conflict signal
+        // (parity with InMemoryDpopNonceStore). Expired rows are replaced
+        // (1 row affected); fresh inserts affect 1 row.
+        let rows = sqlx::query(
+            "INSERT INTO dpop_seen_nonces (device_id, nonce, seen_at, expires_at) \
+             VALUES ($1, $2, to_timestamp(($3::bigint)::double precision), \
+                     to_timestamp(($4::bigint)::double precision)) \
+             ON CONFLICT (device_id, nonce) DO UPDATE SET \
+                 seen_at = EXCLUDED.seen_at, expires_at = EXCLUDED.expires_at \
+             WHERE dpop_seen_nonces.expires_at <= to_timestamp(($3::bigint)::double precision)",
+        )
+        .bind(device_id.as_str())
+        .bind(nonce)
+        .bind(i64_try(now)?)
+        .bind(i64_try(expires_at)?)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?
+        .rows_affected();
+        if rows == 0 {
+            return Err(crate::store::conflict());
+        }
+        Ok(())
+    }
+
+    async fn has_nonce(&self, device_id: &DeviceId, nonce: &str, now: u64) -> Result<bool> {
+        // `SELECT 1` is typed INT4 by PostgreSQL; decode it as `(i32,)` so the
+        // sqlx column decode matches the wire type exactly (decoding it as
+        // `(i64,)` raises a ColumnDecode error mapped to INTERNAL).
+        let row: Option<(i32,)> = sqlx::query_as(
+            "SELECT 1 FROM dpop_seen_nonces \
+             WHERE device_id = $1 AND nonce = $2 \
+               AND expires_at > to_timestamp(($3::bigint)::double precision)",
+        )
+        .bind(device_id.as_str())
+        .bind(nonce)
+        .bind(i64_try(now)?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(row.is_some())
+    }
+
+    async fn prune_expired_nonces(&self, now: u64) -> Result<u64> {
+        let pruned = sqlx::query(
+            "DELETE FROM dpop_seen_nonces \
+             WHERE expires_at <= to_timestamp(($1::bigint)::double precision)",
         )
         .bind(i64_try(now)?)
         .execute(&self.pool)

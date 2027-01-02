@@ -33,18 +33,19 @@ pub use memory::{
 // account/session flow of story #94 uses the renamed `AccountIdentityStore`
 // (exported above) to avoid the name collision after the merge.
 pub use postgres::{
-    PostgresAccountIdentityStore, PostgresIdentityStore, PostgresKeyVaultStore,
-    PostgresSessionStore,
+    PostgresAccountIdentityStore, PostgresDpopNonceStore, PostgresIdentityStore,
+    PostgresKeyVaultStore, PostgresSessionStore, PostgresTotpStore,
 };
 pub use store::{
     AccountId, AccountIdentityStore, AccountRegistration, DevicePublicKeyRecord, DeviceStatus,
-    DynAccountIdentityStore, DynIdentityStore, DynSessionStore, IdentityAccount,
-    IdentitySessionState, IdentityStore, KeyVaultStore, PublicKey32, RosterSubmission,
-    SessionCreation, SessionId, SessionRecord, SessionStore,
+    DpopNonceStore, DynAccountIdentityStore, DynDpopNonceStore, DynIdentityStore, DynSessionStore,
+    DynTotpStore, IdentityAccount, IdentitySessionState, IdentityStore, KeyVaultStore, PublicKey32,
+    RosterSubmission, SessionCreation, SessionId, SessionRecord, SessionStore, StepUpTokenRecord,
+    TotpEnrollment, TotpStepAdvance, TotpStore, MAX_ACTIVE_STEP_UP_TOKENS_PER_USER,
 };
 pub use types::{
     AccountHandle, AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
     CommitmentRevision, DeviceRosterRecord, IdentityRootKey, OpaqueResource, PasswordHash,
-    RotationPolicy, SessionTokenHash, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochRotation,
-    WkekEpochStatus, WrappedKeyEnvelope,
+    RotationPolicy, SessionTokenHash, StepUpTokenHash, TotpSeed, WkekEpoch,
+    WkekEpochCommitmentRecord, WkekEpochRotation, WkekEpochStatus, WrappedKeyEnvelope,
 };
