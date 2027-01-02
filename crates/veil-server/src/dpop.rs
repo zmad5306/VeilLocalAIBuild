@@ -602,12 +602,13 @@ pub async fn verify_dpop_request_with_clock(
 /// The verified [`VerifiedDevice`] is inserted into request extensions for
 /// downstream ABAC policy evaluation.
 ///
-/// Fail-closed header policy: an absent, empty, or duplicated `X-Veil-DPoP`
-/// header is rejected with `401 UNAUTHORIZED` whenever the presented Bearer
-/// token resolves to a session that carries a device binding — a device-bound
-/// session is NEVER reachable with a bare bearer token. Requests whose Bearer
-/// credential is the server-wide static token (no session row, no device
-/// binding) pass through unchanged.
+/// Fail-closed header policy: an absent `X-Veil-DPoP` header passes through
+/// only for non-device-bound Bearer credentials (static server-wide token);
+/// a duplicated or empty/whitespace-only `X-Veil-DPoP` header is rejected
+/// with `401 UNAUTHORIZED` unconditionally, and any request whose Bearer
+/// token resolves to a device-bound session MUST present exactly one
+/// non-empty proof — a device-bound session is NEVER reachable with a bare
+/// bearer token.
 pub async fn require_dpop(
     axum::extract::State(state): axum::extract::State<crate::http::AppState>,
     request: axum::http::Request<axum::body::Body>,
@@ -619,12 +620,29 @@ pub async fn require_dpop(
         .get_all(DPOP_HEADER.as_str())
         .into_iter()
         .collect();
-    // Buffer the body up to the auth cap; oversized bodies fail closed before
-    // any verification work happens. The buffered bytes are re-attached to the
-    // downstream request as a fresh body so the handler sees the exact bytes
-    // that were bound into the verified proof.
+    // Buffer the body up to the applicable cap; oversized bodies fail closed
+    // before any verification work happens. The buffered bytes are re-attached
+    // to the downstream request as a fresh body so the handler sees the exact
+    // bytes that were bound into the verified proof.
     let body_bytes = crate::http::read_bounded_body(body).await?;
-    crate::http::check_auth_body_len(body_bytes.len())?;
+    // The 8 KiB auth body cap applies ONLY to `/v1/auth/*` routes; every other
+    // route keeps the workspace-wide 64 KiB `MAX_BODY_BYTES` cap (already
+    // enforced by `read_bounded_body`). Applying the auth cap globally would
+    // regress all non-auth routes.
+    if parts.uri.path().starts_with("/v1/auth/") {
+        crate::http::check_auth_body_len(body_bytes.len())?;
+    }
+    // Unconditional fail-closed header policy: a duplicated `X-Veil-DPoP`
+    // header, or a single but empty/whitespace-only one, is rejected with 401
+    // REGARDLESS of whether the presented Bearer credential resolves to a
+    // device-bound session. Header smuggling must never pass through.
+    if dpop_headers.len() > 1
+        || dpop_headers
+            .first()
+            .is_some_and(|value| value.as_bytes().iter().all(u8::is_ascii_whitespace))
+    {
+        return Err(ServerError::new(ErrorCode::Unauthorized));
+    }
     let has_valid_single_dpop = dpop_headers.len() == 1 && !dpop_headers[0].as_bytes().is_empty();
     if !has_valid_single_dpop {
         // Absent / empty / duplicated DPoP header:

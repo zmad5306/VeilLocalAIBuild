@@ -29,12 +29,19 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
+use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::Value;
 use tower::ServiceExt;
+use veil_core::DeviceId;
+use veil_server::dpop::{
+    bearer_token_sha256_hex, body_sha256_hex, proof_signing_message, DPOP_HEADER,
+};
 use veil_server::error::ErrorCode;
 use veil_server::http::{build_router, AppState};
-use veil_server::store::now_epoch_seconds;
-use veil_server::types::AccountHandle;
+use veil_server::store::{
+    now_epoch_seconds, DevicePublicKeyRecord, DeviceStatus, PublicKey32, SessionCreation,
+};
+use veil_server::types::{AccountHandle, PasswordHash, SessionTokenHash};
 use veil_server::{
     in_memory_identity_session_pair, InMemoryDpopNonceStore, InMemoryIdentityStore,
     InMemoryKeyVaultStore, InMemoryTotpStore, ServerConfig,
@@ -208,6 +215,119 @@ fn json_field_bool(value: &Value, key: &str) -> TestResult<bool> {
         .get(key)
         .and_then(Value::as_bool)
         .ok_or_else(|| fail("json bool field"))
+}
+
+/// Unpadded RFC 4648 §5 base64url encoder used by the live-router DPoP proof tests.
+fn b64url_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk.first().copied().unwrap_or(0);
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Build an encoded `X-Veil-DPoP` proof header value for the given signing key,
+/// device id, method, target, bearer token, request body, nonce, and `iat`.
+#[allow(clippy::too_many_arguments)]
+fn build_dpop_proof(
+    key: &SigningKey,
+    device_id: &str,
+    method: &str,
+    target: &str,
+    bearer_token: &str,
+    body: &[u8],
+    nonce: &str,
+    iat: u64,
+    malleate_high_s: bool,
+) -> TestResult<String> {
+    let ath = bearer_token_sha256_hex(bearer_token);
+    let htb = body_sha256_hex(body);
+    let msg = proof_signing_message(method, target, &ath, &htb, device_id, nonce, iat);
+    let mut sig = key.sign(&msg).to_bytes();
+    if malleate_high_s {
+        // Ed25519 group order L = 2^252 + 27742317777372353535851937790883648493.
+        const ORDER_L: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xef, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x10,
+        ];
+        let mut s_malleable = [0u8; 32];
+        let mut carry = 0u16;
+        for (i, out) in s_malleable.iter_mut().enumerate() {
+            let sum = u16::from(sig[32 + i]) + u16::from(ORDER_L[i]) + carry;
+            *out = sum as u8;
+            carry = sum >> 8;
+        }
+        check_eq(carry, 0, "malleable high-S addition did not overflow")?;
+        sig[32..64].copy_from_slice(&s_malleable);
+    }
+    let pk_hex = hex::encode(key.verifying_key().to_bytes());
+    let sig_hex = hex::encode(sig);
+    let json = format!(
+        r#"{{"device_id":"{device_id}","iat":{iat},"nonce":"{nonce}","htm":"{method}","htu":"{target}","htb":"{htb}","ath":"{ath}","jkt":"{pk_hex}","sig":"{sig_hex}"}}"#
+    );
+    Ok(b64url_encode(json.as_bytes()))
+}
+
+/// Enroll an account with an active device-bound session and return
+/// `(device_id, device_signing_key, bearer_token)`.
+async fn seed_device_bound_session(
+    state: &AppState,
+    tag: &str,
+    device_name: &str,
+    key_seed: u8,
+) -> TestResult<(DeviceId, SigningKey, String)> {
+    let handle = unique_account_handle(tag)?;
+    let password_hash = PasswordHash::new("$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+        .map_err(|_| fail("password hash"))?;
+    let account = state
+        .account_identity_store()
+        .register_account(&veil_server::store::AccountRegistration {
+            handle: handle.as_str().to_owned(),
+            password_hash,
+        })
+        .await
+        .map_err(|_| fail("register account"))?;
+    let device_id = DeviceId::new(device_name).map_err(|_| fail("device id"))?;
+    let signing_key = SigningKey::from_bytes(&[key_seed; 32]);
+    let record = DevicePublicKeyRecord {
+        device_id: device_id.clone(),
+        ed25519_pk: PublicKey32::new(signing_key.verifying_key().to_bytes()),
+        x25519_pk: PublicKey32::new([0u8; 32]),
+        ml_kem_ek: zeroize::Zeroizing::new(vec![0u8; veil_crypto::kem_wrap::ML_KEM_768_EK_LEN]),
+        status: DeviceStatus::Active,
+    };
+    state
+        .account_identity_store()
+        .put_device_public_key(account.account_id, &record)
+        .await
+        .map_err(|_| fail("put device key"))?;
+    let token = random_hex(32)?;
+    let token_hash = SessionTokenHash::new(&bearer_token_sha256_hex(&token))
+        .map_err(|_| fail("session token hash"))?;
+    state
+        .session_store()
+        .create_session(&SessionCreation {
+            account_id: account.account_id,
+            device_id: Some(device_id.clone()),
+            token_hash,
+            expires_at: now_epoch_seconds().saturating_add(3600),
+        })
+        .await
+        .map_err(|_| fail("create session"))?;
+    Ok((device_id, signing_key, token))
 }
 
 // ---------------------------------------------------------------------------
@@ -599,6 +719,238 @@ async fn step_up_ttl_cap_and_single_use() -> TestResult<()> {
     )
     .await?;
     check(status.is_client_error(), "replayed code rejected")?;
+    Ok(())
+}
+
+/// Cross-device intercepted-token replay through the live Axum router fails
+/// closed with 403 `DPOP_DEVICE_MISMATCH` and never records a nonce.
+#[tokio::test]
+async fn live_router_cross_device_replay_returns_dpop_device_mismatch() -> TestResult<()> {
+    let state = app_state()?;
+    let router = build_router(state.clone());
+    let (device_a, _key_a, token_a) =
+        seed_device_bound_session(&state, "xdev-live", "device-alpha", 0x42).await?;
+    let device_b = DeviceId::new("device-beta").map_err(|_| fail("device beta id"))?;
+    let key_b = SigningKey::from_bytes(&[0x99u8; 32]);
+    let now = now_epoch_seconds();
+    let nonce = "nonce-live-xdev";
+    let body = b"{}";
+    let proof = build_dpop_proof(
+        &key_b,
+        device_b.as_str(),
+        "POST",
+        "/v1/auth/refresh",
+        &token_a,
+        body,
+        nonce,
+        now,
+        false,
+    )?;
+    let headers = [
+        (header::AUTHORIZATION, format!("Bearer {token_a}")),
+        (DPOP_HEADER, proof),
+    ];
+    let (status, bytes) =
+        send(&router, "POST", "/v1/auth/refresh", &headers, body.to_vec()).await?;
+    check_eq(status, StatusCode::FORBIDDEN, "cross-device replay status")?;
+    check_eq(
+        error_code_of(status, &bytes)?,
+        ErrorCode::DpopDeviceMismatch,
+        "cross-device replay error code",
+    )?;
+    check(
+        !state
+            .dpop_nonce_store()
+            .has_nonce(&device_a, nonce, now)
+            .await
+            .map_err(|_| fail("nonce lookup device A"))?,
+        "device A nonce store untouched",
+    )?;
+    check(
+        !state
+            .dpop_nonce_store()
+            .has_nonce(&device_b, nonce, now)
+            .await
+            .map_err(|_| fail("nonce lookup device B"))?,
+        "device B nonce store untouched",
+    )?;
+    Ok(())
+}
+
+/// A malleable high-`S` Ed25519 signature sent through the live router fails
+/// closed with 403 `VERIFICATION_FAILED` and leaves `DpopNonceStore` untouched
+/// (proving `verify_strict` runs strictly before `record_nonce`).
+#[tokio::test]
+async fn live_router_malleable_high_s_leaves_nonce_store_untouched() -> TestResult<()> {
+    let state = app_state()?;
+    let router = build_router(state.clone());
+    let (device_a, key_a, token_a) =
+        seed_device_bound_session(&state, "highs-live", "device-alpha", 0x43).await?;
+    let now = now_epoch_seconds();
+    let nonce = "nonce-live-highs";
+    let body = b"{}";
+    let proof = build_dpop_proof(
+        &key_a,
+        device_a.as_str(),
+        "POST",
+        "/v1/auth/refresh",
+        &token_a,
+        body,
+        nonce,
+        now,
+        true,
+    )?;
+    let headers = [
+        (header::AUTHORIZATION, format!("Bearer {token_a}")),
+        (DPOP_HEADER, proof),
+    ];
+    let (status, bytes) =
+        send(&router, "POST", "/v1/auth/refresh", &headers, body.to_vec()).await?;
+    check_eq(status, StatusCode::FORBIDDEN, "malleable high-S status")?;
+    check_eq(
+        error_code_of(status, &bytes)?,
+        ErrorCode::VerificationFailed,
+        "malleable high-S error code",
+    )?;
+    check(
+        !state
+            .dpop_nonce_store()
+            .has_nonce(&device_a, nonce, now)
+            .await
+            .map_err(|_| fail("nonce lookup after high-S"))?,
+        "malleable high-S must not consume nonce",
+    )?;
+    Ok(())
+}
+
+/// DPoP proofs outside the ±60 s clock-skew window (expired and future-dated)
+/// are rejected through the live router with 401 `UNAUTHORIZED` and leave
+/// `DpopNonceStore` untouched.
+#[tokio::test]
+async fn live_router_clock_skew_beyond_60s_rejected_without_nonce() -> TestResult<()> {
+    let state = app_state()?;
+    let router = build_router(state.clone());
+    let (device_a, key_a, token_a) =
+        seed_device_bound_session(&state, "skew-live", "device-alpha", 0x44).await?;
+    let now = now_epoch_seconds();
+    let body = b"{}";
+    for (nonce, iat) in [
+        ("nonce-live-expired", now.saturating_sub(61)),
+        ("nonce-live-future", now.saturating_add(61)),
+    ] {
+        let proof = build_dpop_proof(
+            &key_a,
+            device_a.as_str(),
+            "POST",
+            "/v1/auth/refresh",
+            &token_a,
+            body,
+            nonce,
+            iat,
+            false,
+        )?;
+        let headers = [
+            (header::AUTHORIZATION, format!("Bearer {token_a}")),
+            (DPOP_HEADER, proof),
+        ];
+        let (status, bytes) =
+            send(&router, "POST", "/v1/auth/refresh", &headers, body.to_vec()).await?;
+        check_eq(status, StatusCode::UNAUTHORIZED, "skew rejected status")?;
+        check_eq(
+            error_code_of(status, &bytes)?,
+            ErrorCode::Unauthorized,
+            "skew rejected code",
+        )?;
+        check(
+            !state
+                .dpop_nonce_store()
+                .has_nonce(&device_a, nonce, now)
+                .await
+                .map_err(|_| fail("nonce lookup after skew"))?,
+            "skewed proof must not consume nonce",
+        )?;
+    }
+    Ok(())
+}
+
+/// Duplicate or empty `X-Veil-DPoP` headers are rejected unconditionally with
+/// 401 even when no device-bound session is present, a bare device-bound bearer
+/// token is rejected with 401, and non-auth routes keep the 64 KiB cap rather
+/// than the 8 KiB auth cap.
+#[tokio::test]
+async fn live_router_dpop_header_policy_and_scoped_auth_body_cap() -> TestResult<()> {
+    let state = app_state()?;
+    let router = build_router(state.clone());
+
+    // Duplicate X-Veil-DPoP on a static-bearer route => 401 unconditionally.
+    let dup_headers = [
+        bearer_auth()?,
+        (DPOP_HEADER, "first".to_owned()),
+        (DPOP_HEADER, "second".to_owned()),
+    ];
+    let (status, _) = send(
+        &router,
+        "POST",
+        "/v1/auth/register",
+        &dup_headers,
+        b"{}".to_vec(),
+    )
+    .await?;
+    check_eq(status, StatusCode::UNAUTHORIZED, "duplicate dpop header")?;
+
+    // Empty X-Veil-DPoP on a static-bearer route => 401 unconditionally.
+    let empty_headers = [bearer_auth()?, (DPOP_HEADER, String::new())];
+    let (status, _) = send(
+        &router,
+        "POST",
+        "/v1/auth/register",
+        &empty_headers,
+        b"{}".to_vec(),
+    )
+    .await?;
+    check_eq(status, StatusCode::UNAUTHORIZED, "empty dpop header")?;
+
+    // Bare device-bound session bearer token (no X-Veil-DPoP) => 401.
+    let (_device_a, _key_a, token_a) =
+        seed_device_bound_session(&state, "bare-live", "device-alpha", 0x45).await?;
+    let bare_headers = [(header::AUTHORIZATION, format!("Bearer {token_a}"))];
+    let (status, _) = send(
+        &router,
+        "POST",
+        "/v1/auth/refresh",
+        &bare_headers,
+        b"{}".to_vec(),
+    )
+    .await?;
+    check_eq(status, StatusCode::UNAUTHORIZED, "bare device-bound token")?;
+
+    // Auth route rejects 8 KiB + 1 byte with 400 INVALID_INPUT.
+    let (auth_status, _) = send(
+        &router,
+        "POST",
+        "/v1/auth/login",
+        &[bearer_auth()?],
+        vec![b' '; 8 * 1024 + 1],
+    )
+    .await?;
+    check_eq(auth_status, StatusCode::BAD_REQUEST, "auth 8 KiB cap")?;
+
+    // Non-auth route with a 12 KiB body (> 8 KiB auth cap, <= 64 KiB global cap)
+    // passes `require_dpop` and reaches the handler, returning 404 NOT_FOUND
+    // for the unknown workspace instead of 400 INVALID_INPUT.
+    let (nonauth_status, _) = send(
+        &router,
+        "GET",
+        "/v1/workspaces/ws-nonauth-cap/wkek-epoch",
+        &[bearer_auth()?],
+        vec![b' '; 12 * 1024],
+    )
+    .await?;
+    check_eq(
+        nonauth_status,
+        StatusCode::NOT_FOUND,
+        "non-auth 12 KiB body passes require_dpop",
+    )?;
     Ok(())
 }
 

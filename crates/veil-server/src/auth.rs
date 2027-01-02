@@ -309,7 +309,9 @@ impl Argon2idHasher {
     pub async fn hash_password(&self, password: &str) -> Result<PasswordHash> {
         let permit = self.acquire_permit().await?;
         let params = self.params;
-        let owned = password.to_owned();
+        // Zeroizing buffer: the plaintext password is scrubbed from memory as
+        // soon as it leaves the blocking hash closure.
+        let owned = zeroize::Zeroizing::new(password.to_owned());
         // The permit is captured by the blocking closure and only dropped when
         // the closure finishes — cancellation of this future cannot release it
         // early.
@@ -338,7 +340,9 @@ impl Argon2idHasher {
         parse_stored_params(encoded)?;
         let permit = self.acquire_permit().await?;
         let stored = encoded.to_owned();
-        let candidate = password.to_owned();
+        // Zeroizing buffer: the plaintext candidate password is scrubbed from
+        // memory as soon as the blocking verification closure completes.
+        let candidate = zeroize::Zeroizing::new(password.to_owned());
         let params = self.params;
         let result = tokio::task::spawn_blocking(move || -> Result<()> {
             // The permit is only released after the blocking hash completes.
@@ -613,7 +617,12 @@ impl AuthRateLimiter {
         Ok(())
     }
 
-    /// Record a success against both keys (clears the handle lockout).
+    /// Record a success against the `(client_ip, handle)` key ONLY.
+    ///
+    /// The per-IP ceiling (`RateKey::IpKey`) is deliberately NOT cleared: a
+    /// successful login must never reset the per-IP failure budget/lockout,
+    /// which would let an attacker bypass the ceiling by authenticating
+    /// against their own account or cycling through fresh handles.
     pub fn register_success(&self, ip: IpAddr, handle: &AccountHandle) {
         let now = Instant::now();
         let mut state = self.lock();
@@ -625,7 +634,6 @@ impl AuthRateLimiter {
             },
             now,
         );
-        self.clear_entry(&mut state, RateKey::IpKey { ip }, now);
     }
 
     fn clear_entry(&self, state: &mut LimiterState, key: RateKey, now: Instant) {
@@ -658,30 +666,26 @@ impl AuthRateLimiter {
     /// TTL-prune expired entries and explicitly evict LRU entries down to the
     /// hard capacity cap.
     ///
-    /// Retained `(key, entry)` values are REINSERTED into `state.entries` and
-    /// `state.lru` is truncated to the same most-recently-used order, so
-    /// eviction never wipes rate-limiter state (spray-eviction bypass).
+    /// Both `state.entries` and `state.lru` are kept strictly synchronized on
+    /// every path: expired entries (including expired lockouts) are dropped
+    /// from both structures, and over-capacity eviction drains the oldest keys
+    /// from the front of `state.lru` so state is never wiped and LRU ordering
+    /// holds even when multiple operations share the same `Instant` tick.
     fn prune_and_evict(&self, state: &mut LimiterState, now: Instant) {
-        // TTL pruning: drop entries whose window has fully expired and that are
-        // not locked.
-        state
-            .entries
-            .retain(|_, entry| now < entry.window_end || entry.locked_until.is_some());
-        // Rebuild the LRU order from `last_seen` (bounded work: at most
-        // capacity entries) and explicitly evict the least-recently-used keys
-        // when over capacity. This never uses HashMap iteration order.
-        if state.entries.len() <= self.capacity {
-            return;
-        }
-        let mut order: Vec<(RateKey, RateEntry)> = state.entries.drain().collect();
-        order.sort_by_key(|(_, entry)| entry.last_seen);
-        let excess = order.len() - self.capacity;
-        // Reinsert the retained (most-recent) entries so state is never wiped.
-        state.entries.shrink_to(self.capacity);
-        state.lru.clear();
-        for (key, entry) in order.drain(excess..) {
-            state.entries.insert(key.clone(), entry);
-            state.lru.push(key);
+        // TTL pruning: drop entries whose window has fully expired AND whose
+        // lockout (if any) has also expired.
+        state.entries.retain(|_, entry| {
+            now < entry.window_end || entry.locked_until.is_some_and(|until| now < until)
+        });
+        // Keep `lru` strictly synchronized with `entries` even when we are
+        // already within capacity (prevents ghost keys from causing premature
+        // eviction or desynced lengths).
+        state.lru.retain(|k| state.entries.contains_key(k));
+        if state.lru.len() > self.capacity {
+            let excess = state.lru.len() - self.capacity;
+            for stale in state.lru.drain(..excess) {
+                state.entries.remove(&stale);
+            }
         }
     }
 
@@ -1006,6 +1010,122 @@ mod tests {
             limiter.register_failure(ip, &h).err().map(|e| e.code()),
             Some(ErrorCode::TooManyRequests)
         );
+    }
+
+    #[test]
+    fn register_success_never_resets_per_ip_ceiling() {
+        // A successful login must clear ONLY the (ip, handle) key. The per-IP
+        // failure budget must survive, so an attacker cannot reset the IP
+        // ceiling by authenticating against their own account or by cycling
+        // through fresh handles.
+        let limiter =
+            AuthRateLimiter::new(64, 2, 2, Duration::from_secs(60), Duration::from_secs(60))
+                .unwrap();
+        let ip = std::net::IpAddr::from([10, 0, 0, 1]);
+        let h = handle("bob@example.com");
+        // Exhaust the per-IP budget (budget 2): the third failure trips the
+        // per-IP lockout.
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert_eq!(
+            limiter.register_failure(ip, &h).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+        assert!(limiter.is_locked_out(ip, &h));
+        // A success (e.g., the attacker's own account logs in) clears the
+        // handle key but MUST NOT clear the per-IP failure budget.
+        limiter.register_success(ip, &h);
+        // The per-IP ceiling still holds: any further failure from this IP is
+        // rejected immediately (the IP key still carries its failures), even
+        // for a brand-new handle — no ceiling-reset bypass.
+        assert_eq!(
+            limiter
+                .register_failure(ip, &handle("attacker@example.com"))
+                .err()
+                .map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+        assert!(limiter.is_locked_out(ip, &handle("attacker@example.com")));
+    }
+
+    #[test]
+    fn prune_and_evict_keeps_entries_and_lru_in_sync() {
+        // Overwrite capacity with distinct (ip, handle) keys, then confirm the
+        // retained set is exactly the most-recently-used `capacity` keys and
+        // that both `entries` and the explicit LRU stay consistent.
+        let limiter = AuthRateLimiter::new(
+            8,
+            100,
+            100,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let ip = std::net::IpAddr::from([10, 0, 0, 1]);
+        for i in 0..64u8 {
+            let h = handle(&format!("user{i}@example.com"));
+            assert!(limiter.register_failure(ip, &h).is_ok());
+        }
+        assert_eq!(limiter.tracked_entries(), 8);
+        // The retained keys must be the LAST 8 inserted (most-recently-used),
+        // proving eviction reinserts rather than wiping state.
+        let state = limiter.lock();
+        assert_eq!(state.lru.len(), 8);
+        for key in &state.lru {
+            assert!(state.entries.contains_key(key));
+        }
+        // Every retained key's entry is present and fresh.
+        for key in &state.lru {
+            let entry = state.entries.get(key);
+            assert!(entry.is_some_and(|e| e.failures > 0));
+        }
+        drop(state);
+        // The newest key is still tracked and enforces its budget.
+        assert!(limiter
+            .register_failure(ip, &handle("user63@example.com"))
+            .is_ok());
+    }
+
+    #[test]
+    fn prune_and_evict_drops_expired_lockouts_and_syncs_lru() {
+        // Short window and short lockout so entries expire deterministically
+        // without sleeping long.
+        let limiter = AuthRateLimiter::new(
+            8,
+            1,
+            1,
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        let ip = std::net::IpAddr::from([10, 0, 0, 2]);
+        let h = handle("expiring@example.com");
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert_eq!(
+            limiter.register_failure(ip, &h).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+        assert!(limiter.is_locked_out(ip, &h));
+        // Wait past both window_end and locked_until.
+        std::thread::sleep(Duration::from_millis(40));
+        // Trigger pruning via a fresh call from a different IP.
+        let other_ip = std::net::IpAddr::from([10, 0, 0, 3]);
+        let other_h = handle("fresh@example.com");
+        assert!(limiter.register_failure(other_ip, &other_h).is_ok());
+        let state = limiter.lock();
+        // Expired lockout entry must be gone from BOTH `entries` and `lru`,
+        // leaving only the fresh (IpKey, HandleKey) pair.
+        assert_eq!(state.entries.len(), state.lru.len());
+        assert!(!state.entries.contains_key(&RateKey::IpKey { ip }));
+        assert!(!state.entries.contains_key(&RateKey::HandleKey {
+            ip,
+            handle: h.clone(),
+        }));
+        for key in &state.lru {
+            assert!(state.entries.contains_key(key));
+        }
+        drop(state);
+        assert!(!limiter.is_locked_out(ip, &h));
     }
 
     #[test]

@@ -2053,12 +2053,16 @@ async fn login_inner(
     }
 
     // Mint a fresh 32-byte session token; only its SHA-256 digest is stored.
+    // The plaintext hex token is held in a zeroizing buffer: it is scrubbed
+    // from memory as soon as it is serialized into the response.
     let token = crate::auth::SecretBytes::generate(crate::auth::SESSION_TOKEN_BYTES)?;
-    let token_hex: String = token
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let token_hex: zeroize::Zeroizing<String> = zeroize::Zeroizing::new(
+        token
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    );
     let token_hash = SessionTokenHash::new(&crate::dpop::session_token_hash_hex(&token_hex))?;
     let now = auth_now_seconds();
     let ttl = SESSION_TTL_SECONDS;
@@ -2073,7 +2077,7 @@ async fn login_inner(
         .await?;
     state.auth_rate_limiter().register_success(ip, &handle);
     Ok(serde_json::json!({
-        "access_token": token_hex,
+        "access_token": token_hex.as_str(),
         "account_id": account.account_id.get(),
         "handle": account.handle.as_str(),
     }))
@@ -2091,8 +2095,22 @@ async fn require_mfa(
     headers: &axum::http::HeaderMap,
     body: &[u8],
 ) -> crate::error::Result<()> {
-    if let Some(token) = headers
-        .get(crate::dpop::STEP_UP_HEADER)
+    // Fail closed on header smuggling: a duplicated or empty/whitespace-only
+    // `X-Veil-Step-Up` header is rejected with 401 unconditionally, before any
+    // step-up token or TOTP code path runs.
+    let step_up_values: Vec<_> = headers
+        .get_all(crate::dpop::STEP_UP_HEADER)
+        .into_iter()
+        .collect();
+    if step_up_values.len() > 1
+        || step_up_values
+            .first()
+            .is_some_and(|value| value.as_bytes().iter().all(u8::is_ascii_whitespace))
+    {
+        return Err(crate::store::unauthorized());
+    }
+    if let Some(token) = step_up_values
+        .first()
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|t| !t.is_empty())
@@ -2142,12 +2160,16 @@ async fn refresh_inner(
     require_mfa(state, session.account_id, headers, &body).await?;
     state.session_store().revoke_session(&old_hash).await?;
 
+    // Zeroizing buffer: the plaintext hex token is scrubbed from memory once
+    // it has been serialized into the response.
     let token = crate::auth::SecretBytes::generate(crate::auth::SESSION_TOKEN_BYTES)?;
-    let token_hex: String = token
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let token_hex: zeroize::Zeroizing<String> = zeroize::Zeroizing::new(
+        token
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    );
     let token_hash = SessionTokenHash::new(&crate::dpop::session_token_hash_hex(&token_hex))?;
     let now = auth_now_seconds();
     state
@@ -2160,7 +2182,7 @@ async fn refresh_inner(
         })
         .await?;
     Ok(serde_json::json!({
-        "access_token": token_hex,
+        "access_token": token_hex.as_str(),
         "account_id": session.account_id.get(),
     }))
 }
@@ -2367,11 +2389,15 @@ async fn totp_step_up_inner(
         .compare_and_advance_step(session.account_id, &enrollment.seed, code, now)
         .await?;
     let step_up_token = crate::auth::SecretBytes::generate(crate::auth::STEP_UP_TOKEN_BYTES)?;
-    let step_up_hex: String = step_up_token
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    // Zeroizing buffer: the plaintext hex token is scrubbed from memory once
+    // it has been serialized into the response.
+    let step_up_hex: zeroize::Zeroizing<String> = zeroize::Zeroizing::new(
+        step_up_token
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    );
     let step_up_hash =
         crate::types::StepUpTokenHash::new(&crate::dpop::session_token_hash_hex(&step_up_hex))?;
     let record = state
@@ -2380,7 +2406,7 @@ async fn totp_step_up_inner(
         .await?;
     Ok(serde_json::json!({
         "account_id": advance.account_id.get(),
-        "step_up_token": step_up_hex,
+        "step_up_token": step_up_hex.as_str(),
         "expires_at": record.expires_at,
     }))
 }
