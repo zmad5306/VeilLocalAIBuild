@@ -530,15 +530,23 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
         &self,
         workspace_id: WorkspaceId,
         resource_id: ResourceId,
+        limit: u32,
+        after_revision: Option<u64>,
     ) -> Result<Vec<BlobFreshnessCommitment>> {
+        let after = crate::store::validate_commitment_page(limit, after_revision)?;
         let state = self
             .state
             .read()
             .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
-        Ok(state
+        let rows: Vec<BlobFreshnessCommitment> = state
             .blob_freshness_commitments
             .get(&(workspace_id, resource_id))
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|commitment| commitment.revision as i64 > after)
+            .take(limit as usize)
+            .collect();
+        Ok(rows)
     }
 }
