@@ -2307,10 +2307,13 @@ async fn totp_enroll_inner(
         .await?;
     // The seed is returned exactly once for authenticator-app provisioning;
     // it is never logged.
-    let seed_b64: String = seed.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    // Zeroizing buffer: the plaintext lowercase-hex seed is scrubbed from
+    // memory once it leaves scope (mirrors `token_hex`/`step_up_hex` above).
+    let seed_hex: zeroize::Zeroizing<String> =
+        zeroize::Zeroizing::new(seed.as_bytes().iter().map(|b| format!("{b:02x}")).collect());
     Ok(serde_json::json!({
         "account_id": enrollment.account_id.get(),
-        "seed": seed_b64,
+        "seed": seed_hex.as_str(),
         "confirmed": enrollment.confirmed,
     }))
 }
