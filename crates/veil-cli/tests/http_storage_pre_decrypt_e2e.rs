@@ -184,9 +184,21 @@ impl HttpApp {
             allow_in_memory: true,
             bind_addr: "127.0.0.1:0".to_owned(),
         };
-        let state =
-            veil_server::http::AppState::with_identity_store(store, identity_store, &config)
-                .map_err(|e| fail(format!("app state: {e}")))?;
+        let (account_identity_store, session_store) =
+            veil_server::in_memory_identity_session_pair();
+        let totp_store = veil_server::InMemoryTotpStore::new_with_state(std::sync::Arc::clone(
+            account_identity_store.state(),
+        ));
+        let state = veil_server::http::AppState::with_auth_stores(
+            store,
+            identity_store,
+            std::sync::Arc::new(account_identity_store),
+            std::sync::Arc::new(session_store),
+            std::sync::Arc::new(totp_store),
+            std::sync::Arc::new(veil_server::InMemoryDpopNonceStore::new()),
+            &config,
+        )
+        .map_err(|e| fail(format!("app state: {e}")))?;
         Ok(Self {
             router: veil_server::http::build_router(state),
         })
@@ -288,13 +300,14 @@ async fn run_backend_matrix(
 
 fn sign_roster_statement(
     signer: &SigningKey,
+    owner: &UserId,
     roster_seq: u64,
     devices: Vec<DeviceRecord>,
 ) -> TestResult<SignedStatement<DeviceRosterStatement>> {
     SignedStatement::sign(
         signer,
         DeviceRosterStatement {
-            user_id: user_id("alice")?,
+            user_id: owner.clone(),
             root_generation: 1,
             roster_seq,
             devices,
@@ -305,6 +318,7 @@ fn sign_roster_statement(
 
 fn sign_authority_statement(
     signer: &SigningKey,
+    owner: &UserId,
     workspace: &WorkspaceId,
 ) -> TestResult<SignedStatement<WorkspaceAuthorityStatement>> {
     SignedStatement::sign(
@@ -314,7 +328,7 @@ fn sign_authority_statement(
             authority_seq: 1,
             genesis_wk_version: 1,
             members: vec![WorkspaceMember {
-                user_id: user_id("alice")?,
+                user_id: owner.clone(),
                 role: WorkspaceRole::Owner,
             }],
         },
@@ -347,7 +361,9 @@ fn sign_freshness_commitment(
     SignedStatement::sign(signer, commitment).map_err(|e| fail(format!("sign freshness: {e}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn freshness_commitment(
+    signer_user: &UserId,
     workspace: &WorkspaceId,
     resource: &ResourceId,
     revision: u64,
@@ -365,7 +381,7 @@ fn freshness_commitment(
         blob_sha256,
         prev_blob_sha256,
         authority_seq: 1,
-        signer_user_id: user_id("alice")?,
+        signer_user_id: signer_user.clone(),
         signer_root_generation: 1,
         signer_roster_seq: 1,
         signer_device_id: device_id("device-laptop")?,
@@ -430,24 +446,27 @@ async fn e2e_body(
     let resource = resource_id(&format!("res-e2e-{suffix}"))?;
     let authority_signer = signing_key(0x42);
     let authority_pk = authority_signer.verifying_key().to_bytes();
-    // Single-owner scenario: the owner and writer identities coincide with the
-    // fixture user ("alice") that the authority statement declares as Owner and
-    // the roster statement is signed under, so both carry the same root key.
+    // Single-owner scenario: the owner and writer identities coincide with a
+    // unique per-run fixture user so PostgreSQL runs never collide across
+    // tests or repeated invocations.
     let owner_root_vk = authority_signer.verifying_key();
-    let owner_user_id = user_id("alice")?;
+    let owner_user_id = user_id(&format!("alice-e2e-{suffix}"))?;
     let writer_user_id = owner_user_id.clone();
 
     // 0. Pin the owner's identity root and register the signed roster so the
     //    server can resolve the trusted Owner root key (RSK_u) per-role.
     let root_pk_hex = hex_encode(&authority_pk);
-    let root_body =
-        format!(r#"{{"user_id":"alice","root_generation":1,"root_pk_hex":"{root_pk_hex}"}}"#);
+    let root_body = format!(
+        r#"{{"user_id":"{}","root_generation":1,"root_pk_hex":"{root_pk_hex}"}}"#,
+        owner_user_id.as_str()
+    );
     let (status, _) = app
         .request("POST", "/v1/identity/root", root_body.into_bytes())
         .await?;
     check(status == 201, "identity root pin must return 201")?;
     let roster_wire = sign_roster_statement(
         &authority_signer,
+        &owner_user_id,
         1,
         vec![device_record(
             &authority_signer,
@@ -457,7 +476,8 @@ async fn e2e_body(
     .encode()
     .map_err(|e| fail(format!("encode roster: {e}")))?;
     let roster_body = format!(
-        r#"{{"user_id":"alice","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+        r#"{{"user_id":"{}","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+        owner_user_id.as_str(),
         hex_encode(&roster_wire)
     );
     let (status, _) = app
@@ -466,7 +486,7 @@ async fn e2e_body(
     check(status == 201, "identity roster POST must return 201")?;
 
     // 1. Bootstrap the workspace authority statement over HTTP.
-    let authority = sign_authority_statement(&authority_signer, &workspace)?;
+    let authority = sign_authority_statement(&authority_signer, &owner_user_id, &workspace)?;
     let authority_wire = hex_encode(
         &authority
             .encode()
@@ -546,6 +566,7 @@ async fn e2e_body(
     let freshness1 = sign_freshness_commitment(
         &authority_signer,
         freshness_commitment(
+            &owner_user_id,
             &workspace,
             &resource,
             1,
@@ -650,6 +671,7 @@ async fn e2e_body(
         WorkspaceStateStore::open(&dir.join("workspace.json")).map_err(|e| fail(format!("{e}")))?;
     let roster = sign_roster_statement(
         &authority_signer,
+        &owner_user_id,
         1,
         vec![device_record(
             &authority_signer,
@@ -665,6 +687,7 @@ async fn e2e_body(
         roster,
         rotator: sign_roster_statement(
             &authority_signer,
+            &owner_user_id,
             1,
             vec![device_record(
                 &authority_signer,
@@ -792,6 +815,7 @@ async fn e2e_body(
     let freshness2 = sign_freshness_commitment(
         &authority_signer,
         freshness_commitment(
+            &owner_user_id,
             &workspace,
             &resource,
             2,

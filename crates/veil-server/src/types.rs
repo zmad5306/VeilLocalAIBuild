@@ -5,7 +5,11 @@
 //! `docs/architecture/03-server-api-and-storage-design.md` §1.1).
 
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use veil_core::{ResourceId, UserId, WorkspaceId};
+use zeroize::Zeroizing;
+
+use crate::error::{ErrorCode, ServerError};
 
 /// Monotonic revision counter for a workspace's blob freshness chain.
 pub type CommitmentRevision = u64;
@@ -239,6 +243,233 @@ impl WkekEpochRotation {
     }
 }
 
+/// Normalized account handle used for identity lookups.
+///
+/// Normalization is `trim` + ASCII lowercase; the normalized form must be
+/// non-empty and at most [`veil_core::MAX_ID_LEN`] bytes with no ASCII control
+/// characters (0x00..=0x1F and 0x7F). Both the `InMemory*` and `Postgres*`
+/// identity stores enforce the identical rules, so duplicate normalized handles
+/// map to [`ErrorCode::Conflict`] on either backend.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AccountHandle(String);
+
+impl AccountHandle {
+    /// Maximum accepted length of a normalized account handle.
+    pub const MAX_LEN: usize = veil_core::MAX_ID_LEN;
+
+    /// Normalize a raw handle (`trim` + ASCII lowercase) and validate it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] when the normalized handle is
+    /// empty, overlong, or contains ASCII control characters.
+    pub fn normalize(raw: &str) -> Result<Self, ServerError> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if normalized.is_empty()
+            || normalized.len() > Self::MAX_LEN
+            || normalized.chars().any(|c| c.is_ascii_control())
+        {
+            return Err(ServerError::new(ErrorCode::InvalidInput));
+        }
+        Ok(Self(normalized))
+    }
+
+    /// Borrow the normalized handle.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A session token hash: an exact 64-character lowercase-hex SHA-256 digest.
+///
+/// The digest is held in a [`Zeroizing<String>`] so the secret never survives
+/// in an unzeroized allocation. [`std::fmt::Debug`] emits `"[REDACTED]"` and
+/// equality is constant-time via [`subtle::ConstantTimeEq`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionTokenHash(Zeroizing<String>);
+
+impl SessionTokenHash {
+    /// Construct from a candidate string, requiring exactly 64 lowercase hex
+    /// characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] for any non-conforming value. The
+    /// error never carries the rejected input.
+    pub fn new(raw: &str) -> Result<Self, ServerError> {
+        if raw.len() == 64
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            Ok(Self(Zeroizing::new(raw.to_owned())))
+        } else {
+            Err(ServerError::new(ErrorCode::InvalidInput))
+        }
+    }
+
+    /// Borrow the digest string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Constant-time comparison against another hash.
+    #[must_use]
+    pub fn constant_time_eq(&self, other: &Self) -> bool {
+        self.0.as_bytes().ct_eq(other.0.as_bytes()).into()
+    }
+}
+
+impl std::fmt::Debug for SessionTokenHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// A password hash held in a [`Zeroizing<String>`] container.
+///
+/// The value is never logged or formatted; [`std::fmt::Debug`] emits
+/// `"[REDACTED]"`.
+#[derive(Clone)]
+pub struct PasswordHash(Zeroizing<String>);
+
+impl PasswordHash {
+    /// Construct from a candidate string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] for empty values. The error never
+    /// carries the rejected input.
+    pub fn new(raw: &str) -> Result<Self, ServerError> {
+        if raw.is_empty() {
+            return Err(ServerError::new(ErrorCode::InvalidInput));
+        }
+        Ok(Self(Zeroizing::new(raw.to_owned())))
+    }
+
+    /// Borrow the hash string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Constant-time comparison against another hash.
+    #[must_use]
+    pub fn constant_time_eq(&self, other: &Self) -> bool {
+        self.0.as_bytes().ct_eq(other.0.as_bytes()).into()
+    }
+}
+
+impl std::fmt::Debug for PasswordHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Minimum accepted length (bytes) of a TOTP secret seed (03 §1.3).
+pub const MIN_TOTP_SEED_LEN: usize = 16;
+/// RFC 6238 TOTP step period in seconds.
+pub const TOTP_PERIOD_SECONDS: u64 = 30;
+/// RFC 6238 accepted window drift (±1 step around the current window).
+pub const TOTP_WINDOW_DRIFT: i64 = 1;
+/// Hard cap on step-up token TTL in seconds (03 §1.3).
+pub const MAX_STEP_UP_TTL_SECONDS: i64 = 300;
+/// Maximum accepted DPoP clock skew in seconds (±60s, exact boundary inclusive).
+pub const DPOP_MAX_CLOCK_SKEW_SECONDS: i64 = 60;
+
+/// A TOTP secret seed held in a [`Zeroizing<Vec<u8>>`] container.
+///
+/// Enforces the hard minimum entropy floor of [`MIN_TOTP_SEED_LEN`] bytes;
+/// [`std::fmt::Debug`] emits `"[REDACTED]"` and equality is constant-time via
+/// [`subtle::ConstantTimeEq`]. The seed never survives in an unzeroized
+/// allocation (03 §1.3).
+#[derive(Clone, PartialEq, Eq)]
+pub struct TotpSeed(Zeroizing<Vec<u8>>);
+
+impl TotpSeed {
+    /// Construct from raw seed bytes, requiring at least
+    /// [`MIN_TOTP_SEED_LEN`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] for short seeds. The error never
+    /// carries the rejected input.
+    pub fn new(raw: &[u8]) -> Result<Self, ServerError> {
+        if raw.len() < MIN_TOTP_SEED_LEN {
+            return Err(ServerError::new(ErrorCode::InvalidInput));
+        }
+        Ok(Self(Zeroizing::new(raw.to_vec())))
+    }
+
+    /// Borrow the seed bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Constant-time comparison against another seed.
+    #[must_use]
+    pub fn constant_time_eq(&self, other: &Self) -> bool {
+        self.0.as_slice().ct_eq(other.0.as_slice()).into()
+    }
+}
+
+impl std::fmt::Debug for TotpSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// A step-up token digest: an exact 64-character lowercase-hex SHA-256 digest.
+///
+/// Only the digest of a step-up token is ever stored — never the token itself.
+/// The digest is held in a [`Zeroizing<String>`] so the secret never survives
+/// in an unzeroized allocation; [`std::fmt::Debug`] emits `"[REDACTED]"` and
+/// equality is constant-time via [`subtle::ConstantTimeEq`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct StepUpTokenHash(Zeroizing<String>);
+
+impl StepUpTokenHash {
+    /// Construct from a candidate string, requiring exactly 64 lowercase hex
+    /// characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidInput`] for any non-conforming value. The
+    /// error never carries the rejected input.
+    pub fn new(raw: &str) -> Result<Self, ServerError> {
+        if raw.len() == 64
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            Ok(Self(Zeroizing::new(raw.to_owned())))
+        } else {
+            Err(ServerError::new(ErrorCode::InvalidInput))
+        }
+    }
+
+    /// Borrow the digest string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Constant-time comparison against another digest.
+    #[must_use]
+    pub fn constant_time_eq(&self, other: &Self) -> bool {
+        self.0.as_bytes().ct_eq(other.0.as_bytes()).into()
+    }
+}
+
+impl std::fmt::Debug for StepUpTokenHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 /// A pinned user identity root key (`RSK_u`) for one root generation.
 ///
 /// Root pinning is trust-on-first-use and IMMUTABLE per
@@ -300,6 +531,25 @@ mod tests {
     }
 
     #[test]
+    fn account_handle_normalizes_and_rejects_invalid() -> Result<(), crate::error::ServerError> {
+        use super::AccountHandle;
+        let handle = AccountHandle::normalize("  Alice@Example.COM ")?;
+        assert_eq!(handle.as_str(), "alice@example.com");
+        for bad in [
+            "",
+            "   ",
+            "a\u{7f}b",
+            &"a".repeat(AccountHandle::MAX_LEN + 1),
+        ] {
+            assert_eq!(
+                AccountHandle::normalize(bad).err().map(|e| e.code()),
+                Some(crate::error::ErrorCode::InvalidInput)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn identity_root_key_is_backend_neutral_value() -> Result<(), ServerError> {
         let user_id = veil_core::UserId::new("user-identity-1")
             .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
@@ -310,6 +560,46 @@ mod tests {
         };
         assert_eq!(key.root_pk, [7u8; 32]);
         assert_eq!(key, key);
+        Ok(())
+    }
+
+    #[test]
+    fn session_token_hash_validates_and_redacts() -> Result<(), crate::error::ServerError> {
+        use super::SessionTokenHash;
+        // 64 lowercase hex characters (mixed digits + letters).
+        let good = format!("{}{}", "0".repeat(63), "a");
+        let hash = SessionTokenHash::new(&good)?;
+        assert_eq!(hash.as_str(), good);
+        assert!(hash.constant_time_eq(&SessionTokenHash::new(&good)?));
+        assert!(!hash.constant_time_eq(&SessionTokenHash::new(&format!("{:02x}", 1u8).repeat(32))?));
+        assert_eq!(format!("{hash:?}"), "[REDACTED]");
+        for bad in [
+            "",
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"A".repeat(64),
+            &format!("{good}0"),
+        ] {
+            assert_eq!(
+                SessionTokenHash::new(bad).err().map(|e| e.code()),
+                Some(crate::error::ErrorCode::InvalidInput)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn password_hash_redacts_debug() -> Result<(), crate::error::ServerError> {
+        use super::PasswordHash;
+        let hash = PasswordHash::new("secret-hash")?;
+        assert_eq!(hash.as_str(), "secret-hash");
+        assert_eq!(format!("{hash:?}"), "[REDACTED]");
+        assert!(hash.constant_time_eq(&PasswordHash::new("secret-hash")?));
+        assert!(!hash.constant_time_eq(&PasswordHash::new("other")?));
+        assert_eq!(
+            PasswordHash::new("").err().map(|e| e.code()),
+            Some(crate::error::ErrorCode::InvalidInput)
+        );
         Ok(())
     }
 
@@ -325,6 +615,48 @@ mod tests {
         };
         assert_eq!(record.roster_seq, 3);
         assert_eq!(record.statement_raw_bytes.len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn totp_seed_enforces_minimum_length_and_redacts() -> Result<(), ServerError> {
+        use super::{TotpSeed, MIN_TOTP_SEED_LEN};
+        let seed = TotpSeed::new(&[7u8; MIN_TOTP_SEED_LEN])?;
+        assert_eq!(seed.as_bytes(), &[7u8; MIN_TOTP_SEED_LEN]);
+        assert!(seed.constant_time_eq(&TotpSeed::new(&[7u8; MIN_TOTP_SEED_LEN])?));
+        assert!(!seed.constant_time_eq(&TotpSeed::new(&[8u8; MIN_TOTP_SEED_LEN])?));
+        assert_eq!(format!("{seed:?}"), "[REDACTED]");
+        for len in [0usize, 1, 8, MIN_TOTP_SEED_LEN - 1] {
+            assert_eq!(
+                TotpSeed::new(&[0u8; 64][..len]).err().map(|e| e.code()),
+                Some(crate::error::ErrorCode::InvalidInput),
+                "seed of length {len} must be rejected"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn step_up_token_hash_validates_and_redacts() -> Result<(), ServerError> {
+        use super::StepUpTokenHash;
+        let good = format!("{}{}", "0".repeat(63), "a");
+        let hash = StepUpTokenHash::new(&good)?;
+        assert_eq!(hash.as_str(), good);
+        assert!(hash.constant_time_eq(&StepUpTokenHash::new(&good)?));
+        assert!(!hash.constant_time_eq(&StepUpTokenHash::new(&format!("{:02x}", 1u8).repeat(32))?));
+        assert_eq!(format!("{hash:?}"), "[REDACTED]");
+        for bad in [
+            "",
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"A".repeat(64),
+            &format!("{good}0"),
+        ] {
+            assert_eq!(
+                StepUpTokenHash::new(bad).err().map(|e| e.code()),
+                Some(crate::error::ErrorCode::InvalidInput)
+            );
+        }
         Ok(())
     }
 }

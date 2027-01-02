@@ -17,6 +17,274 @@
     }
   ],
   "paths": {
+    "/v1/auth/register": {
+      "post": {
+        "summary": "Register an account with an Argon2id password",
+        "description": "Argon2id password registration. The duplicate-handle check and per-IP/per-handle rate limit run BEFORE any expensive Argon2id hashing. Request bodies larger than 8 KiB fail closed with 400 INVALID_INPUT.",
+        "operationId": "postAuthRegister",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthRegisterRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Account registered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthRegisterResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/v1/auth/login": {
+      "post": {
+        "summary": "Verify an Argon2id password and mint a session token",
+        "description": "Argon2id password verification with no existence oracle: unknown handles and wrong passwords both return 401 UNAUTHORIZED. A fresh 32-byte session token is minted; only its SHA-256 digest is stored.",
+        "operationId": "postAuthLogin",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthLoginRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Login successful; session token minted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthLoginResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/v1/auth/refresh": {
+      "post": {
+        "summary": "Rotate a session token for a live session",
+        "description": "Revokes the presented session token and mints a fresh one for the same account. Fails closed with 401 UNAUTHORIZED when the presented session token is missing, expired, or unknown.",
+        "operationId": "postAuthRefresh",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthEmptyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Session token rotated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthRefreshResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          }
+        }
+      }
+    },
+    "/v1/auth/logout": {
+      "post": {
+        "summary": "Revoke the caller's session",
+        "description": "Revokes the presented session token. Always returns 204 on any well-formed request (revocation is idempotent and never leaks session existence).",
+        "operationId": "postAuthLogout",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthEmptyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Session revoked (idempotent)."
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          }
+        }
+      }
+    },
+    "/v1/auth/totp/enroll": {
+      "post": {
+        "summary": "Mint a TOTP seed for the caller's account",
+        "description": "Mints a fresh TOTP seed for the caller's authenticated account. The seed is returned exactly once for authenticator-app provisioning and is never logged.",
+        "operationId": "postAuthTotpEnroll",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthEmptyRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "TOTP seed minted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthTotpEnrollResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          }
+        }
+      }
+    },
+    "/v1/auth/totp/confirm": {
+      "post": {
+        "summary": "Confirm TOTP enrollment with the first code",
+        "description": "Verifies the caller's first TOTP code against the enrolled seed with a single atomic compare-and-advance-step operation, confirming enrollment.",
+        "operationId": "postAuthTotpConfirm",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthTotpCodeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Enrollment confirmed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthTotpConfirmResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          }
+        }
+      }
+    },
+    "/v1/auth/totp/step-up": {
+      "post": {
+        "summary": "Mint a step-up token for a verified TOTP code",
+        "description": "Verifies a TOTP code and mints a step-up token whose TTL is hard-capped at MAX_STEP_UP_TTL_SECONDS (300s). TTLs of 0 or beyond the cap fail closed with 400 INVALID_INPUT.",
+        "operationId": "postAuthTotpStepUp",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthTotpStepUpRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Step-up token minted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthTotpStepUpResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/VerificationFailed"
+          }
+        }
+      }
+    },
     "/v1/workspaces/{id}/authority": {
       "post": {
         "summary": "Persist a WorkspaceAuthorityStatement",
@@ -1061,6 +1329,188 @@
           }
         }
       },
+      "AuthRegisterRequest": {
+        "type": "object",
+        "required": [
+          "handle",
+          "password"
+        ],
+        "properties": {
+          "handle": {
+            "type": "string",
+            "description": "Account handle; normalized before any expensive hashing."
+          },
+          "password": {
+            "type": "string",
+            "description": "Plaintext password; hashed with Argon2id before storage."
+          }
+        }
+      },
+      "AuthRegisterResponse": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "handle"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "handle": {
+            "type": "string"
+          }
+        }
+      },
+      "AuthLoginRequest": {
+        "type": "object",
+        "required": [
+          "handle",
+          "password"
+        ],
+        "properties": {
+          "handle": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        }
+      },
+      "AuthLoginResponse": {
+        "type": "object",
+        "required": [
+          "access_token",
+          "account_id",
+          "handle"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "Hex-encoded 32-byte session token; only its SHA-256 digest is stored server-side."
+          },
+          "account_id": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "handle": {
+            "type": "string"
+          }
+        }
+      },
+      "AuthRefreshResponse": {
+        "type": "object",
+        "required": [
+          "access_token",
+          "account_id"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string"
+          },
+          "account_id": {
+            "type": "integer",
+            "format": "uint64"
+          }
+        }
+      },
+      "AuthEmptyRequest": {
+        "type": "object",
+        "description": "Any well-formed JSON object; no fields are required."
+      },
+      "AuthTotpCodeRequest": {
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Current RFC 6238 TOTP code."
+          }
+        }
+      },
+      "AuthTotpEnrollResponse": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "seed",
+          "confirmed"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "seed": {
+            "type": "string",
+            "description": "Hex-encoded TOTP seed; returned exactly once for provisioning."
+          },
+          "confirmed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "AuthTotpConfirmResponse": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "accepted_step",
+          "confirmed"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "accepted_step": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "confirmed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "AuthTotpStepUpRequest": {
+        "type": "object",
+        "required": [
+          "code",
+          "ttl_seconds"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 1,
+            "maximum": 300
+          }
+        }
+      },
+      "AuthTotpStepUpResponse": {
+        "type": "object",
+        "required": [
+          "account_id",
+          "step_up_token",
+          "expires_at"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "integer",
+            "format": "uint64"
+          },
+          "step_up_token": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "uint64"
+          }
+        }
+      },
       "ErrorBody": {
         "type": "object",
         "required": [
@@ -1083,6 +1533,8 @@
               "UNAUTHORIZED",
               "VERIFICATION_FAILED",
               "UNAVAILABLE",
+              "TOO_MANY_REQUESTS",
+              "DPOP_DEVICE_MISMATCH",
               "INTERNAL"
             ],
             "description": "Stable machine-readable error code; never SQL text, query parameters, key material, filenames, or paths."
@@ -1345,6 +1797,16 @@
       },
       "Conflict": {
         "description": "CAS precondition failure, stale WKEK epoch, duplicate commitment, duplicate resource-scoped envelope tuple, or governance rollback.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorBody"
+            }
+          }
+        }
+      },
+      "TooManyRequests": {
+        "description": "Per-IP/per-handle auth failure budget exhausted (anti-spray / anti-lockout rate limiting).",
         "content": {
           "application/json": {
             "schema": {

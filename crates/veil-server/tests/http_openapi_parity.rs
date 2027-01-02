@@ -35,7 +35,8 @@ use veil_server::types::{
     WkekEpochCommitmentRecord, WkekEpochRotation, WrappedKeyEnvelope,
 };
 use veil_server::{
-    InMemoryIdentityStore, InMemoryKeyVaultStore, PostgresIdentityStore, PostgresKeyVaultStore,
+    in_memory_identity_session_pair, InMemoryDpopNonceStore, InMemoryIdentityStore,
+    InMemoryKeyVaultStore, InMemoryTotpStore, PostgresIdentityStore, PostgresKeyVaultStore,
     ServerConfig,
 };
 use zeroize::Zeroizing;
@@ -106,6 +107,20 @@ fn unique_resource_id() -> TestResult<ResourceId> {
         .map_err(|_| fail("invalid generated resource id"))
 }
 
+/// Process-unique owner user id for the shared `authority_signer()` fixture so
+/// parallel/repeated PostgreSQL runs never collide with other test crates'
+/// `"alice"` root keys (TOFU immutability) or prior runs' rosters.
+fn http_owner_user() -> &'static str {
+    static OWNER: OnceLock<String> = OnceLock::new();
+    OWNER.get_or_init(|| {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or_default();
+        format!("alice-http-{epoch:013x}-{}", std::process::id())
+    })
+}
+
 fn authority_signer() -> SigningKey {
     SigningKey::from_bytes(&[0x11u8; 32])
 }
@@ -132,7 +147,7 @@ fn signed_authority_bytes_with(
         authority_seq: seq,
         genesis_wk_version: 1,
         members: vec![WorkspaceMember {
-            user_id: UserId::new("alice").map_err(|_| fail("valid user id"))?,
+            user_id: UserId::new(http_owner_user()).map_err(|_| fail("valid user id"))?,
             role: WorkspaceRole::Owner,
         }],
     };
@@ -339,7 +354,7 @@ fn signed_blob_commitment_bytes(
         blob_sha256: meta.blob_sha256,
         prev_blob_sha256: meta.prev_blob_sha256,
         authority_seq: meta.authority_seq,
-        signer_user_id: UserId::new("alice").map_err(|_| fail("valid user id"))?,
+        signer_user_id: UserId::new(http_owner_user()).map_err(|_| fail("valid user id"))?,
         signer_root_generation: 1,
         signer_roster_seq: 1,
         signer_device_id: DeviceId::new("device-http-1").map_err(|_| fail("valid device id"))?,
@@ -539,7 +554,17 @@ fn app_with_identity(
     store: Arc<dyn DynKeyVaultStore>,
     identity: Arc<dyn DynIdentityStore>,
 ) -> TestResult<Router> {
-    let state = AppState::with_identity_store(store, identity, &test_config())?;
+    let (account_identity_store, session_store) = in_memory_identity_session_pair();
+    let totp_store = InMemoryTotpStore::new_with_state(Arc::clone(account_identity_store.state()));
+    let state = AppState::with_auth_stores(
+        store,
+        identity,
+        Arc::new(account_identity_store),
+        Arc::new(session_store),
+        Arc::new(totp_store),
+        Arc::new(InMemoryDpopNonceStore::new()),
+        &test_config(),
+    )?;
     Ok(build_router(state))
 }
 
@@ -598,10 +623,11 @@ fn active_device_record(
 /// HTTP so per-role verification accepts statements signed by
 /// `authority_signer()`.
 async fn bootstrap_owner_identity(router: &Router) -> TestResult {
+    let owner = http_owner_user();
     let pk = signer_pk();
-    pin_identity_root_http(router.clone(), "alice", 1, &pk).await?;
+    pin_identity_root_http(router.clone(), owner, 1, &pk).await?;
     let dev = active_device_record("device-http-1", pk, DeviceStatus::Active)?;
-    register_roster_http(router, &authority_signer(), "alice", 1, 1, vec![dev], true).await
+    register_roster_http(router, &authority_signer(), owner, 1, 1, vec![dev], true).await
 }
 
 /// Bootstrap `"alice"`'s identity root + roster AND the workspace's initial
@@ -792,11 +818,13 @@ fn openapi_document_declares_bearer_security_scheme_and_error_codes() -> TestRes
         ErrorCode::Unauthorized,
         ErrorCode::VerificationFailed,
         ErrorCode::InvalidInput,
+        ErrorCode::TooManyRequests,
+        ErrorCode::DpopDeviceMismatch,
         ErrorCode::Internal,
     ];
     check(
-        all_codes.len() == 14,
-        "expected exactly 14 ErrorCode enum entries",
+        all_codes.len() == 16,
+        "expected exactly 16 ErrorCode enum entries",
     )?;
     for code in all_codes {
         let required = code.as_str();
@@ -1059,6 +1087,36 @@ fn expected_response_statuses(method: &str, path: &str) -> &'static [&'static st
         ("POST", "/v1/identity/roster") => &["201", "400", "401", "403", "404", "409"],
         // Issue #91 — latest verified roster read: 404 when unknown.
         ("GET", "/v1/identity/roster/{user}") => &["200", "400", "401", "403", "404"],
+        // Issue #76 — Argon2id registration: 201 on success, 400 for malformed
+        // input, 401/403 reserved by the global 400/401/403 rule, 409 on a
+        // duplicate handle, 429 when the per-IP/per-handle failure budget is
+        // exhausted.
+        ("POST", "/v1/auth/register") => &["201", "400", "401", "403", "409", "429"],
+        // Issue #76 — Argon2id login: 200 on success, 400 for malformed input,
+        // 401 on a wrong password or unknown handle (no existence oracle),
+        // 403 reserved by the global 400/401/403 rule, 429 when the failure
+        // budget is exhausted.
+        ("POST", "/v1/auth/login") => &["200", "400", "401", "403", "429"],
+        // Issue #76 — session rotation: 200 on success, 400 for a malformed
+        // body, 401 when the presented session token is missing/expired, 403
+        // reserved by the global 400/401/403 rule.
+        ("POST", "/v1/auth/refresh") => &["200", "400", "401", "403"],
+        // Issue #76 — session revocation: 204 on success, 400 for a
+        // malformed body, 401 when the session token is missing/expired, 403
+        // reserved by the global 400/401/403 rule.
+        ("POST", "/v1/auth/logout") => &["204", "400", "401", "403"],
+        // Issue #76 — TOTP seed mint: 200 on success, 400 for a malformed
+        // body, 401 when the session token is missing/expired, 403 reserved by
+        // the global 400/401/403 rule.
+        ("POST", "/v1/auth/totp/enroll") => &["200", "400", "401", "403"],
+        // Issue #76 — TOTP enrollment confirmation: 200 on success, 400 for a
+        // malformed body, 401 when the session token is missing/expired, 403
+        // reserved by the global 400/401/403 rule.
+        ("POST", "/v1/auth/totp/confirm") => &["200", "400", "401", "403"],
+        // Issue #76 — step-up token mint: 200 on success, 400 for a malformed
+        // body or out-of-bounds TTL, 401 when the session token is
+        // missing/expired, 403 reserved by the global 400/401/403 rule.
+        ("POST", "/v1/auth/totp/step-up") => &["200", "400", "401", "403"],
         _ => &[],
     }
 }
