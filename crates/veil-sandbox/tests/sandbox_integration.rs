@@ -10,7 +10,7 @@
 //!   orphaned child processes after close, tab close, and panic/drop.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use veil_sandbox::error::SandboxError;
 use veil_sandbox::executor::{SandboxExecutor, SandboxWorker};
@@ -381,7 +381,8 @@ fn teardown_on_close_leaves_zero_residual_dirs_and_orphans() {
 fn teardown_on_panic_catch_unwind_leaves_zero_residue() {
     // A lease dropped inside a panicking closure must still scrub and remove
     // its directory (panic-safe Drop during stack unwinding).
-    let captured: Arc<OnceLock<std::path::PathBuf>> = Arc::new(OnceLock::new());
+    let captured: Arc<std::sync::OnceLock<std::path::PathBuf>> =
+        Arc::new(std::sync::OnceLock::new());
     let captured_inner = Arc::clone(&captured);
     let panicked = std::panic::catch_unwind(move || {
         let mut lease = expect_ok!(HostScratchLease::acquire(4096), "lease");
