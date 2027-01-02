@@ -13,6 +13,7 @@
 //! compiled but not yet called from the public executor path, so the
 //! workspace-wide `dead_code` deny policy is relaxed at module scope.
 #![allow(dead_code)]
+#![allow(clippy::duplicated_attributes)]
 
 use crate::error::{Result, SandboxError};
 use crate::executor::SandboxWorker;

@@ -15,7 +15,9 @@
 #![cfg(target_os = "linux")]
 
 pub mod ffi;
+#[allow(dead_code)]
 pub mod namespaces;
+#[allow(dead_code)]
 pub mod worker;
 
 pub use worker::LinuxNamespaceWorker;

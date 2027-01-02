@@ -4,12 +4,11 @@
 //! This file contains ZERO `unsafe` code: every raw syscall is reached
 //! through the safe wrappers in [`super::ffi`] (`unshare`, `mount`,
 //! `pivot_root`, `umount2`, `statfs`, `setrlimit`, `prctl2`, `execve`,
-//! and `clone3`) or through the safe `extern "C"` declarations in the
-//! `libc` crate (`getuid`, `getgid`, `pipe2`, `kill`, `waitpid`). Raw
-//! file descriptors are adopted into `OwnedFd` exactly once via the
-//! safe std adoption boundary, and the child context is handed across
-//! the clone boundary through a process-global `Mutex` instead of a raw
-//! boxed pointer. The spawn sequence is:
+//! `clone3`, `getuid_raw`, `getgid_raw`, `pipe2_cloexec`, `kill_raw`,
+//! `waitpid_raw`, and `adopt_fd_owned`). Raw file descriptors are
+//! adopted into `OwnedFd` exactly once via the safe std adoption
+//! boundary, and the child context is handed across the clone boundary
+//! through a process-global `Mutex` instead of a raw boxed pointer. The spawn sequence is:
 //!
 //! 1. `clone3` the child with `CLONE_NEWUSER` only.
 //! 2. The child maps its own uid/gid via `/proc/self/{uid,gid}_map`,

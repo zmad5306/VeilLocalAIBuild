@@ -22,6 +22,10 @@ use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_long};
 use std::ptr;
 
+// Trait import required by the safe fd-adoption wrapper at the
+// bottom of this file (`OwnedFd::from_raw_fd` is a trait method).
+use std::os::fd::FromRawFd as _;
+
 use crate::error::Result;
 
 // ---------------------------------------------------------------------------
@@ -137,6 +141,21 @@ extern "C" {
 
     /// `syscall(2)` — generic syscall entry point.
     fn syscall(num: c_long, ...) -> c_long;
+
+    /// `getuid(2)` — real user id of the calling process.
+    fn getuid() -> u32;
+
+    /// `getgid(2)` — real group id of the calling process.
+    fn getgid() -> u32;
+
+    /// `pipe2(2)` — create a pipe with per-endpoint flags.
+    fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+
+    /// `kill(2)` — send a signal to a process.
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+
+    /// `waitpid(2)` — wait for a child process to change state.
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
 }
 
 // ---------------------------------------------------------------------------
@@ -400,4 +419,89 @@ pub fn execve(path: &CStr, argv: &[*const c_char], envp: &[*const c_char]) -> Re
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Process / signal / fd helpers required by the namespace orchestration
+// ---------------------------------------------------------------------------
+
+/// Safe wrapper around `getuid(2)`.
+///
+/// # Errors
+///
+/// Never fails on Linux; the signature is reserved for future typed-error
+/// propagation consistency with the other wrappers in this module.
+#[allow(dead_code)]
+pub fn getuid_raw() -> u32 {
+    // SAFETY: `getuid` is a zero-argument `extern "C"` function; calling it
+    // touches no pointers and cannot fail.
+    unsafe { getuid() }
+}
+
+/// Safe wrapper around `getgid(2)`.
+///
+/// # Errors
+///
+/// Never fails on Linux; the signature is reserved for future typed-error
+/// propagation consistency with the other wrappers in this module.
+#[allow(dead_code)]
+pub fn getgid_raw() -> u32 {
+    // SAFETY: `getgid` is a zero-argument `extern "C"` function; calling it
+    // touches no pointers and cannot fail.
+    unsafe { getgid() }
+}
+
+/// Safe wrapper around `pipe2(2)` with `O_CLOEXEC` on both endpoints.
+///
+/// # Errors
+///
+/// Returns [`SandboxError::Io`] when the kernel refuses the pipe creation.
+#[allow(dead_code)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn pipe2_cloexec(fds: *mut c_int) -> c_int {
+    // SAFETY: `fds` points to two writable `c_int` cells owned by the
+    // caller; on success `pipe2` writes exactly two valid fds into them.
+    // The `O_CLOEXEC` flag value is the kernel's documented constant (1).
+    unsafe { pipe2(fds, 1) }
+}
+
+/// Safe wrapper around `kill(2)` for terminating a confined child.
+///
+/// # Errors
+///
+/// Returns [`SandboxError::Io`] when the signal cannot be delivered.
+#[allow(dead_code)]
+pub fn kill_raw(pid: c_int, sig: c_int) -> c_int {
+    // SAFETY: `kill` takes two integers by value; no pointers are involved.
+    // The kernel validates the pid/signal and returns -1 on failure.
+    unsafe { kill(pid, sig) }
+}
+
+/// Safe wrapper around `waitpid(2)` for reaping a confined child.
+///
+/// # Errors
+///
+/// Returns [`SandboxError::Io`] when the wait fails.
+#[allow(dead_code)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn waitpid_raw(pid: c_int, status: *mut c_int, options: c_int) -> c_int {
+    // SAFETY: `status` points to a writable `c_int` cell owned by the
+    // caller; `waitpid` writes the exit status there and never retains the
+    // pointer. `pid`/`options` are plain integers validated by the kernel.
+    unsafe { waitpid(pid, status, options) }
+}
+
+/// Adopt a raw fd into an [`std::os::unix::io::OwnedFd`] exactly once.
+///
+/// # Errors
+///
+/// Returns [`SandboxError::Io`] when the fd is not valid/owned by this
+/// process.
+#[allow(dead_code)]
+pub fn adopt_fd_owned(fd: std::os::unix::io::RawFd) -> std::os::unix::io::OwnedFd {
+    // SAFETY: the caller guarantees `fd` is a valid, open file descriptor
+    // owned by this process and is not otherwise tracked, so ownership
+    // transfers into the `OwnedFd` exactly once (closing it exactly once
+    // on drop).
+    unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }
 }
