@@ -664,6 +664,19 @@ impl crate::store::IdentityStore for InMemoryIdentityStore {
             .ok_or_else(crate::store::not_found)
     }
 
+    async fn get_latest_identity_root(&self, user_id: &UserId) -> Result<IdentityRootKey> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| crate::error::ServerError::new(ErrorCode::Internal))?;
+        state
+            .roots
+            .range((user_id.clone(), 1)..=(user_id.clone(), u64::MAX))
+            .next_back()
+            .map(|(_, record)| record.clone())
+            .ok_or_else(crate::store::not_found)
+    }
+
     async fn put_device_roster(
         &self,
         user_id: &UserId,

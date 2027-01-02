@@ -978,3 +978,50 @@ fn conf_error_rendering_leaks_no_secrets_entry() -> TestResult {
         },
     )
 }
+
+/// `get_latest_identity_root` parity: unknown user fails closed with
+/// `NOT_FOUND`; generation 1 returns gen-1 root; pinning generation 2 advances
+/// the latest root returned on both backends identically.
+async fn conf_get_latest_identity_root_parity(store: &dyn DynIdentityStore) -> TestResult {
+    let user = unique_user_id()?;
+    let err = store
+        .get_latest_identity_root(&user)
+        .await
+        .err()
+        .ok_or_else(|| fail("unpinned user must return NOT_FOUND"))?;
+    check(
+        err.code() == ErrorCode::NotFound,
+        format!("expected NOT_FOUND, got {}", err.code()),
+    )?;
+
+    let signer1 = signer_from_seed(0xB1);
+    let pk1 = signer_pk(&signer1);
+    store.pin_identity_root(&user, 1, &pk1).await?;
+    let latest1 = store.get_latest_identity_root(&user).await?;
+    check(
+        latest1.root_generation == 1 && latest1.root_pk == pk1,
+        "latest root after gen 1 pin must be gen 1",
+    )?;
+
+    let signer2 = signer_from_seed(0xB2);
+    let pk2 = signer_pk(&signer2);
+    store.pin_identity_root(&user, 2, &pk2).await?;
+    let latest2 = store.get_latest_identity_root(&user).await?;
+    check(
+        latest2.root_generation == 2 && latest2.root_pk == pk2,
+        "latest root after gen 2 pin must advance to gen 2",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn conf_get_latest_identity_root_parity_entry() -> TestResult {
+    run_dual(
+        |store: InMemoryIdentityStore| {
+            Box::pin(async move { conf_get_latest_identity_root_parity(&store).await })
+        },
+        |store: PostgresIdentityStore| {
+            Box::pin(async move { conf_get_latest_identity_root_parity(&store).await })
+        },
+    )
+}

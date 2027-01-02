@@ -29,11 +29,15 @@ use veil_crypto::signing::{
 };
 use veil_server::error::{ErrorCode, ServerError};
 use veil_server::http::{build_router, mounted_routes, AppState, DynKeyVaultStore, MAX_BODY_BYTES};
+use veil_server::store::DynIdentityStore;
 use veil_server::types::{
     AuthorityStatementRecord, BlobFreshnessCommitmentInput, OpaqueResource,
     WkekEpochCommitmentRecord, WkekEpochRotation, WrappedKeyEnvelope,
 };
-use veil_server::{InMemoryKeyVaultStore, PostgresKeyVaultStore, ServerConfig};
+use veil_server::{
+    InMemoryIdentityStore, InMemoryKeyVaultStore, PostgresIdentityStore, PostgresKeyVaultStore,
+    ServerConfig,
+};
 use zeroize::Zeroizing;
 
 const BEARER: &str = "test-bearer-token";
@@ -110,8 +114,36 @@ fn other_signer() -> SigningKey {
     SigningKey::from_bytes(&[0x22u8; 32])
 }
 
+fn rotator_root_signer() -> SigningKey {
+    SigningKey::from_bytes(&[0x31u8; 32])
+}
+
+fn rotator_device_signer() -> SigningKey {
+    SigningKey::from_bytes(&[0x32u8; 32])
+}
+
+fn writer_root_signer() -> SigningKey {
+    SigningKey::from_bytes(&[0x41u8; 32])
+}
+
+fn writer_device_signer() -> SigningKey {
+    SigningKey::from_bytes(&[0x42u8; 32])
+}
+
+fn viewer_root_signer() -> SigningKey {
+    SigningKey::from_bytes(&[0x51u8; 32])
+}
+
+fn viewer_device_signer() -> SigningKey {
+    SigningKey::from_bytes(&[0x52u8; 32])
+}
+
 fn signer_pk() -> [u8; 32] {
     authority_signer().verifying_key().to_bytes()
+}
+
+fn rotator_dpk() -> [u8; 32] {
+    rotator_device_signer().verifying_key().to_bytes()
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -127,10 +159,24 @@ fn signed_authority_bytes_with(
         workspace_id: WorkspaceId::new(workspace).map_err(|_| fail("valid workspace id"))?,
         authority_seq: seq,
         genesis_wk_version: 1,
-        members: vec![WorkspaceMember {
-            user_id: UserId::new("alice").map_err(|_| fail("valid user id"))?,
-            role: WorkspaceRole::Owner,
-        }],
+        members: vec![
+            WorkspaceMember {
+                user_id: UserId::new("alice").map_err(|_| fail("valid user id"))?,
+                role: WorkspaceRole::Owner,
+            },
+            WorkspaceMember {
+                user_id: UserId::new("bob-rotator").map_err(|_| fail("valid user id"))?,
+                role: WorkspaceRole::Admin,
+            },
+            WorkspaceMember {
+                user_id: UserId::new("user-http-owner").map_err(|_| fail("valid user id"))?,
+                role: WorkspaceRole::Editor,
+            },
+            WorkspaceMember {
+                user_id: UserId::new("dave-viewer").map_err(|_| fail("valid user id"))?,
+                role: WorkspaceRole::Viewer,
+            },
+        ],
     };
     SignedStatement::sign(signer, statement)
         .map_err(|_| fail("sign authority statement"))?
@@ -194,7 +240,7 @@ fn rotation_payload(
     Ok(WkekEpochRotation::new(
         workspace.clone(),
         commitment_raw_bytes,
-        signer_pk(),
+        rotator_dpk(),
         envelopes,
     ))
 }
@@ -243,7 +289,11 @@ fn keys_rotate_json_body(
     )
 }
 
-fn signed_wkek_commitment_bytes(workspace: &str, wk_version: u64) -> TestResult<Vec<u8>> {
+fn signed_wkek_commitment_bytes_with(
+    signer: &SigningKey,
+    workspace: &str,
+    wk_version: u64,
+) -> TestResult<Vec<u8>> {
     let commitment = WkekEpochCommitment {
         workspace_id: WorkspaceId::new(workspace).map_err(|_| fail("valid workspace id"))?,
         wk_version,
@@ -251,10 +301,14 @@ fn signed_wkek_commitment_bytes(workspace: &str, wk_version: u64) -> TestResult<
         wkek_key_commitment: [0x42u8; 32],
         recipient_devices_hash: [0x24u8; 32],
     };
-    SignedStatement::sign(&authority_signer(), commitment)
+    SignedStatement::sign(signer, commitment)
         .map_err(|_| fail("sign wkek commitment"))?
         .encode()
         .map_err(|_| fail("encode signed wkek commitment"))
+}
+
+fn signed_wkek_commitment_bytes(workspace: &str, wk_version: u64) -> TestResult<Vec<u8>> {
+    signed_wkek_commitment_bytes_with(&rotator_device_signer(), workspace, wk_version)
 }
 
 /// Build the exact canonical signed [`veil_crypto::signing::BlobFreshnessCommitment`]
@@ -500,15 +554,192 @@ fn test_config() -> ServerConfig {
     ServerConfig {
         database_url: None,
         bearer_token: Zeroizing::new(BEARER.to_owned()),
-        authority_signer_pk: Zeroizing::new(signer_pk()),
         allow_in_memory: true,
         bind_addr: "127.0.0.1:0".to_owned(),
     }
 }
 
-fn app(store: Arc<dyn DynKeyVaultStore>) -> TestResult<Router> {
-    let state = AppState::new(store, &test_config())?;
+/// Paired KeyVault and user-identity stores for one backend in the dual-backend
+/// parity matrix. Derefs to `DynKeyVaultStore` so direct store assertions remain
+/// ergonomic while `app(stores.clone())` wires both stores into `AppState`.
+#[derive(Clone)]
+struct Stores {
+    kv: Arc<dyn DynKeyVaultStore>,
+    id: Arc<dyn DynIdentityStore>,
+}
+
+impl std::ops::Deref for Stores {
+    type Target = dyn DynKeyVaultStore;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.kv
+    }
+}
+
+fn app(stores: Stores) -> TestResult<Router> {
+    let state = AppState::with_stores(
+        Arc::clone(&stores.kv),
+        Arc::clone(&stores.id),
+        &test_config(),
+    )?;
     Ok(build_router(state))
+}
+
+fn signed_roster_with_devices(
+    root_signer: &SigningKey,
+    user: &UserId,
+    root_generation: u64,
+    roster_seq: u64,
+    devices: Vec<DeviceRecord>,
+) -> TestResult<Vec<u8>> {
+    SignedStatement::sign(
+        root_signer,
+        DeviceRosterStatement {
+            user_id: user.clone(),
+            root_generation,
+            roster_seq,
+            devices,
+        },
+    )
+    .map_err(|_| fail("sign roster statement"))?
+    .encode()
+    .map_err(|_| fail("encode roster statement"))
+}
+
+fn make_device_record(
+    device_id: &str,
+    device_signer: &SigningKey,
+    status: DeviceStatus,
+) -> TestResult<DeviceRecord> {
+    Ok(DeviceRecord {
+        device_id: DeviceId::new(device_id).map_err(|_| fail("valid device id"))?,
+        x25519_pk: [0x11u8; 32],
+        ml_kem_ek: [0x22u8; veil_crypto::kem_wrap::ML_KEM_768_EK_LEN],
+        ed25519_dpk: device_signer.verifying_key().to_bytes(),
+        status,
+    })
+}
+
+/// Idempotently seed the standard per-role identities (`alice` Owner RSK_u,
+/// `bob-rotator` Admin rotator DPK_d, `user-http-owner` Editor writer DPK_d,
+/// `dave-viewer` Viewer DPK_d) in `stores.id` so every HTTP test exercises
+/// distinct per-role verification on both InMemory and PostgreSQL.
+async fn seed_standard_identities(stores: &Stores) -> TestResult {
+    let alice = UserId::new("alice").map_err(|_| fail("alice uid"))?;
+    let bob = UserId::new("bob-rotator").map_err(|_| fail("bob uid"))?;
+    let writer = UserId::new("user-http-owner").map_err(|_| fail("writer uid"))?;
+    let viewer = UserId::new("dave-viewer").map_err(|_| fail("viewer uid"))?;
+
+    stores
+        .id
+        .pin_identity_root(&alice, 1, &authority_signer().verifying_key().to_bytes())
+        .await?;
+    stores
+        .id
+        .pin_identity_root(&bob, 1, &rotator_root_signer().verifying_key().to_bytes())
+        .await?;
+    stores
+        .id
+        .pin_identity_root(&writer, 1, &writer_root_signer().verifying_key().to_bytes())
+        .await?;
+    stores
+        .id
+        .pin_identity_root(&viewer, 1, &viewer_root_signer().verifying_key().to_bytes())
+        .await?;
+
+    let bob_roster = signed_roster_with_devices(
+        &rotator_root_signer(),
+        &bob,
+        1,
+        1,
+        vec![make_device_record(
+            "device-rotator-1",
+            &rotator_device_signer(),
+            DeviceStatus::Active,
+        )?],
+    )?;
+    if let Err(err) = stores
+        .id
+        .put_device_roster(
+            &bob,
+            &bob_roster,
+            &rotator_root_signer().verifying_key().to_bytes(),
+        )
+        .await
+    {
+        if err.code() != ErrorCode::Conflict {
+            return Err(err.into());
+        }
+    }
+
+    let writer_roster = signed_roster_with_devices(
+        &writer_root_signer(),
+        &writer,
+        1,
+        1,
+        vec![make_device_record(
+            "device-http-1",
+            &writer_device_signer(),
+            DeviceStatus::Active,
+        )?],
+    )?;
+    if let Err(err) = stores
+        .id
+        .put_device_roster(
+            &writer,
+            &writer_roster,
+            &writer_root_signer().verifying_key().to_bytes(),
+        )
+        .await
+    {
+        if err.code() != ErrorCode::Conflict {
+            return Err(err.into());
+        }
+    }
+
+    let viewer_roster = signed_roster_with_devices(
+        &viewer_root_signer(),
+        &viewer,
+        1,
+        1,
+        vec![make_device_record(
+            "device-viewer-1",
+            &viewer_device_signer(),
+            DeviceStatus::Active,
+        )?],
+    )?;
+    if let Err(err) = stores
+        .id
+        .put_device_roster(
+            &viewer,
+            &viewer_roster,
+            &viewer_root_signer().verifying_key().to_bytes(),
+        )
+        .await
+    {
+        if err.code() != ErrorCode::Conflict {
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+/// Seed the standard per-role identities AND persist the verified
+/// `WorkspaceAuthorityStatement` for `wid` (signed by Owner `alice`'s RSK_u).
+async fn seed_workspace_authority(stores: &Stores, wid: &WorkspaceId) -> TestResult {
+    seed_standard_identities(stores).await?;
+    let auth_bytes = signed_authority_bytes(wid.as_str(), 1)?;
+    stores
+        .kv
+        .put_authority_statement(
+            &AuthorityStatementRecord {
+                workspace_id: wid.clone(),
+                raw_bytes: auth_bytes,
+            },
+            &signer_pk(),
+        )
+        .await?;
+    Ok(())
 }
 
 fn req_builder(method: &str, uri: &str) -> axum::http::request::Builder {
@@ -986,7 +1217,10 @@ fn expected_response_statuses(method: &str, path: &str) -> &'static [&'static st
 
 #[tokio::test]
 async fn live_router_mounts_every_route_in_mounted_routes() -> TestResult {
-    let store: Arc<dyn DynKeyVaultStore> = Arc::new(InMemoryKeyVaultStore::new());
+    let store = Stores {
+        kv: Arc::new(InMemoryKeyVaultStore::new()),
+        id: Arc::new(InMemoryIdentityStore::new()),
+    };
     for (method, template) in mounted_routes() {
         let uri = template
             .replace("{id}", "ws-probe")
@@ -996,7 +1230,7 @@ async fn live_router_mounts_every_route_in_mounted_routes() -> TestResult {
         let req = req_builder(method, &uri)
             .body(Body::empty())
             .map_err(|_| fail("build probe request"))?;
-        let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+        let (status, body) = send(app(store.clone())?, req).await?;
         assert_status_and_error(status, &body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
     }
     Ok(())
@@ -1075,22 +1309,34 @@ fn database_url() -> TestResult<Option<String>> {
     }
 }
 
-async fn backend_stores() -> TestResult<Vec<(Backend, Arc<dyn DynKeyVaultStore>)>> {
-    let mut stores: Vec<(Backend, Arc<dyn DynKeyVaultStore>)> =
-        vec![(Backend::InMemory, Arc::new(InMemoryKeyVaultStore::new()))];
+async fn backend_stores() -> TestResult<Vec<(Backend, Stores)>> {
+    let mut stores: Vec<(Backend, Stores)> = vec![(
+        Backend::InMemory,
+        Stores {
+            kv: Arc::new(InMemoryKeyVaultStore::new()),
+            id: Arc::new(InMemoryIdentityStore::new()),
+        },
+    )];
     if let Some(url) = database_url()? {
         let pg = PostgresKeyVaultStore::connect(&url).await?;
-        stores.push((Backend::Postgres, Arc::new(pg)));
+        let pg_id = PostgresIdentityStore::from_pool(pg.pool().clone());
+        stores.push((
+            Backend::Postgres,
+            Stores {
+                kv: Arc::new(pg),
+                id: Arc::new(pg_id),
+            },
+        ));
     }
     Ok(stores)
 }
 
 async fn run_backend_matrix<F>(name: &str, body: F) -> TestResult
 where
-    F: Fn(Arc<dyn DynKeyVaultStore>) -> Pin<Box<dyn Future<Output = TestResult> + Send>>,
+    F: Fn(Stores) -> Pin<Box<dyn Future<Output = TestResult> + Send>>,
 {
-    for (backend, store) in backend_stores().await? {
-        body(store)
+    for (backend, stores) in backend_stores().await? {
+        body(stores)
             .await
             .map_err(|e| fail(format!("[{name} on {}] {e}", backend.label())))?;
     }
@@ -1112,7 +1358,7 @@ async fn http_auth_headers_fail_closed_with_401_and_403() -> TestResult {
             let req = req_builder("GET", &uri)
                 .body(Body::empty())
                 .map_err(|_| fail("build missing auth req"))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
 
             // Malformed Authorization header -> 401 UNAUTHORIZED
@@ -1120,7 +1366,7 @@ async fn http_auth_headers_fail_closed_with_401_and_403() -> TestResult {
                 .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
                 .body(Body::empty())
                 .map_err(|_| fail("build malformed auth req"))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
 
             // Duplicate Authorization header -> 401 UNAUTHORIZED
@@ -1129,7 +1375,7 @@ async fn http_auth_headers_fail_closed_with_401_and_403() -> TestResult {
                 .header(header::AUTHORIZATION, format!("Bearer {BEARER}"))
                 .body(Body::empty())
                 .map_err(|_| fail("build duplicate auth req"))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
 
             // Wrong bearer token -> 403 VERIFICATION_FAILED
@@ -1151,7 +1397,7 @@ async fn http_path_traversal_and_oversized_body_are_400() -> TestResult {
         Box::pin(async move {
             // Path traversal workspace ID -> 400 INVALID_INPUT
             let req = authed_req("GET", "/v1/workspaces/..%2F..%2Fetc/roles", Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Path traversal resource ID -> 400 INVALID_INPUT
@@ -1164,7 +1410,7 @@ async fn http_path_traversal_and_oversized_body_are_400() -> TestResult {
                 ),
                 Body::from("{}"),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Oversized request body -> 400 INVALID_INPUT
@@ -1186,6 +1432,7 @@ async fn http_path_traversal_and_oversized_body_are_400() -> TestResult {
 async fn http_authority_statement_verification_and_monotonicity() -> TestResult {
     run_backend_matrix("http_authority_statement", |store| {
         Box::pin(async move {
+            seed_standard_identities(&store).await?;
             let wid = unique_workspace_id()?;
             let other_wid = unique_workspace_id()?;
             let auth_uri = format!("/v1/workspaces/{}/authority", wid.as_str());
@@ -1193,13 +1440,13 @@ async fn http_authority_statement_verification_and_monotonicity() -> TestResult 
 
             // Non-hex input -> 400 INVALID_INPUT
             let req = authed_req("POST", &auth_uri, Body::from("not-hex!"))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Forged bytes -> 403 VERIFICATION_FAILED
             let forged = hex_encode(&[0u8; 64]);
             let req = authed_req("POST", &auth_uri, Body::from(forged))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             let valid = signed_authority_bytes(wid.as_str(), 1)?;
@@ -1210,43 +1457,43 @@ async fn http_authority_statement_verification_and_monotonicity() -> TestResult 
                 &auth_uri,
                 Body::from(hex_encode(&valid[..valid.len() - 1])),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Trailing byte -> 403 VERIFICATION_FAILED
             let mut trailing = valid.clone();
             trailing.push(0x00);
             let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&trailing)))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Wrong signer key -> 403 VERIFICATION_FAILED
             let wrong_key = signed_authority_bytes_with(&other_signer(), wid.as_str(), 1)?;
             let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&wrong_key)))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Malleable high-S Ed25519 signature -> 403 VERIFICATION_FAILED
             let malleable = malleable_high_s_authority_bytes(wid.as_str(), 1)?;
             let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&malleable)))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Wrong workspace binding -> 400 INVALID_INPUT
             let wrong_ws = signed_authority_bytes(other_wid.as_str(), 1)?;
             let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&wrong_ws)))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Pre-authority PUT /roles -> 404 NOT_FOUND (legacy unsigned
             // mutation surface unavailable before authority bootstrap).
             let req = authed_req("PUT", &roles_uri, Body::from("{}"))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
 
             // Valid statement persists and round-trips through GET /roles
             let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&valid)))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200, got {status}"),
@@ -1259,7 +1506,7 @@ async fn http_authority_statement_verification_and_monotonicity() -> TestResult 
             )?;
 
             let req = authed_req("GET", &roles_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200, got {status}"),
@@ -1274,7 +1521,7 @@ async fn http_authority_statement_verification_and_monotonicity() -> TestResult 
             // Post-authority PUT /roles -> 409 SIGNED_AUTHORITY_REQUIRED
             // (legacy unsigned role mutations are permanently locked).
             let req = authed_req("PUT", &roles_uri, Body::from("{}"))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(
                 status,
                 &body,
@@ -1297,12 +1544,13 @@ async fn http_wkek_commitment_and_rotate_routes() -> TestResult {
     run_backend_matrix("http_wkek_routes", |store| {
         Box::pin(async move {
             let wid = unique_workspace_id()?;
+            seed_workspace_authority(&store, &wid).await?;
             let rotate_uri = format!("/v1/workspaces/{}/rotate-wkek", wid.as_str());
             let commit_uri = format!("/v1/workspaces/{}/wkek-commitment", wid.as_str());
 
             // Empty rotation body -> 400 INVALID_INPUT (no unconditional rotate).
             let req = authed_req("POST", &rotate_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Unknown workspace with valid rotation payload -> 404 NOT_FOUND
@@ -1311,7 +1559,7 @@ async fn http_wkek_commitment_and_rotate_routes() -> TestResult {
             let valid_rotate_body =
                 rotate_json_body(&raw2, &[(2, dev1, &[0xde, 0xad, 0xbe, 0xef])]);
             let req = authed_req("POST", &rotate_uri, Body::from(valid_rotate_body.clone()))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
 
             // Seed epoch 1 (ACTIVE)
@@ -1320,30 +1568,30 @@ async fn http_wkek_commitment_and_rotate_routes() -> TestResult {
             // Empty envelopes list -> 400 INVALID_INPUT
             let empty_envs_body = rotate_json_body(&raw2, &[]);
             let req = authed_req("POST", &rotate_uri, Body::from(empty_envs_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Duplicate device_id -> 400 INVALID_INPUT
             let dup_dev_body = rotate_json_body(&raw2, &[(2, dev1, &[0x01]), (2, dev1, &[0x02])]);
             let req = authed_req("POST", &rotate_uri, Body::from(dup_dev_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Forged commitment in rotation -> 403 VERIFICATION_FAILED
             let forged_rotate_body = rotate_json_body(&[0xbb; 64], &[(2, dev1, &[0x01])]);
             let req = authed_req("POST", &rotate_uri, Body::from(forged_rotate_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Forged wkek-commitment -> 403 VERIFICATION_FAILED
             let req = authed_req("POST", &commit_uri, Body::from(hex_encode(&[0xaa; 64])))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Valid wkek-commitment -> 200
             let raw = signed_wkek_commitment_bytes(wid.as_str(), 1)?;
             let req = authed_req("POST", &commit_uri, Body::from(hex_encode(&raw)))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200, got {status}"),
@@ -1357,13 +1605,13 @@ async fn http_wkek_commitment_and_rotate_routes() -> TestResult {
 
             // Duplicate wkek-commitment -> 409 CONFLICT
             let req = authed_req("POST", &commit_uri, Body::from(hex_encode(&raw)))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "CONFLICT")?;
 
             // Mark stale -> wkek-commitment fails with 409 WKEK_EPOCH_STALE
             store.mark_wkek_epoch_stale(wid.clone()).await?;
             let req = authed_req("POST", &commit_uri, Body::from(hex_encode(&raw2)))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
 
             // Recovery rotation with wrong envelope epoch -> 400 INVALID_INPUT
@@ -1371,7 +1619,7 @@ async fn http_wkek_commitment_and_rotate_routes() -> TestResult {
             let wrong_epoch_env_body =
                 rotate_json_body(&raw2, &[(1, dev1, &[0xde, 0xad, 0xbe, 0xef])]);
             let req = authed_req("POST", &rotate_uri, Body::from(wrong_epoch_env_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
             let still_stale = store.get_wkek_epoch(wid.clone()).await?;
             check(
@@ -1383,7 +1631,7 @@ async fn http_wkek_commitment_and_rotate_routes() -> TestResult {
             // Recovery rotation from STALE with valid commitment + envelope ->
             // 200 epoch 2 ACTIVE, atomically persists commitment and envelope.
             let req = authed_req("POST", &rotate_uri, Body::from(valid_rotate_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200, got {status}"),
@@ -1413,6 +1661,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
     run_backend_matrix("http_blob_commitment", |store| {
         Box::pin(async move {
             let wid = unique_workspace_id()?;
+            seed_workspace_authority(&store, &wid).await?;
             let rid = unique_resource_id()?;
             let uri = format!(
                 "/v1/workspaces/{}/resources/{}/commitment",
@@ -1424,7 +1673,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             let _sha2_hex = hex_encode(&[0x02u8; 32]);
             // First commit: revision 1 chains from [0; 32].
             let payload1 = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -1437,7 +1686,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             )?;
             // Stale expected_revision probe (0 vs stored 1) -> 409 COMMITMENT_CONFLICT.
             let payload2 = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -1451,7 +1700,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             // Valid chain continuation: revision 2 must chain from revision 1's
             // blob_sha256 (prev_blob_sha256 chaining enforcement).
             let payload3 = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -1473,7 +1722,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             store.create_wkek_epoch(wid.clone()).await?;
             let missing_rid = unique_resource_id()?;
             let missing_payload = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &missing_rid,
                 BlobCommitmentMeta {
@@ -1493,7 +1742,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 ),
                 Body::from(missing_payload),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
 
             store
@@ -1507,7 +1756,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
 
             // First write wins: 0 -> 1
             let req = authed_req("POST", &uri, Body::from(payload1.clone()))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200, got {status}"),
@@ -1528,7 +1777,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
 
             // Second write with stale expected_revision -> 409 COMMITMENT_CONFLICT
             let req = authed_req("POST", &uri, Body::from(payload2.clone()))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
 
             // Revision 1 must chain from [0; 32]: a non-zero prev_blob_sha256_hex
@@ -1548,7 +1797,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 fresh_rid.as_str()
             );
             let payload_nonzero_prev = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &fresh_rid,
                 BlobCommitmentMeta {
@@ -1560,7 +1809,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 },
             )?;
             let req = authed_req("POST", &fresh_uri, Body::from(payload_nonzero_prev))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
 
             // Mismatched prev_blob_sha256 while the stored head is now
@@ -1569,7 +1818,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             // does NOT chain from the stored head, so the hash-chaining check is
             // what fails closed with 409 COMMITMENT_CONFLICT.
             let payload_broken_chain = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -1581,13 +1830,13 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 },
             )?;
             let req = authed_req("POST", &uri, Body::from(payload_broken_chain.clone()))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
 
             // Valid chain: revision 1 -> 2 succeeds when revision 2 passes
             // revision 1's new_blob_sha256_hex as prev_blob_sha256_hex.
             let req = authed_req("POST", &uri, Body::from(payload3.clone()))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for valid chain rev 2, got {status}"),
@@ -1629,20 +1878,20 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             // Regression attempt: expected_revision below the current revision
             // fails closed with 409 COMMITMENT_CONFLICT (one-way ratchet).
             let req = authed_req("POST", &uri, Body::from(payload1.clone()))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
             let req = authed_req("POST", &uri, Body::from(payload3.clone()))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "COMMITMENT_CONFLICT")?;
 
             // Mark WKEK epoch stale -> 409 WKEK_EPOCH_STALE. The stale-epoch
             // probe must use a statement whose CAS preconditions still match
             // the stored resource head (expected_revision 2, prev [0x02; 32])
             // so the epoch gate is what fails closed, not the revision check.
-            let stale_store = Arc::clone(&store);
+            let stale_store = store.clone();
             stale_store.mark_wkek_epoch_stale(wid.clone()).await?;
             let payload_stale_epoch = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -1654,7 +1903,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 },
             )?;
             let req = authed_req("POST", &uri, Body::from(payload_stale_epoch))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
 
             // Fail-closed key_version == current-epoch binding: after a
@@ -1672,7 +1921,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 &format!("/v1/workspaces/{}/rotate-wkek", wid.as_str()),
                 Body::from(rotate_body),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!(
@@ -1688,7 +1937,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             )?;
             // key_version 1 (retired epoch) vs current epoch 2 -> 409.
             let payload_retired_kv = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -1700,14 +1949,14 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 },
             )?;
             let req = authed_req("POST", &uri, Body::from(payload_retired_kv))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
 
             // Valid post-rotation commit: revision 3 / key_version 2 (the
             // current epoch) chaining from revision 2's blob_sha256 succeeds
             // with 200 OK and the persisted revision echoed back.
             let payload_valid_kv2 = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -1719,7 +1968,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 },
             )?;
             let req = authed_req("POST", &uri, Body::from(payload_valid_kv2.clone()))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for valid rev 3 commit, got {status}"),
@@ -1739,7 +1988,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             // Issue #62: GET lists commitments ordered by ascending revision
             // with raw_bytes_hex identical to the POST responses.
             let req = authed_req("GET", &uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for GET commitments, got {status}"),
@@ -1772,7 +2021,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             // Overflow-safety: expected_revision == u64::MAX must fail closed
             // with a typed 4xx (400/409), never panic or 500.
             let overflow_hex = hex_encode(&signed_blob_commitment_bytes(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -1785,7 +2034,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             )?);
             let overflow_body = raw_expected_revision_json(u64::MAX, &overflow_hex);
             let req = authed_req("POST", &uri, Body::from(overflow_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::BAD_REQUEST || status == StatusCode::CONFLICT,
                 format!("u64::MAX expected_revision must yield typed 400/409, got {status}"),
@@ -1797,7 +2046,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             // body variant must fail closed with an EXACT typed error code.
             // -----------------------------------------------------------------
             let valid_raw = signed_blob_commitment_bytes(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -1818,7 +2067,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 hex_encode(&[0x05u8; 32]),
             );
             let req = authed_req("POST", &uri, Body::from(legacy_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Extra unknown JSON property -> 400 INVALID_INPUT.
@@ -1827,13 +2076,13 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 hex_encode(&valid_raw)
             );
             let req = authed_req("POST", &uri, Body::from(extra_field_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Non-hex statement_hex -> 400 INVALID_INPUT.
             let non_hex_body = r#"{"expected_revision":3,"statement_hex":"not-hex!"}"#.to_owned();
             let req = authed_req("POST", &uri, Body::from(non_hex_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Forged all-zero signature bytes -> 403 VERIFICATION_FAILED.
@@ -1841,7 +2090,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             let forged_body =
                 format!(r#"{{"expected_revision":3,"statement_hex":"{forged_hex}"}}"#);
             let req = authed_req("POST", &uri, Body::from(forged_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Corrupted (flipped) Ed25519 signature byte -> 403 VERIFICATION_FAILED.
@@ -1856,7 +2105,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                     hex_encode(&corrupted)
                 )),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Truncated wire bytes -> 403 VERIFICATION_FAILED.
@@ -1869,7 +2118,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                     hex_encode(truncated)
                 )),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Trailing extra byte -> 403 VERIFICATION_FAILED.
@@ -1883,7 +2132,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                     hex_encode(&trailing)
                 )),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Unexpected pq_signature payload under Ed25519 -> 403
@@ -1897,7 +2146,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                     hex_encode(&with_pq)
                 )),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Malleable high-S (S + L) signature -> 403 VERIFICATION_FAILED
@@ -1911,7 +2160,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                     hex_encode(&malleable)
                 )),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Wrong signer key -> 403 VERIFICATION_FAILED.
@@ -1935,14 +2184,14 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                     hex_encode(&wrong_key_raw)
                 )),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Binding mismatch: statement bound to a DIFFERENT workspace -> 400
             // INVALID_INPUT (strict verification passes, binding fails closed).
             let other_wid = unique_workspace_id()?;
             let wrong_ws_raw = signed_blob_commitment_bytes(
-                &authority_signer(),
+                &writer_device_signer(),
                 &other_wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -1961,14 +2210,14 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                     hex_encode(&wrong_ws_raw)
                 )),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Binding mismatch: statement bound to a DIFFERENT resource -> 400
             // INVALID_INPUT.
             let other_rid = unique_resource_id()?;
             let wrong_res_raw = signed_blob_commitment_bytes(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &other_rid,
                 BlobCommitmentMeta {
@@ -1987,14 +2236,14 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                     hex_encode(&wrong_res_raw)
                 )),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Binding mismatch: statement revision != expected_revision + 1
             // (statement carries revision 5 while expected_revision is 3) -> 400
             // INVALID_INPUT.
             let wrong_rev_raw = signed_blob_commitment_bytes(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -2013,7 +2262,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                     hex_encode(&wrong_rev_raw)
                 )),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // -----------------------------------------------------------------
@@ -2023,7 +2272,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             // Default page: all 3 revisions, ascending, with the full 9-field
             // schema and 64-char lowercase hex chain ratchet.
             let req = authed_req("GET", &uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for default commitment page, got {status}"),
@@ -2080,7 +2329,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
 
             // First page truncated to exactly one row.
             let req = authed_req("GET", &format!("{uri}?limit=1"), Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for limit=1 page, got {status}"),
@@ -2094,7 +2343,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
 
             // Cursor continuation: after_revision=1 returns revisions 2 and 3.
             let req = authed_req("GET", &format!("{uri}?after_revision=1"), Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for after_revision=1 page, got {status}"),
@@ -2112,7 +2361,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
 
             // Cursor past the last revision -> empty page.
             let req = authed_req("GET", &format!("{uri}?after_revision=3"), Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for past-the-end page, got {status}"),
@@ -2144,7 +2393,7 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
                 "limit",
             ] {
                 let req = authed_req("GET", &format!("{uri}?{query}"), Body::empty())?;
-                let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+                let (status, body) = send(app(store.clone())?, req).await?;
                 assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
             }
             Ok(())
@@ -2158,6 +2407,7 @@ async fn http_concurrent_commitment_cas_contention_single_winner() -> TestResult
     run_backend_matrix("http_concurrent_cas", |store| {
         Box::pin(async move {
             let wid = unique_workspace_id()?;
+            seed_workspace_authority(&store, &wid).await?;
             let rid = unique_resource_id()?;
             let uri = format!(
                 "/v1/workspaces/{}/resources/{}/commitment",
@@ -2178,11 +2428,11 @@ async fn http_concurrent_commitment_cas_contention_single_winner() -> TestResult
             const WRITERS: usize = 8;
             let mut set = tokio::task::JoinSet::new();
             for i in 0..WRITERS {
-                let router = app(Arc::clone(&store))?;
+                let router = app(store.clone())?;
                 let uri = uri.clone();
                 let candidate_sha = [u8::try_from(i + 1).unwrap_or(1); 32];
                 let body = signed_blob_commitment_json(
-                    &authority_signer(),
+                    &writer_device_signer(),
                     &wid,
                     &rid,
                     BlobCommitmentMeta {
@@ -2253,7 +2503,7 @@ async fn http_envelope_routes_enforce_epoch_and_validation() -> TestResult {
 
             // Malformed JSON -> 400 INVALID_INPUT
             let req = authed_req("POST", &uri, Body::from("not-json"))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             store.create_wkek_epoch(wid.clone()).await?;
@@ -2272,7 +2522,7 @@ async fn http_envelope_routes_enforce_epoch_and_validation() -> TestResult {
 
             // Current epoch -> 204 NO_CONTENT
             let req = authed_req("POST", &uri, Body::from(epoch1_body.clone()))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::NO_CONTENT && body.is_empty(),
                 format!("expected empty 204, got {status}"),
@@ -2302,6 +2552,7 @@ async fn http_envelope_resource_isolation_and_duplicate_replay() -> TestResult {
     run_backend_matrix("http_envelope_resource_isolation", |store| {
         Box::pin(async move {
             let wid = unique_workspace_id()?;
+            seed_workspace_authority(&store, &wid).await?;
             let rid_a = unique_resource_id()?;
             let rid_b = unique_resource_id()?;
             let rid_ghost = unique_resource_id()?;
@@ -2324,7 +2575,7 @@ async fn http_envelope_resource_isolation_and_duplicate_replay() -> TestResult {
 
             // Bootstrap the workspace epoch purely over HTTP.
             let req = authed_req("POST", &epoch_uri, Body::empty())?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::CREATED,
                 format!("expected 201 for epoch bootstrap, got {status}"),
@@ -2333,13 +2584,13 @@ async fn http_envelope_resource_isolation_and_duplicate_replay() -> TestResult {
             // Register sibling `res-A` and commit it (revision 0 -> 1) so the
             // resource-scoped DEK envelope ratchet is one-way locked.
             let req = authed_req("PUT", &res_a_uri, Body::empty())?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::CREATED,
                 format!("expected 201 for res-A registration, got {status}"),
             )?;
             let payload1 = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid_a,
                 BlobCommitmentMeta {
@@ -2355,7 +2606,7 @@ async fn http_envelope_resource_isolation_and_duplicate_replay() -> TestResult {
                 &format!("{res_a_uri}/commitment"),
                 Body::from(payload1),
             )?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for res-A commitment, got {status}"),
@@ -2371,7 +2622,7 @@ async fn http_envelope_resource_isolation_and_duplicate_replay() -> TestResult {
                 &format!("/v1/workspaces/{}/rotate-wkek", wid.as_str()),
                 Body::from(rotate_body),
             )?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for rotate-wkek, got {status}"),
@@ -2395,12 +2646,12 @@ async fn http_envelope_resource_isolation_and_duplicate_replay() -> TestResult {
                 &format!("{ghost_uri}/envelopes"),
                 Body::from(ghost_body),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
             assert_no_leakage(&body)?;
             let ghost_get = format!("{}/envelopes/2/{}", ghost_uri, hex_encode(&[0x77u8; 32]));
             let req = authed_req("GET", &ghost_get, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
             let res_a_after = store.get_resource(wid.clone(), rid_a.clone()).await?;
             check(
@@ -2418,7 +2669,7 @@ async fn http_envelope_resource_isolation_and_duplicate_replay() -> TestResult {
             // (2) Sibling `res-B` write succeeds in its OWN namespace and never
             // mutates the committed `res-A` row.
             let req = authed_req("PUT", &res_b_uri, Body::empty())?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::CREATED,
                 format!("expected 201 for res-B registration, got {status}"),
@@ -2433,7 +2684,7 @@ async fn http_envelope_resource_isolation_and_duplicate_replay() -> TestResult {
                 &format!("{res_b_uri}/envelopes"),
                 Body::from(res_b_body.clone()),
             )?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::NO_CONTENT,
                 format!("expected 204 for res-B envelope, got {status}"),
@@ -2458,12 +2709,12 @@ async fn http_envelope_resource_isolation_and_duplicate_replay() -> TestResult {
                 &format!("{res_b_uri}/envelopes"),
                 Body::from(res_b_body),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "CONFLICT")?;
             assert_no_leakage(&body)?;
             let res_b_get = format!("{}/envelopes/2/{}", res_b_uri, hex_encode(&res_b_device));
             let req = authed_req("GET", &res_b_get, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for res-B envelope read-back, got {status}"),
@@ -2491,12 +2742,13 @@ async fn http_envelope_route_never_discloses_wkek_rotation_envelope() -> TestRes
     run_backend_matrix("http_envelope_wkek_non_disclosure", |store| {
         Box::pin(async move {
             let wid = unique_workspace_id()?;
+            seed_workspace_authority(&store, &wid).await?;
             let rid = unique_resource_id()?;
             let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
             let res_uri = format!("/v1/workspaces/{}/resources/{}", wid.as_str(), rid.as_str());
 
             let req = authed_req("POST", &epoch_uri, Body::empty())?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::CREATED,
                 format!("expected 201 for epoch bootstrap, got {status}"),
@@ -2511,7 +2763,7 @@ async fn http_envelope_route_never_discloses_wkek_rotation_envelope() -> TestRes
                 &format!("/v1/workspaces/{}/rotate-wkek", wid.as_str()),
                 Body::from(rotate_body),
             )?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for rotate-wkek, got {status}"),
@@ -2527,19 +2779,19 @@ async fn http_envelope_route_never_discloses_wkek_rotation_envelope() -> TestRes
             // Unregistered resource: the WKEK envelope is NOT disclosed.
             let wkek_get = format!("{}/envelopes/2/{}", res_uri, hex_encode(&wkek_device));
             let req = authed_req("GET", &wkek_get, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
             assert_no_leakage(&body)?;
 
             // Registered resource with no envelope for that tuple: still 404.
             let req = authed_req("PUT", &res_uri, Body::empty())?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::CREATED,
                 format!("expected 201 for resource registration, got {status}"),
             )?;
             let req = authed_req("GET", &wkek_get, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
             assert_no_leakage(&body)?;
 
@@ -2555,14 +2807,14 @@ async fn http_envelope_route_never_discloses_wkek_rotation_envelope() -> TestRes
                 &format!("{}/envelopes", res_uri),
                 Body::from(dek_body),
             )?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::NO_CONTENT,
                 format!("expected 204 for DEK envelope, got {status}"),
             )?;
             let dek_get = format!("{}/envelopes/2/{}", res_uri, hex_encode(&dek_device));
             let req = authed_req("GET", &dek_get, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for DEK envelope read-back, got {status}"),
@@ -2604,7 +2856,7 @@ async fn http_envelope_epoch_gate_precedes_resource_lookup() -> TestResult {
             );
             let (status, resp) = {
                 let req = authed_req("POST", &ghost_uri, Body::from(body.clone()))?;
-                send(app(Arc::clone(&store))?, req).await?
+                send(app(store.clone())?, req).await?
             };
             assert_status_and_error(status, &resp, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
             assert_no_leakage(&resp)?;
@@ -2614,7 +2866,7 @@ async fn http_envelope_epoch_gate_precedes_resource_lookup() -> TestResult {
             let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
             let (status, _body) = {
                 let req = authed_req("POST", &epoch_uri, Body::empty())?;
-                send(app(Arc::clone(&store))?, req).await?
+                send(app(store.clone())?, req).await?
             };
             check(
                 status == StatusCode::CREATED,
@@ -2622,7 +2874,7 @@ async fn http_envelope_epoch_gate_precedes_resource_lookup() -> TestResult {
             )?;
             let (status, resp) = {
                 let req = authed_req("POST", &ghost_uri, Body::from(body.clone()))?;
-                send(app(Arc::clone(&store))?, req).await?
+                send(app(store.clone())?, req).await?
             };
             assert_status_and_error(status, &resp, StatusCode::NOT_FOUND, "NOT_FOUND")?;
             assert_no_leakage(&resp)?;
@@ -2636,7 +2888,7 @@ async fn http_envelope_epoch_gate_precedes_resource_lookup() -> TestResult {
             );
             let (status, _body) = {
                 let req = authed_req("PUT", &res_uri, Body::empty())?;
-                send(app(Arc::clone(&store))?, req).await?
+                send(app(store.clone())?, req).await?
             };
             check(
                 status == StatusCode::CREATED,
@@ -2648,7 +2900,7 @@ async fn http_envelope_epoch_gate_precedes_resource_lookup() -> TestResult {
                     &format!("{}/envelopes", res_uri),
                     Body::from(body.clone()),
                 )?;
-                send(app(Arc::clone(&store))?, req).await?
+                send(app(store.clone())?, req).await?
             };
             check(
                 status == StatusCode::NO_CONTENT,
@@ -2659,7 +2911,7 @@ async fn http_envelope_epoch_gate_precedes_resource_lookup() -> TestResult {
                 .await?;
             let (status, resp) = {
                 let req = authed_req("POST", &format!("{}/envelopes", res_uri), Body::from(body))?;
-                send(app(Arc::clone(&store))?, req).await?
+                send(app(store.clone())?, req).await?
             };
             assert_status_and_error(status, &resp, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
             assert_no_leakage(&resp)?;
@@ -2688,7 +2940,7 @@ async fn http_invalid_utf8_path_segment_fails_closed_json() -> TestResult {
             let req = req_builder("GET", uri)
                 .body(Body::empty())
                 .map_err(|_| fail("build unauth %FF req"))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
 
             // Authenticated -> fail-closed JSON 400 INVALID_INPUT. The handler
@@ -2697,7 +2949,7 @@ async fn http_invalid_utf8_path_segment_fails_closed_json() -> TestResult {
             // is always the JSON `{ "error": "INVALID_INPUT" }`, never Axum's
             // plaintext rejection.
             let req = authed_req("GET", uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Invalid-UTF-8 path on the two-parameter route fails closed too.
@@ -2730,14 +2982,14 @@ async fn http_envelope_rejects_zero_epoch_and_empty_envelope_bytes() -> TestResu
                 r#"{{"epoch":0,"device_id_hex":"{device_hex}","envelope_bytes_hex":"aabb"}}"#
             );
             let req = authed_req("POST", &uri, Body::from(body))?;
-            let (status, resp) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, resp) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &resp, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
 
             // Empty envelope_bytes_hex -> 400 INVALID_INPUT
             let body =
                 format!(r#"{{"epoch":1,"device_id_hex":"{device_hex}","envelope_bytes_hex":""}}"#);
             let req = authed_req("POST", &uri, Body::from(body))?;
-            let (status, resp) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, resp) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &resp, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
             Ok(())
         })
@@ -2915,7 +3167,7 @@ async fn backend_matrix_wkek_epoch_commitment_flow() -> TestResult {
                 raw_bytes: bytes.clone(),
             };
             store
-                .put_wkek_epoch_commitment(&record, &signer_pk())
+                .put_wkek_epoch_commitment(&record, &rotator_dpk())
                 .await?;
             let commitments = store.get_wkek_epoch_commitments(wid).await?;
             check(commitments.len() == 1, "expected 1 wkek commitment")?;
@@ -2945,6 +3197,7 @@ async fn backend_matrix_wkek_epoch_commitment_flow() -> TestResult {
 async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
     run_backend_matrix("http_keyvault_lifecycle", |store| {
         Box::pin(async move {
+            seed_standard_identities(&store).await?;
             let wid = unique_workspace_id()?;
             let rid = unique_resource_id()?;
             let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
@@ -2959,7 +3212,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
             // 409 WKEK_EPOCH_STALE (never a 404) — the store's atomic L4 gate
             // rejects unbootstrapped workspaces identically to STALE epochs.
             let req = authed_req("PUT", &resource_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
 
             // Absent epoch on POST /envelopes: same fail-closed 409 contract.
@@ -2968,17 +3221,17 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
                 hex_encode(&[0x11u8; 32])
             );
             let req = authed_req("POST", &envelope_uri, Body::from(envelope_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
 
             // Epoch reads fail closed with 404 before bootstrap.
             let req = authed_req("GET", &epoch_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::NOT_FOUND, "NOT_FOUND")?;
 
             // Bootstrap epoch 1 (ACTIVE) over HTTP.
             let req = authed_req("POST", &epoch_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::CREATED,
                 format!("expected 201 for wkek-epoch bootstrap, got {status}"),
@@ -2990,7 +3243,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
 
             // GET reads the bootstrapped epoch back.
             let req = authed_req("GET", &epoch_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for GET wkek-epoch, got {status}"),
@@ -3008,7 +3261,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
                 &authority_uri,
                 Body::from(hex_encode(&authority_bytes)),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for authority, got {status}"),
@@ -3021,7 +3274,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
                 &wkek_commit_uri,
                 Body::from(hex_encode(&wkek_commitment)),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for wkek-commitment, got {status}"),
@@ -3033,7 +3286,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
                 "wkek commitment read-back mismatch",
             )?;
             let req = authed_req("GET", &wkek_commit_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for GET wkek-commitment, got {status}"),
@@ -3053,7 +3306,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
             // store's one-way ratchet admits each opaque resource row exactly
             // once), GET reads it back.
             let req = authed_req("PUT", &resource_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::CREATED,
                 format!("expected 201 for first resource registration, got {status}"),
@@ -3066,7 +3319,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
                 "no head blob before first commitment",
             )?;
             let req = authed_req("PUT", &resource_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(
                 status,
                 &body,
@@ -3074,7 +3327,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
                 "BLOB_COMMITMENT_REQUIRED",
             )?;
             let req = authed_req("GET", &resource_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for GET resource, got {status}"),
@@ -3090,14 +3343,14 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
                 hex_encode(&device)
             );
             let req = authed_req("POST", &envelope_uri, Body::from(envelope_body))?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::NO_CONTENT,
                 format!("expected 204 for envelope commit, got {status}"),
             )?;
             let envelope_get_uri = format!("{}/envelopes/1/{}", resource_uri, hex_encode(&device));
             let req = authed_req("GET", &envelope_get_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for GET envelope, got {status}"),
@@ -3116,7 +3369,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
 
             // Blob freshness commitment CAS over HTTP: revision 0 -> 1.
             let payload1 = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -3128,7 +3381,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
                 },
             )?;
             let req = authed_req("POST", &commitment_uri, Body::from(payload1))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for first commitment, got {status}"),
@@ -3139,7 +3392,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
 
             // The resource now carries a head blob over HTTP.
             let req = authed_req("GET", &resource_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for GET committed resource, got {status}"),
@@ -3153,7 +3406,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
 
             // The commitment chain lists exactly one entry over HTTP.
             let req = authed_req("GET", &commitment_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for GET commitments, got {status}"),
@@ -3168,7 +3421,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
             // Mark stale over HTTP (idempotent: a second call also returns 200).
             let stale_uri = format!("{epoch_uri}/stale");
             let req = authed_req("POST", &stale_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for mark-stale, got {status}"),
@@ -3177,7 +3430,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
             let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
             check(json["status"] == "STALE", "epoch flipped to STALE")?;
             let req = authed_req("POST", &stale_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for idempotent mark-stale, got {status}"),
@@ -3190,7 +3443,7 @@ async fn backend_matrix_http_keyvault_lifecycle_end_to_end() -> TestResult {
             let raw2 = signed_wkek_commitment_bytes(wid.as_str(), 2)?;
             let rotate_body = rotate_json_body(&raw2, &[(2, [0x11u8; 32], &[0xde, 0xad])]);
             let req = authed_req("POST", &rotate_uri, Body::from(rotate_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for rotate-wkek recovery, got {status}"),
@@ -3214,6 +3467,7 @@ async fn backend_matrix_http_blob_commitment_required_ratchet() -> TestResult {
     run_backend_matrix("http_blob_commitment_required_ratchet", |store| {
         Box::pin(async move {
             let wid = unique_workspace_id()?;
+            seed_workspace_authority(&store, &wid).await?;
             let rid = unique_resource_id()?;
             let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
             let resource_uri =
@@ -3223,13 +3477,13 @@ async fn backend_matrix_http_blob_commitment_required_ratchet() -> TestResult {
 
             // Bootstrap epoch and register the resource purely over HTTP.
             let req = authed_req("POST", &epoch_uri, Body::empty())?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::CREATED,
                 format!("expected 201 for epoch bootstrap, got {status}"),
             )?;
             let req = authed_req("PUT", &resource_uri, Body::empty())?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::CREATED,
                 format!("expected 201 for resource registration, got {status}"),
@@ -3237,7 +3491,7 @@ async fn backend_matrix_http_blob_commitment_required_ratchet() -> TestResult {
 
             // Commit revision 1 over HTTP so the resource is one-way locked.
             let payload1 = signed_blob_commitment_json(
-                &authority_signer(),
+                &writer_device_signer(),
                 &wid,
                 &rid,
                 BlobCommitmentMeta {
@@ -3249,7 +3503,7 @@ async fn backend_matrix_http_blob_commitment_required_ratchet() -> TestResult {
                 },
             )?;
             let req = authed_req("POST", &commitment_uri, Body::from(payload1))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for first commitment, got {status}"),
@@ -3258,7 +3512,7 @@ async fn backend_matrix_http_blob_commitment_required_ratchet() -> TestResult {
 
             // Ratchet via PUT /resources/{res}: 409 BLOB_COMMITMENT_REQUIRED.
             let req = authed_req("PUT", &resource_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(
                 status,
                 &body,
@@ -3272,7 +3526,7 @@ async fn backend_matrix_http_blob_commitment_required_ratchet() -> TestResult {
                 hex_encode(&[0x55u8; 32])
             );
             let req = authed_req("POST", &envelope_uri, Body::from(envelope_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(
                 status,
                 &body,
@@ -3283,13 +3537,13 @@ async fn backend_matrix_http_blob_commitment_required_ratchet() -> TestResult {
             // The ratchet persists: reads still work, and a second PUT stays
             // locked with the same typed code.
             let req = authed_req("GET", &resource_uri, Body::empty())?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for GET committed resource, got {status}"),
             )?;
             let req = authed_req("PUT", &resource_uri, Body::empty())?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(
                 status,
                 &body,
@@ -3311,6 +3565,7 @@ async fn backend_matrix_http_keys_rotate_staleness_enforcement() -> TestResult {
     run_backend_matrix("http_keys_rotate_staleness", |store| {
         Box::pin(async move {
             let wid = unique_workspace_id()?;
+            seed_workspace_authority(&store, &wid).await?;
             let keys_rotate_uri = "/v1/keys/rotate";
 
             // Absent epoch: fail closed with 409 WKEK_EPOCH_STALE (never 404).
@@ -3318,19 +3573,19 @@ async fn backend_matrix_http_keys_rotate_staleness_enforcement() -> TestResult {
             let rotate_body =
                 keys_rotate_json_body(&wid, &raw2, &[(2, [0x11u8; 32], &[0xde, 0xad])]);
             let req = authed_req("POST", keys_rotate_uri, Body::from(rotate_body.clone()))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
 
             // Bootstrap epoch 1 over HTTP, then a VALID rotation succeeds.
             let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
             let req = authed_req("POST", &epoch_uri, Body::empty())?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::CREATED,
                 format!("expected 201 for epoch bootstrap, got {status}"),
             )?;
             let req = authed_req("POST", keys_rotate_uri, Body::from(rotate_body.clone()))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for keys/rotate on live epoch, got {status}"),
@@ -3345,7 +3600,7 @@ async fn backend_matrix_http_keys_rotate_staleness_enforcement() -> TestResult {
             // route POST /rotate-wkek, which accepts STALE epochs).
             let stale_uri = format!("{epoch_uri}/stale");
             let req = authed_req("POST", &stale_uri, Body::empty())?;
-            let (status, _body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, _body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for mark-stale, got {status}"),
@@ -3358,7 +3613,7 @@ async fn backend_matrix_http_keys_rotate_staleness_enforcement() -> TestResult {
                 keys_rotate_uri,
                 Body::from(stale_rotate_body.clone()),
             )?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::CONFLICT, "WKEK_EPOCH_STALE")?;
 
             // The recovery route still accepts the STALE epoch (documented
@@ -3366,7 +3621,7 @@ async fn backend_matrix_http_keys_rotate_staleness_enforcement() -> TestResult {
             let rotate_uri = format!("/v1/workspaces/{}/rotate-wkek", wid.as_str());
             let recovery_body = rotate_json_body(&raw3, &[(3, [0x22u8; 32], &[0xbe, 0xef])]);
             let req = authed_req("POST", &rotate_uri, Body::from(recovery_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             check(
                 status == StatusCode::OK,
                 format!("expected 200 for rotate-wkek recovery, got {status}"),
@@ -3381,7 +3636,7 @@ async fn backend_matrix_http_keys_rotate_staleness_enforcement() -> TestResult {
             let malleable_body =
                 keys_rotate_json_body(&wid, &malleable, &[(4, [0x33u8; 32], &[0x01])]);
             let req = authed_req("POST", keys_rotate_uri, Body::from(malleable_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
 
             // Corrupted-signature commitment on a live epoch ->
@@ -3391,7 +3646,7 @@ async fn backend_matrix_http_keys_rotate_staleness_enforcement() -> TestResult {
             let corrupted_body =
                 keys_rotate_json_body(&wid, &corrupted, &[(4, [0x44u8; 32], &[0x02])]);
             let req = authed_req("POST", keys_rotate_uri, Body::from(corrupted_body))?;
-            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            let (status, body) = send(app(store.clone())?, req).await?;
             assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
             Ok(())
         })
@@ -3443,7 +3698,10 @@ fn signed_roster_bytes(
 /// Router wired with a fresh [`InMemoryIdentityStore`] for the identity route
 /// tests.
 fn identity_app() -> TestResult<Router> {
-    app(Arc::new(InMemoryKeyVaultStore::new()))
+    app(Stores {
+        kv: Arc::new(InMemoryKeyVaultStore::new()),
+        id: Arc::new(InMemoryIdentityStore::new()),
+    })
 }
 
 /// POST /v1/identity/root happy path + input validation matrix.
@@ -3637,4 +3895,398 @@ async fn http_identity_roster_matrix() -> TestResult {
     assert_status_and_error(status, &resp_body, StatusCode::UNAUTHORIZED, "UNAUTHORIZED")?;
 
     Ok(())
+}
+
+/// Issue #68 (FIND-002) — Per-role multi-key Ed25519 verification adversarial
+/// matrix across BOTH InMemory and PostgreSQL backends:
+///
+/// Enforces distinct trust anchors (`RSK_owner` != `DPK_rotator` !=
+/// `DPK_writer`) across all five signed-statement HTTP endpoints:
+/// - `POST /v1/workspaces/{id}/authority` (Owner `RSK_u` only)
+/// - `POST /v1/workspaces/{id}/wkek-commitment` (active Owner/Admin `DPK_d`)
+/// - `POST /v1/workspaces/{id}/rotate-wkek` (active Owner/Admin `DPK_d`)
+/// - `POST /v1/keys/rotate` (active Owner/Admin `DPK_d`)
+/// - `POST /v1/workspaces/{id}/resources/{res}/commitment` (active
+///   write-capable `Owner|Admin|Editor` `DPK_d`)
+#[tokio::test]
+async fn backend_matrix_per_role_multi_key_verification() -> TestResult {
+    run_backend_matrix("per_role_multi_key_verification", |store| {
+        Box::pin(async move {
+            let suffix = unique_suffix();
+            let wid = unique_workspace_id()?;
+            let rid = unique_resource_id()?;
+
+            let owner_uid =
+                UserId::new(&format!("owner-{suffix}")).map_err(|_| fail("owner uid"))?;
+            let admin_uid =
+                UserId::new(&format!("admin-{suffix}")).map_err(|_| fail("admin uid"))?;
+            let editor_uid =
+                UserId::new(&format!("editor-{suffix}")).map_err(|_| fail("editor uid"))?;
+            let viewer_uid =
+                UserId::new(&format!("viewer-{suffix}")).map_err(|_| fail("viewer uid"))?;
+            let attacker_uid =
+                UserId::new(&format!("attacker-{suffix}")).map_err(|_| fail("attacker uid"))?;
+
+            let admin_dev =
+                DeviceId::new(&format!("dev-admin-{suffix}")).map_err(|_| fail("admin dev"))?;
+            let editor_dev =
+                DeviceId::new(&format!("dev-editor-{suffix}")).map_err(|_| fail("editor dev"))?;
+            let viewer_dev =
+                DeviceId::new(&format!("dev-viewer-{suffix}")).map_err(|_| fail("viewer dev"))?;
+            let unrostered_dev =
+                DeviceId::new(&format!("dev-ghost-{suffix}")).map_err(|_| fail("ghost dev"))?;
+
+            let owner_rsk = SigningKey::from_bytes(&[0x61u8; 32]);
+            let admin_rsk = SigningKey::from_bytes(&[0x62u8; 32]);
+            let admin_dsk = SigningKey::from_bytes(&[0x63u8; 32]);
+            let editor_rsk = SigningKey::from_bytes(&[0x64u8; 32]);
+            let editor_dsk = SigningKey::from_bytes(&[0x65u8; 32]);
+            let viewer_rsk = SigningKey::from_bytes(&[0x66u8; 32]);
+            let viewer_dsk = SigningKey::from_bytes(&[0x67u8; 32]);
+            let attacker_rsk = SigningKey::from_bytes(&[0x68u8; 32]);
+
+            // Pin identity roots over HTTP.
+            for (uid, rsk) in [
+                (&owner_uid, &owner_rsk),
+                (&admin_uid, &admin_rsk),
+                (&editor_uid, &editor_rsk),
+                (&viewer_uid, &viewer_rsk),
+                (&attacker_uid, &attacker_rsk),
+            ] {
+                let pin_body = format!(
+                    r#"{{"user_id":"{}","root_generation":1,"root_pk_hex":"{}"}}"#,
+                    uid.as_str(),
+                    hex_encode(&rsk.verifying_key().to_bytes()),
+                );
+                let req = authed_req("POST", "/v1/identity/root", Body::from(pin_body))?;
+                let (status, _) = send(app(store.clone())?, req).await?;
+                check(
+                    status == StatusCode::CREATED,
+                    format!("root pin must return 201, got {status}"),
+                )?;
+            }
+
+            // Persist signed DeviceRosterStatements for admin, editor, viewer.
+            for (uid, rsk, dev_id, dsk) in [
+                (&admin_uid, &admin_rsk, &admin_dev, &admin_dsk),
+                (&editor_uid, &editor_rsk, &editor_dev, &editor_dsk),
+                (&viewer_uid, &viewer_rsk, &viewer_dev, &viewer_dsk),
+            ] {
+                let raw_roster = signed_roster_with_devices(
+                    rsk,
+                    uid,
+                    1,
+                    1,
+                    vec![make_device_record(
+                        dev_id.as_str(),
+                        dsk,
+                        DeviceStatus::Active,
+                    )?],
+                )?;
+                let body = format!(
+                    r#"{{"user_id":"{}","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+                    uid.as_str(),
+                    hex_encode(&raw_roster),
+                );
+                let req = authed_req("POST", "/v1/identity/roster", Body::from(body))?;
+                let (status, _) = send(app(store.clone())?, req).await?;
+                check(
+                    status == StatusCode::CREATED,
+                    format!("roster persist must return 201, got {status}"),
+                )?;
+            }
+
+            let auth_uri = format!("/v1/workspaces/{}/authority", wid.as_str());
+            let epoch_uri = format!("/v1/workspaces/{}/wkek-epoch", wid.as_str());
+            let wkek_commit_uri = format!("/v1/workspaces/{}/wkek-commitment", wid.as_str());
+            let rotate_uri = format!("/v1/workspaces/{}/rotate-wkek", wid.as_str());
+            let keys_rotate_uri = "/v1/keys/rotate";
+            let res_uri = format!("/v1/workspaces/{}/resources/{}", wid.as_str(), rid.as_str());
+            let commit_uri = format!("{res_uri}/commitment");
+
+            let authority_stmt = WorkspaceAuthorityStatement {
+                workspace_id: wid.clone(),
+                authority_seq: 1,
+                genesis_wk_version: 1,
+                members: vec![
+                    WorkspaceMember {
+                        user_id: owner_uid.clone(),
+                        role: WorkspaceRole::Owner,
+                    },
+                    WorkspaceMember {
+                        user_id: admin_uid.clone(),
+                        role: WorkspaceRole::Admin,
+                    },
+                    WorkspaceMember {
+                        user_id: editor_uid.clone(),
+                        role: WorkspaceRole::Editor,
+                    },
+                    WorkspaceMember {
+                        user_id: viewer_uid.clone(),
+                        role: WorkspaceRole::Viewer,
+                    },
+                ],
+            };
+
+            // (1) Writer device submits WorkspaceAuthorityStatement signed with
+            //     writer DPK_d instead of Owner RSK_u -> 403 VERIFICATION_FAILED.
+            let writer_signed_auth = SignedStatement::sign(&editor_dsk, authority_stmt.clone())
+                .map_err(|_| fail("sign writer auth"))?
+                .encode()
+                .map_err(|_| fail("encode writer auth"))?;
+            let req = authed_req(
+                "POST",
+                &auth_uri,
+                Body::from(hex_encode(&writer_signed_auth)),
+            )?;
+            let (status, body) = send(app(store.clone())?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // (1b) Non-Owner root key (Editor RSK_u) signs authority -> 403.
+            let editor_rsk_auth = SignedStatement::sign(&editor_rsk, authority_stmt.clone())
+                .map_err(|_| fail("sign editor rsk auth"))?
+                .encode()
+                .map_err(|_| fail("encode editor rsk auth"))?;
+            let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&editor_rsk_auth)))?;
+            let (status, body) = send(app(store.clone())?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Valid Owner RSK_u bootstraps workspace authority -> 200.
+            let owner_signed_auth = SignedStatement::sign(&owner_rsk, authority_stmt.clone())
+                .map_err(|_| fail("sign owner auth"))?
+                .encode()
+                .map_err(|_| fail("encode owner auth"))?;
+            let req = authed_req(
+                "POST",
+                &auth_uri,
+                Body::from(hex_encode(&owner_signed_auth)),
+            )?;
+            let (status, _) = send(app(store.clone())?, req).await?;
+            check(status == StatusCode::OK, "owner authority must return 200")?;
+
+            // (1c) Attacker tries to hijack existing workspace at seq=2 claiming
+            //      themselves as Owner signed by pinned attacker RSK_u -> 403.
+            let hijack_stmt = WorkspaceAuthorityStatement {
+                workspace_id: wid.clone(),
+                authority_seq: 2,
+                genesis_wk_version: 1,
+                members: vec![WorkspaceMember {
+                    user_id: attacker_uid.clone(),
+                    role: WorkspaceRole::Owner,
+                }],
+            };
+            let hijack_bytes = SignedStatement::sign(&attacker_rsk, hijack_stmt)
+                .map_err(|_| fail("sign hijack"))?
+                .encode()
+                .map_err(|_| fail("encode hijack"))?;
+            let req = authed_req("POST", &auth_uri, Body::from(hex_encode(&hijack_bytes)))?;
+            let (status, body) = send(app(store.clone())?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Bootstrap epoch 1 and register resource.
+            let req = authed_req("POST", &epoch_uri, Body::empty())?;
+            let (status, _) = send(app(store.clone())?, req).await?;
+            check(status == StatusCode::CREATED, "epoch bootstrap must be 201")?;
+            let req = authed_req("PUT", &res_uri, Body::empty())?;
+            let (status, _) = send(app(store.clone())?, req).await?;
+            check(status == StatusCode::CREATED, "resource put must be 201")?;
+
+            // (2) Non-Owner/Admin devices (Editor DPK_d, Viewer DPK_d) and raw
+            //     Owner RSK_u are rejected on /wkek-commitment, /rotate-wkek,
+            //     and /v1/keys/rotate -> 403 VERIFICATION_FAILED.
+            for forbidden_signer in [&editor_dsk, &viewer_dsk, &owner_rsk] {
+                let c1 = signed_wkek_commitment_bytes_with(forbidden_signer, wid.as_str(), 1)?;
+                let req = authed_req("POST", &wkek_commit_uri, Body::from(hex_encode(&c1)))?;
+                let (status, body) = send(app(store.clone())?, req).await?;
+                assert_status_and_error(
+                    status,
+                    &body,
+                    StatusCode::FORBIDDEN,
+                    "VERIFICATION_FAILED",
+                )?;
+
+                let c2 = signed_wkek_commitment_bytes_with(forbidden_signer, wid.as_str(), 2)?;
+                let rbody = rotate_json_body(&c2, &[(2, [0x11u8; 32], &[0xaa])]);
+                let req = authed_req("POST", &rotate_uri, Body::from(rbody))?;
+                let (status, body) = send(app(store.clone())?, req).await?;
+                assert_status_and_error(
+                    status,
+                    &body,
+                    StatusCode::FORBIDDEN,
+                    "VERIFICATION_FAILED",
+                )?;
+
+                let kbody = keys_rotate_json_body(&wid, &c2, &[(2, [0x11u8; 32], &[0xaa])]);
+                let req = authed_req("POST", keys_rotate_uri, Body::from(kbody))?;
+                let (status, body) = send(app(store.clone())?, req).await?;
+                assert_status_and_error(
+                    status,
+                    &body,
+                    StatusCode::FORBIDDEN,
+                    "VERIFICATION_FAILED",
+                )?;
+            }
+
+            // Active Admin rotator DPK_d succeeds on /wkek-commitment -> 200.
+            let valid_c1 = signed_wkek_commitment_bytes_with(&admin_dsk, wid.as_str(), 1)?;
+            let req = authed_req("POST", &wkek_commit_uri, Body::from(hex_encode(&valid_c1)))?;
+            let (status, _) = send(app(store.clone())?, req).await?;
+            check(
+                status == StatusCode::OK,
+                "active Admin rotator DPK_d must succeed on /wkek-commitment",
+            )?;
+
+            // (3) BlobFreshnessCommitment adversarial cases:
+            let make_freshness = |signer: &SigningKey,
+                                  uid: &UserId,
+                                  dev: &DeviceId,
+                                  rev: u64,
+                                  kv: u64|
+             -> TestResult<String> {
+                let stmt = veil_crypto::signing::BlobFreshnessCommitment {
+                    workspace_id: wid.clone(),
+                    resource_id: rid.clone(),
+                    revision: rev,
+                    key_version: kv,
+                    opaque_blob_id: OpaqueBlobName::random().map_err(|_| fail("blob name"))?,
+                    blob_sha256: [0x11u8; 32],
+                    prev_blob_sha256: [0u8; 32],
+                    authority_seq: 1,
+                    signer_user_id: uid.clone(),
+                    signer_root_generation: 1,
+                    signer_roster_seq: 1,
+                    signer_device_id: dev.clone(),
+                };
+                let raw = SignedStatement::sign(signer, stmt)
+                    .map_err(|_| fail("sign freshness"))?
+                    .encode()
+                    .map_err(|_| fail("encode freshness"))?;
+                Ok(format!(
+                    r#"{{"expected_revision":{},"statement_hex":"{}"}}"#,
+                    rev - 1,
+                    hex_encode(&raw)
+                ))
+            };
+
+            // (3a) Read-only Viewer device submits BlobFreshnessCommitment -> 403.
+            let viewer_commit = make_freshness(&viewer_dsk, &viewer_uid, &viewer_dev, 1, 1)?;
+            let req = authed_req("POST", &commit_uri, Body::from(viewer_commit))?;
+            let (status, body) = send(app(store.clone())?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // (3b) Unrostered device ID submits BlobFreshnessCommitment -> 403.
+            let ghost_commit = make_freshness(&editor_dsk, &editor_uid, &unrostered_dev, 1, 1)?;
+            let req = authed_req("POST", &commit_uri, Body::from(ghost_commit))?;
+            let (status, body) = send(app(store.clone())?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // (3c) Owner RSK_u or Admin rotator DPK_d signs claiming Editor coordinates -> 403.
+            for wrong_signer in [&owner_rsk, &admin_dsk] {
+                let wrong_commit = make_freshness(wrong_signer, &editor_uid, &editor_dev, 1, 1)?;
+                let req = authed_req("POST", &commit_uri, Body::from(wrong_commit))?;
+                let (status, body) = send(app(store.clone())?, req).await?;
+                assert_status_and_error(
+                    status,
+                    &body,
+                    StatusCode::FORBIDDEN,
+                    "VERIFICATION_FAILED",
+                )?;
+            }
+
+            // Active Editor writer DPK_d succeeds -> 200.
+            let valid_commit = make_freshness(&editor_dsk, &editor_uid, &editor_dev, 1, 1)?;
+            let req = authed_req("POST", &commit_uri, Body::from(valid_commit))?;
+            let (status, _) = send(app(store.clone())?, req).await?;
+            check(
+                status == StatusCode::OK,
+                "active Editor writer DPK_d must succeed on /commitment",
+            )?;
+
+            // (4) Revoke BOTH the Admin rotator device and Editor writer device
+            //     via roster_seq=2, then prove every endpoint rejects them with 403.
+            for (uid, rsk, dev_id, dsk) in [
+                (&admin_uid, &admin_rsk, &admin_dev, &admin_dsk),
+                (&editor_uid, &editor_rsk, &editor_dev, &editor_dsk),
+            ] {
+                let revoked_roster = signed_roster_with_devices(
+                    rsk,
+                    uid,
+                    1,
+                    2,
+                    vec![make_device_record(
+                        dev_id.as_str(),
+                        dsk,
+                        DeviceStatus::Revoked,
+                    )?],
+                )?;
+                let body = format!(
+                    r#"{{"user_id":"{}","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+                    uid.as_str(),
+                    hex_encode(&revoked_roster),
+                );
+                let req = authed_req("POST", "/v1/identity/roster", Body::from(body))?;
+                let (status, _) = send(app(store.clone())?, req).await?;
+                check(
+                    status == StatusCode::CREATED,
+                    format!("revocation roster must return 201, got {status}"),
+                )?;
+            }
+
+            // Revoked Admin device rejected on /wkek-commitment, /rotate-wkek, /v1/keys/rotate -> 403.
+            let rev_c2 = signed_wkek_commitment_bytes_with(&admin_dsk, wid.as_str(), 2)?;
+            let req = authed_req("POST", &wkek_commit_uri, Body::from(hex_encode(&rev_c2)))?;
+            let (status, body) = send(app(store.clone())?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            let rev_rbody = rotate_json_body(&rev_c2, &[(2, [0x11u8; 32], &[0xbb])]);
+            let req = authed_req("POST", &rotate_uri, Body::from(rev_rbody))?;
+            let (status, body) = send(app(store.clone())?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            let rev_kbody = keys_rotate_json_body(&wid, &rev_c2, &[(2, [0x11u8; 32], &[0xbb])]);
+            let req = authed_req("POST", keys_rotate_uri, Body::from(rev_kbody))?;
+            let (status, body) = send(app(store.clone())?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // Revoked Editor device rejected on /commitment even when claiming
+            // historical signer_roster_seq=1 -> 403.
+            let rev_fresh = veil_crypto::signing::BlobFreshnessCommitment {
+                workspace_id: wid.clone(),
+                resource_id: rid.clone(),
+                revision: 2,
+                key_version: 1,
+                opaque_blob_id: OpaqueBlobName::random().map_err(|_| fail("blob name"))?,
+                blob_sha256: [0x22u8; 32],
+                prev_blob_sha256: [0x11u8; 32],
+                authority_seq: 1,
+                signer_user_id: editor_uid.clone(),
+                signer_root_generation: 1,
+                signer_roster_seq: 1,
+                signer_device_id: editor_dev.clone(),
+            };
+            let rev_fresh_raw = SignedStatement::sign(&editor_dsk, rev_fresh)
+                .map_err(|_| fail("sign revoked fresh"))?
+                .encode()
+                .map_err(|_| fail("encode revoked fresh"))?;
+            let req = authed_req(
+                "POST",
+                &commit_uri,
+                Body::from(format!(
+                    r#"{{"expected_revision":1,"statement_hex":"{}"}}"#,
+                    hex_encode(&rev_fresh_raw)
+                )),
+            )?;
+            let (status, body) = send(app(store.clone())?, req).await?;
+            assert_status_and_error(status, &body, StatusCode::FORBIDDEN, "VERIFICATION_FAILED")?;
+
+            // (5) Out-of-bounds pagination parameters on GET .../commitment -> 400.
+            for bad_query in ["limit=0", "limit=501", "after_revision=0"] {
+                let req = authed_req("GET", &format!("{commit_uri}?{bad_query}"), Body::empty())?;
+                let (status, body) = send(app(store.clone())?, req).await?;
+                assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+            }
+            Ok(())
+        })
+    })
+    .await
 }

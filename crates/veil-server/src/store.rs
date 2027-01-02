@@ -724,6 +724,17 @@ pub trait IdentityStore: Send + Sync {
         root_generation: u64,
     ) -> impl std::future::Future<Output = Result<IdentityRootKey>> + Send;
 
+    /// Fetch the latest pinned identity root key (highest `root_generation`)
+    /// for `user_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::NotFound`] when no root is pinned for `user_id`.
+    fn get_latest_identity_root(
+        &self,
+        user_id: &UserId,
+    ) -> impl std::future::Future<Output = Result<IdentityRootKey>> + Send;
+
     /// Persist a strictly verified `DeviceRosterStatement` bound to the pinned
     /// root key of the statement's user.
     ///
@@ -783,6 +794,15 @@ pub trait DynIdentityStore: Send + Sync + 'static {
         Box<dyn std::future::Future<Output = crate::error::Result<IdentityRootKey>> + Send + 'a>,
     >;
 
+    /// Fetch the latest pinned identity root key for a user (see
+    /// [`IdentityStore`]).
+    fn get_latest_identity_root<'a>(
+        &'a self,
+        user_id: &'a UserId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<IdentityRootKey>> + Send + 'a>,
+    >;
+
     /// Persist a strictly verified `DeviceRosterStatement` (see
     /// [`IdentityStore`]).
     fn put_device_roster<'a>(
@@ -824,6 +844,15 @@ impl<T: IdentityStore + ?Sized + 'static> DynIdentityStore for T {
         Box<dyn std::future::Future<Output = crate::error::Result<IdentityRootKey>> + Send + 'a>,
     > {
         Box::pin(self.get_identity_root(user_id, root_generation))
+    }
+
+    fn get_latest_identity_root<'a>(
+        &'a self,
+        user_id: &'a UserId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = crate::error::Result<IdentityRootKey>> + Send + 'a>,
+    > {
+        Box::pin(self.get_latest_identity_root(user_id))
     }
 
     fn put_device_roster<'a>(
