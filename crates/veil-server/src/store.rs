@@ -21,8 +21,8 @@ use veil_core::{ResourceId, WorkspaceId};
 
 use veil_core::UserId;
 use veil_crypto::signing::{
-    BlobFreshnessCommitment as SignedBlobCommitment, CanonicalStatement, DeviceRosterStatement,
-    DeviceStatus, SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement, WorkspaceRole,
+    BlobFreshnessCommitment as SignedBlobCommitment, DeviceRosterStatement, DeviceStatus,
+    SignedStatement, WorkspaceAuthorityStatement, WorkspaceRole,
 };
 
 use crate::error::{ErrorCode, Result, ServerError};
@@ -33,7 +33,7 @@ use crate::types::{
     WkekEpochRotation, WkekEpochStatus, WrappedKeyEnvelope,
 };
 use crate::verify::{
-    verify_blob_freshness_commitment, verify_device_roster_statement,
+    verify_blob_freshness_commitment, verify_device_roster_statement, verify_wkek_epoch_commitment,
     verify_workspace_authority_statement,
 };
 
@@ -1027,16 +1027,16 @@ pub async fn resolve_rotator_signer_pk(
         if roster_statement.user_id != member.user_id {
             return Err(verification_failed());
         }
-        let mut seen: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
+        let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for device in &roster_statement.devices {
-            if !seen.insert(device.ed25519_dpk) {
+            if !seen.insert(device.device_id.as_str()) {
                 // Duplicate device ids inside a verified roster fail closed.
                 return Err(verification_failed());
             }
             if device.status != DeviceStatus::Active {
                 continue;
             }
-            if ed25519_verifies(raw, &device.ed25519_dpk) {
+            if verify_wkek_epoch_commitment(raw, &device.ed25519_dpk).is_ok() {
                 matches += 1;
                 resolved = Some(device.ed25519_dpk);
             }
@@ -1121,18 +1121,18 @@ pub async fn resolve_writer_signer_pk(
     if roster_statement.roster_seq != commitment.signer_roster_seq {
         return Err(verification_failed());
     }
-    let mut seen: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut matches = 0usize;
     let mut resolved: Option<[u8; 32]> = None;
     for device in &roster_statement.devices {
-        if !seen.insert(device.ed25519_dpk) {
+        if !seen.insert(device.device_id.as_str()) {
             return Err(verification_failed());
         }
         if device.status != DeviceStatus::Active {
             continue;
         }
-        if device.ed25519_dpk == *commitment.signer_device_id.as_str().as_bytes()
-            && ed25519_verifies(raw, &device.ed25519_dpk)
+        if device.device_id == commitment.signer_device_id
+            && verify_blob_freshness_commitment(raw, &device.ed25519_dpk).is_ok()
         {
             matches += 1;
             resolved = Some(device.ed25519_dpk);
@@ -1207,27 +1207,6 @@ fn unique_owner_user_id(statement: &WorkspaceAuthorityStatement) -> Result<UserI
         return Err(verification_failed());
     }
     Ok(first)
-}
-
-/// Strict Ed25519 `verify_strict` of `raw` (a canonical signed
-/// [`WkekEpochCommitment`] envelope) against `pk`, returning whether the
-/// signature verifies (never propagates raw bytes).
-fn ed25519_verifies(raw: &[u8], pk: &[u8; 32]) -> bool {
-    let Ok(signed) = SignedStatement::<WkekEpochCommitment>::decode(raw) else {
-        return false;
-    };
-    let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(pk) else {
-        return false;
-    };
-    let Ok(transcript) = signed.statement.encode_canonical_transcript() else {
-        return false;
-    };
-    verifying_key
-        .verify_strict(
-            &transcript,
-            &ed25519_dalek::Signature::from_bytes(&signed.signature.ed25519_signature),
-        )
-        .is_ok()
 }
 
 /// Gate a workspace mutation on the workspace's current WKEK epoch, enforcing

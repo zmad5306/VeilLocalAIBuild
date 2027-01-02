@@ -173,15 +173,9 @@ struct HttpApp {
 
 impl HttpApp {
     fn new(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>) -> TestResult<Self> {
-        // Single test Ed25519 authority signer: the owner/writer/rotator
-        // signing key is aligned with `ServerConfig.authority_signer_pk` so
-        // server-side verification and the client pre-decrypt gate agree.
-        let authority_signer_pk =
-            zeroize::Zeroizing::new(signing_key(0x42).verifying_key().to_bytes());
         let config = veil_server::ServerConfig {
             database_url: None,
             bearer_token: zeroize::Zeroizing::new(BEARER.to_owned()),
-            authority_signer_pk,
             allow_in_memory: true,
             bind_addr: "127.0.0.1:0".to_owned(),
         };
@@ -426,6 +420,34 @@ async fn e2e_body(store: std::sync::Arc<dyn veil_server::http::DynKeyVaultStore>
     let owner_root_vk = authority_signer.verifying_key();
     let owner_user_id = user_id("alice")?;
     let writer_user_id = owner_user_id.clone();
+
+    // 0. Pin the owner's identity root and register the signed roster so the
+    //    server can resolve the trusted Owner root key (RSK_u) per-role.
+    let root_pk_hex = hex_encode(&authority_pk);
+    let root_body =
+        format!(r#"{{"user_id":"alice","root_generation":1,"root_pk_hex":"{root_pk_hex}"}}"#);
+    let (status, _) = app
+        .request("POST", "/v1/identity/root", root_body.into_bytes())
+        .await?;
+    check(status == 201, "identity root pin must return 201")?;
+    let roster_wire = sign_roster_statement(
+        &authority_signer,
+        1,
+        vec![device_record(
+            &authority_signer,
+            device_id("device-laptop")?,
+        )],
+    )?
+    .encode()
+    .map_err(|e| fail(format!("encode roster: {e}")))?;
+    let roster_body = format!(
+        r#"{{"user_id":"alice","root_generation":1,"raw_bytes_hex":"{}"}}"#,
+        hex_encode(&roster_wire)
+    );
+    let (status, _) = app
+        .request("POST", "/v1/identity/roster", roster_body.into_bytes())
+        .await?;
+    check(status == 201, "identity roster POST must return 201")?;
 
     // 1. Bootstrap the workspace authority statement over HTTP.
     let authority = sign_authority_statement(&authority_signer, &workspace)?;

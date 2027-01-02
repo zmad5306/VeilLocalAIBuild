@@ -500,7 +500,6 @@ fn test_config() -> ServerConfig {
     ServerConfig {
         database_url: None,
         bearer_token: Zeroizing::new(BEARER.to_owned()),
-        authority_signer_pk: Zeroizing::new(signer_pk()),
         allow_in_memory: true,
         bind_addr: "127.0.0.1:0".to_owned(),
     }
