@@ -517,11 +517,17 @@ impl AppState {
     /// Construct the shared state with an explicit identity store, re-validating
     /// the config invariants fail-closed exactly like [`AppState::new`].
     ///
+    /// The auth stores (session, TOTP, DPoP nonce) are created here WITHOUT a
+    /// shared backing state, so this constructor is only suitable for tests and
+    /// single-process dev harnesses; production entry points wire shared stores
+    /// through [`AppState::with_auth_stores`].
+    ///
     /// # Errors
     ///
     /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
     /// empty/whitespace-only or the signer key is not a valid, non-weak
     /// Ed25519 verifying key.
+    #[cfg(test)]
     pub fn with_identity_store(
         store: Arc<dyn DynKeyVaultStore>,
         identity_store: Arc<dyn DynIdentityStore>,
@@ -565,10 +571,12 @@ impl AppState {
             crate::config::validate_signer_pk(&hex::encode(&config.authority_signer_pk))?;
         let token_digest = sha256_digest(&bearer_token);
         let auth_config = AuthConfig::default();
-        let argon2_hasher = Arc::new(Argon2idHasher::new(
-            auth_config.argon2_params,
-            auth_config.max_concurrent_hashes,
-        )?);
+        let argon2_hasher = Arc::new(
+            Argon2idHasher::new(auth_config.argon2_params, auth_config.max_concurrent_hashes)?
+                // Fail closed with 503 when the hashing queue is saturated beyond
+                // the configured wait — never block indefinitely.
+                .with_queue_timeout(auth_config.hash_queue_timeout),
+        );
         Ok(Self {
             store,
             identity_store,
@@ -1835,12 +1843,6 @@ pub fn mounted_routes() -> Vec<(&'static str, &'static str)> {
 /// session tokens on `/v1/auth/login` and `/v1/auth/refresh`.
 const SESSION_TTL_SECONDS: u64 = 24 * 60 * 60;
 
-/// A fixed, non-secret dummy password used ONLY to equalize response timing on
-/// unknown handles: the decoy PHC hash runs with the SAME production
-/// m_cost/t_cost/parallelism as real hashes so latency cannot reveal account
-/// existence. It is never stored, logged, or returned.
-const DECOY_PASSWORD: &str = "veil-decoy-timing-equalizer-v1";
-
 /// Hard cap on any `/v1/auth/*` request body (8 KiB).
 const MAX_AUTH_BODY_BYTES: usize = 8 * 1024;
 
@@ -2024,9 +2026,14 @@ async fn login_inner(
             // m_cost/t_cost/parallelism under a semaphore permit) before the
             // not-found error is returned, so response latency is
             // indistinguishable from a wrong-password response.
-            crate::auth::decoy_hash_verify(&state.argon2_hasher(), DECOY_PASSWORD).await?;
+            crate::auth::decoy_hash_verify(&state.argon2_hasher(), crate::auth::DECOY_PASSWORD)
+                .await?;
             state.auth_rate_limiter().register_failure(ip, &handle)?;
-            return Err(ServerError::new(ErrorCode::NotFound));
+            // Return the SAME 401 UNAUTHORIZED as a wrong password so unknown
+            // handles never become an account-existence oracle (matches
+            // docs/openapi/veil-server-v1.json: /v1/auth/login documents
+            // 400/401/403/429 only).
+            return Err(ServerError::new(ErrorCode::Unauthorized));
         }
         Err(e) => return Err(e),
     };

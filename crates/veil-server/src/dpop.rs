@@ -56,7 +56,7 @@ pub const MAX_DPOP_HEADER_BYTES: usize = 4096;
 
 /// Bound on the number of header values accepted for a single header name.
 /// Anything above this count fails closed as a duplicate-header attack.
-const MAX_HEADER_VALUES: usize = 4;
+const MAX_HEADER_VALUES: usize = 2;
 
 /// The request extension key under which the verified device record is inserted
 /// for downstream ABAC policy evaluation.
@@ -109,25 +109,31 @@ impl std::fmt::Debug for VerifiedDevice {
 ///
 /// Duplicate headers (or a missing DPoP header) fail closed with
 /// [`ErrorCode::Unauthorized`]. Header values must be valid visible ASCII;
-/// oversized values are rejected before decoding.
+/// oversized values are rejected before decoding. An empty (or whitespace-only)
+/// `X-Veil-DPoP` header is rejected exactly like a missing one, so a device-bound
+/// session can never be reached with a blank proof header.
 ///
 /// # Errors
 ///
-/// [`ErrorCode::Unauthorized`] on duplicate, missing, oversized, or
+/// [`ErrorCode::Unauthorized`] on duplicate, missing, empty, oversized, or
 /// non-ASCII header values. The error never carries the rejected values.
 pub fn extract_single_headers(headers: &HeaderMap) -> Result<(String, String)> {
     let authorization = single_header(headers, axum::http::header::AUTHORIZATION.as_str())?;
     let dpop = single_header(headers, DPOP_HEADER.as_str())?;
+    if dpop.is_empty() {
+        return Err(ServerError::new(ErrorCode::Unauthorized));
+    }
     Ok((authorization, dpop))
 }
 
-/// Extract exactly one header value by (lowercase) name, rejecting duplicates,
-/// missing values, oversized values, and non-visible-ASCII content.
+/// Extract exactly one non-empty header value by (lowercase) name, rejecting
+/// duplicates, missing values, empty values, oversized values, and non-visible-
+/// ASCII content.
 fn single_header(headers: &HeaderMap, name: &str) -> Result<String> {
     let mut found: Option<String> = None;
     let mut count = 0usize;
     for (hdr_name, value) in headers {
-        if hdr_name.as_str() != name {
+        if !hdr_name.as_str().eq_ignore_ascii_case(name) {
             continue;
         }
         count += 1;
@@ -135,16 +141,19 @@ fn single_header(headers: &HeaderMap, name: &str) -> Result<String> {
             return Err(ServerError::new(ErrorCode::Unauthorized));
         }
         let raw = value.as_bytes();
-        if raw.len() > MAX_DPOP_HEADER_BYTES {
+        if raw.is_empty() || raw.len() > MAX_DPOP_HEADER_BYTES {
             return Err(ServerError::new(ErrorCode::Unauthorized));
         }
         if !raw.iter().all(|b| !b.is_ascii_control() && *b != b'\x7f') {
             return Err(ServerError::new(ErrorCode::Unauthorized));
         }
-        found = std::str::from_utf8(raw)
-            .ok()
-            .map(str::trim)
-            .map(ToOwned::to_owned);
+        let trimmed = std::str::from_utf8(raw)
+            .map_err(|_| ServerError::new(ErrorCode::Unauthorized))?
+            .trim();
+        if trimmed.is_empty() {
+            return Err(ServerError::new(ErrorCode::Unauthorized));
+        }
+        found = Some(trimmed.to_owned());
     }
     found.ok_or_else(|| ServerError::new(ErrorCode::Unauthorized))
 }
@@ -386,27 +395,51 @@ fn hex_bytes<const N: usize>(value: Option<&serde_json::Value>, len: usize) -> O
     Some(out)
 }
 
-/// Decode an unpadded base64url string (RFC 4648 §5).
+/// The RFC 4648 §5 "base64url" alphabet (unreserved, URL/filename safe).
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Reverse table: ASCII byte => 6-bit value, or `None` for non-alphabet bytes.
+/// The standard base64 `+`/`/` characters are deliberately absent so that
+/// non-base64url payloads fail closed instead of being accepted.
+const B64URL_REVERSE: [Option<u8>; 256] = {
+    let mut table = [None; 256];
+    let mut i = 0;
+    while i < 64 {
+        table[B64URL_ALPHABET[i] as usize] = Some(i as u8);
+        i += 1;
+    }
+    table
+};
+
+/// Decode a base64url string using the RFC 4648 §5 `-_` alphabet.
+///
+/// Canonical form is required: `+` and `/` are rejected, padding (`=`) is
+/// rejected (Veil proofs are always unpadded), and any non-zero trailing bits in
+/// the final partial sextet are rejected so a payload has exactly one encoding.
 fn base64url_decode(input: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_bytes();
+    // A padded or over-long input is never canonical base64url.
+    if bytes.contains(&b'=') {
+        return None;
+    }
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
-    let mut out = Vec::with_capacity(input.len() * 3 / 4 + 1);
-    for &b in input.as_bytes() {
-        let idx = ALPHABET
-            .iter()
-            .position(|&c| c == b)
-            .or_else(|| (b == b'=').then_some(64))
-            .filter(|&i| i < 64 || b == b'=')?;
-        if b == b'=' {
-            break;
-        }
-        acc = (acc << 6) | idx as u32;
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4 + 1);
+    for &b in bytes {
+        let idx = B64URL_REVERSE[b as usize]?;
+        acc = (acc << 6) | u32::from(idx);
         bits += 6;
         if bits >= 8 {
             bits -= 8;
             out.push(((acc >> bits) & 0xff) as u8);
         }
+    }
+    // Reject non-canonical trailing bits: the leftover bits of the final sextet
+    // must all be zero.
+    let leftover_mask = if bits == 0 { 0 } else { (1u32 << bits) - 1 };
+    if leftover_mask & acc != 0 {
+        return None;
     }
     Some(out)
 }
@@ -440,7 +473,7 @@ pub struct DpopVerificationOutput {
 }
 
 /// Verify an `X-Veil-DPoP` proof end-to-end, in the exact order mandated by
-/// 03 §2.4.
+/// 03 §2.4. The proof's `iat` is validated against the server clock (±60s).
 ///
 /// CRITICAL ORDER: [`verify_dpop_proof_strict`] runs STRICTLY BEFORE
 /// [`DynDpopNonceStore::record_nonce`]; a failed proof never consumes or
@@ -461,24 +494,19 @@ pub async fn verify_dpop_request(
     nonce_store: &dyn DynDpopNonceStore,
     input: DpopVerification<'_>,
 ) -> Result<DpopVerificationOutput> {
-    verify_dpop_request_with_clock(
-        account_identity_store,
-        session_store,
-        nonce_store,
-        input,
-        crate::store::now_epoch_seconds() as i64,
-    )
-    .await
+    verify_dpop_request_with_clock(account_identity_store, session_store, nonce_store, input).await
 }
 
-/// [`verify_dpop_request`] with an injectable server clock (for tests that
-/// exercise expired and future-dated proof timestamps deterministically).
+/// [`verify_dpop_request`] with an injectable proof `iat` clock, for tests that
+/// exercise expired and future-dated proof timestamps deterministically.
+///
+/// `input.now` is the server "now" in seconds since the Unix epoch and is the
+/// single clock the ±60s skew check runs against; there is no second clock here.
 pub async fn verify_dpop_request_with_clock(
     account_identity_store: &dyn DynAccountIdentityStore,
     session_store: &dyn DynSessionStore,
     nonce_store: &dyn DynDpopNonceStore,
     input: DpopVerification<'_>,
-    _server_now: i64,
 ) -> Result<DpopVerificationOutput> {
     // 1. Duplicate-header rejection (fail closed, 401).
     let (authorization, dpop_payload) = extract_single_headers(input.headers)?;
@@ -572,30 +600,51 @@ pub async fn verify_dpop_request_with_clock(
 /// canonicalization, ±60s clock skew, strict Ed25519 verification BEFORE nonce
 /// recording, and `DPOP_DEVICE_MISMATCH` on device-bound session mismatch).
 /// The verified [`VerifiedDevice`] is inserted into request extensions for
-/// downstream ABAC policy evaluation. Requests without a DPoP proof header pass
-/// through unchanged (static-bearer compatibility for existing KeyVault tests).
+/// downstream ABAC policy evaluation.
+///
+/// Fail-closed header policy: an absent, empty, or duplicated `X-Veil-DPoP`
+/// header is rejected with `401 UNAUTHORIZED` whenever the presented Bearer
+/// token resolves to a session that carries a device binding — a device-bound
+/// session is NEVER reachable with a bare bearer token. Requests whose Bearer
+/// credential is the server-wide static token (no session row, no device
+/// binding) pass through unchanged.
 pub async fn require_dpop(
     axum::extract::State(state): axum::extract::State<crate::http::AppState>,
     request: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, ServerError> {
     let (parts, body) = request.into_parts();
-    let has_dpop = parts
+    let dpop_headers: Vec<_> = parts
         .headers
         .get_all(DPOP_HEADER.as_str())
         .into_iter()
-        .any(|v| v.as_bytes() != b"");
-    if !has_dpop {
-        // Pass through unchanged for static-bearer compatibility.
-        let request = axum::http::Request::from_parts(parts, body);
-        return Ok(next.run(request).await);
-    }
+        .collect();
     // Buffer the body up to the auth cap; oversized bodies fail closed before
     // any verification work happens. The buffered bytes are re-attached to the
     // downstream request as a fresh body so the handler sees the exact bytes
     // that were bound into the verified proof.
     let body_bytes = crate::http::read_bounded_body(body).await?;
     crate::http::check_auth_body_len(body_bytes.len())?;
+    let has_valid_single_dpop = dpop_headers.len() == 1 && !dpop_headers[0].as_bytes().is_empty();
+    if !has_valid_single_dpop {
+        // Absent / empty / duplicated DPoP header:
+        // - On a request whose Bearer credential resolves to a live,
+        //   device-bound session, fail closed with 401 before any handler runs
+        //   (a device-bound session is NEVER reachable with a bare bearer).
+        // - Otherwise (static server-wide bearer token, or no credential at
+        //   this layer) pass the request through unchanged, per the documented
+        //   static-bearer compatibility contract; the bearer/session gate
+        //   downstream still enforces authentication.
+        if device_bound_session_present(&state, &parts.headers).await? {
+            return Err(ServerError::new(ErrorCode::Unauthorized));
+        }
+        return Ok(next
+            .run(axum::http::Request::from_parts(
+                parts,
+                axum::body::Body::from(body_bytes),
+            ))
+            .await);
+    }
     let input = DpopVerification {
         headers: &parts.headers,
         method: &parts.method,
@@ -608,12 +657,76 @@ pub async fn require_dpop(
         state.session_store().as_ref(),
         state.dpop_nonce_store().as_ref(),
         input,
-        crate::store::now_epoch_seconds() as i64,
     )
     .await?;
     let mut request = axum::http::Request::from_parts(parts, axum::body::Body::from(body_bytes));
     request.extensions_mut().insert(output.verified_device);
     Ok(next.run(request).await)
+}
+
+/// Whether the request's Bearer credential resolves to a live session row that
+/// carries a device binding.
+///
+/// A missing `Authorization` header, a non-Bearer scheme, an unknown token, or
+/// an expired session all yield `false` (the request is not device-bound at this
+/// layer; the bearer/session gate rejects it downstream). A resolved session
+/// without a `device_id` also yields `false`: only device-bound sessions are
+/// required to present a DPoP proof.
+async fn device_bound_session_present(
+    state: &crate::http::AppState,
+    headers: &HeaderMap,
+) -> Result<bool, ServerError> {
+    let Some(token) = single_bearer_token(headers)? else {
+        return Ok(false);
+    };
+    let token_hash = SessionTokenHash::new(&session_token_hash_hex(&token))
+        .map_err(|_| ServerError::new(ErrorCode::Unauthorized))?;
+    match state.session_store().get_session(&token_hash).await {
+        Ok(session) => Ok(session.device_id.is_some()),
+        // Unknown/expired tokens are not device-bound here; the downstream
+        // session gate rejects them with the same 401/403 semantics.
+        Err(_) => Ok(false),
+    }
+}
+
+/// Extract the single `Authorization: Bearer <token>` value, if present.
+///
+/// Returns `Ok(None)` when the header is absent or does not use the Bearer
+/// scheme; duplicate or empty credentials fail closed with
+/// [`ErrorCode::Unauthorized`].
+fn single_bearer_token(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
+    let mut count = 0usize;
+    let mut raw: Option<&[u8]> = None;
+    for (name, hdr) in headers {
+        if !name
+            .as_str()
+            .eq_ignore_ascii_case(axum::http::header::AUTHORIZATION.as_str())
+        {
+            continue;
+        }
+        count += 1;
+        if count > 1 {
+            // Duplicate Authorization headers fail closed.
+            return Err(ServerError::new(ErrorCode::Unauthorized));
+        }
+        raw = Some(hdr.as_bytes());
+    }
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(raw).map_err(|_| ServerError::new(ErrorCode::Unauthorized))?;
+    let (scheme, token) = text
+        .trim()
+        .split_once(' ')
+        .ok_or_else(|| ServerError::new(ErrorCode::Unauthorized))?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Ok(None);
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(ServerError::new(ErrorCode::Unauthorized));
+    }
+    Ok(Some(token.to_owned()))
 }
 
 /// Constant-time comparison of a claimed proof key against the enrolled
@@ -707,7 +820,7 @@ mod tests {
 
     fn b64url_encode(input: &[u8]) -> String {
         const ALPHABET: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut out = String::new();
         for chunk in input.chunks(3) {
             let b = [
@@ -1146,5 +1259,110 @@ mod tests {
         let encoded = b64url_encode(data);
         let decoded = base64url_decode(&encoded).unwrap_or_else(|| panic!("decode"));
         assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn base64url_uses_rfc4648_url_alphabet_only() {
+        // 0xFB 0xFF 0xFF encodes to "+///"-style standard base64 (the `+`/`/`
+        // chars) and to "-___" in the URL/filename-safe alphabet; only the
+        // latter is accepted.
+        assert_eq!(b64url_encode(&[0xfb, 0xff, 0xff]), "-___");
+        assert_eq!(
+            base64url_decode("-___").unwrap_or_else(|| panic!("decode")),
+            vec![0xfb, 0xff, 0xff]
+        );
+        // The standard-alphabet characters must fail closed.
+        assert!(base64url_decode("+///").is_none());
+        assert!(base64url_decode("a+b=").is_none());
+        assert!(base64url_decode("ab=").is_none());
+        assert!(base64url_decode("a==").is_none());
+        // Non-canonical trailing bits in the final sextet are rejected.
+        assert!(base64url_decode("b").is_none());
+        assert!(base64url_decode("Zg").is_some());
+        assert!(base64url_decode("Zw").is_some());
+        assert!(base64url_decode("Zx").is_none());
+    }
+
+    #[test]
+    fn empty_dpop_header_is_rejected_as_unauthorized() {
+        let mut headers = HeaderMap::new();
+        headers.insert(DPOP_HEADER, "".parse().unwrap());
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer x".parse().unwrap(),
+        );
+        let err = extract_single_headers(&headers)
+            .err()
+            .unwrap_or_else(|| panic!("empty DPoP header must fail closed"));
+        assert_eq!(err.code(), ErrorCode::Unauthorized);
+
+        // A whitespace-only header is equally rejected.
+        let mut blank = HeaderMap::new();
+        blank.insert(DPOP_HEADER, "   ".parse().unwrap());
+        blank.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer x".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_single_headers(&blank)
+                .err()
+                .unwrap_or_else(|| panic!("blank DPoP header must fail closed"))
+                .code(),
+            ErrorCode::Unauthorized
+        );
+    }
+
+    #[test]
+    fn single_bearer_token_gate_fails_closed_on_duplicates() {
+        let mut headers = HeaderMap::new();
+        // `append` (not `insert`) is required to actually store two header
+        // values; `insert` replaces the existing entry.
+        headers.append(
+            axum::http::header::AUTHORIZATION,
+            "Bearer a".parse().unwrap(),
+        );
+        headers.append(
+            axum::http::header::AUTHORIZATION,
+            "Bearer b".parse().unwrap(),
+        );
+        assert_eq!(
+            headers
+                .get_all(axum::http::header::AUTHORIZATION)
+                .into_iter()
+                .count(),
+            2
+        );
+        assert_eq!(
+            single_bearer_token(&headers)
+                .err()
+                .unwrap_or_else(|| panic!("duplicate Authorization must fail closed"))
+                .code(),
+            ErrorCode::Unauthorized
+        );
+
+        let mut single = HeaderMap::new();
+        single.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer abc".parse().unwrap(),
+        );
+        assert_eq!(
+            single_bearer_token(&single).unwrap_or_else(|_| panic!("ok")),
+            Some("abc".to_owned())
+        );
+
+        let absent = HeaderMap::new();
+        assert!(single_bearer_token(&absent)
+            .unwrap_or_else(|_| panic!("ok"))
+            .is_none());
+
+        // A non-Bearer scheme is not a device-bound credential at this layer.
+        let mut basic = HeaderMap::new();
+        basic.insert(
+            axum::http::header::AUTHORIZATION,
+            "Basic abc".parse().unwrap(),
+        );
+        assert!(single_bearer_token(&basic)
+            .unwrap_or_else(|_| panic!("ok"))
+            .is_none());
     }
 }

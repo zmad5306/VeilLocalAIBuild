@@ -54,12 +54,14 @@ pub const DEFAULT_ARGON2_T_COST: u32 = 2;
 /// Default production lane parallelism for Argon2id password hashing.
 pub const DEFAULT_ARGON2_PARALLELISM: u32 = 1;
 /// Upper bound accepted for stored PHC `m_cost` (KiB) — anything above this is
-/// treated as a hostile/downgrade payload and rejected before hashing.
-pub const MAX_ARGON2_M_COST_KIB: u32 = 1 << 24;
+/// treated as a hostile/downgrade payload and rejected before hashing. Capped at
+/// 256 MiB so a hostile stored hash can never force an unbounded memory
+/// allocation per verification.
+pub const MAX_ARGON2_M_COST_KIB: u32 = 256 * 1024;
 /// Upper bound accepted for stored PHC `t_cost`.
-pub const MAX_ARGON2_T_COST: u32 = 1 << 16;
+pub const MAX_ARGON2_T_COST: u32 = 16;
 /// Upper bound accepted for stored PHC `parallelism`.
-pub const MAX_ARGON2_PARALLELISM: u32 = 1 << 16;
+pub const MAX_ARGON2_PARALLELISM: u32 = 8;
 /// Lower bound accepted for stored PHC parameters (fail-closed against
 /// downgrade to trivially-cheap hashes).
 pub const MIN_ARGON2_M_COST_KIB: u32 = 1_024;
@@ -120,6 +122,12 @@ impl Argon2Params {
             .map_err(|_| argon2::Error::MemoryTooLittle)
     }
 }
+
+/// A fixed, non-secret dummy password used ONLY to equalize response timing on
+/// unknown handles: the decoy PHC hash runs with the SAME production
+/// m_cost/t_cost/parallelism as real hashes so latency cannot reveal account
+/// existence. It is never stored, logged, or returned.
+pub(crate) const DECOY_PASSWORD: &str = "veil-decoy-timing-equalizer-v1";
 
 /// Tunable authentication service configuration.
 #[derive(Debug, Clone)]
@@ -196,6 +204,7 @@ pub struct Argon2idHasher {
     semaphore: Arc<Semaphore>,
     queue_timeout: Duration,
     max_concurrent: usize,
+    decoy_encoded: Arc<str>,
 }
 
 impl Argon2idHasher {
@@ -210,12 +219,41 @@ impl Argon2idHasher {
         if max_concurrent == 0 {
             return Err(ServerError::new(ErrorCode::InvalidInput));
         }
+        // Precompute ONE production-cost decoy PHC string (identical
+        // m_cost/t_cost/parallelism) so the unknown-handle timing equalizer
+        // costs exactly one Argon2id verification pass, never a fresh hash.
+        let decoy_encoded: Arc<str> = {
+            let argon2_instance = Argon2::new(
+                Algorithm::Argon2id,
+                Version::V0x13,
+                params
+                    .to_argon2()
+                    .map_err(|_| ServerError::new(ErrorCode::InvalidInput))?,
+            );
+            let salt = SaltString::generate(&mut OsRng);
+            let encoded = argon2_instance
+                .hash_password(DECOY_PASSWORD.as_bytes(), &salt)
+                .map_err(|_| ServerError::new(ErrorCode::Unavailable))?
+                .to_string();
+            // Fail closed if the precomputed decoy ever fails its own bounds
+            // check (defensive: it must always parse as valid Argon2id v1.3).
+            parse_stored_params(&encoded)?;
+            encoded.into()
+        };
         Ok(Self {
             params,
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             queue_timeout: Duration::ZERO,
             max_concurrent,
+            decoy_encoded,
         })
+    }
+
+    /// The precomputed production-cost decoy PHC string used by the timing
+    /// equalizer (identical cost parameters to real stored hashes).
+    #[must_use]
+    pub fn decoy_encoded(&self) -> &str {
+        &self.decoy_encoded
     }
 
     /// Set the queue wait timeout used by [`Self::hash_password`].
@@ -384,23 +422,20 @@ fn hash_password_blocking(password: &str, params: Argon2Params) -> Result<Passwo
 /// dummy password so unknown-handle responses are timing-indistinguishable
 /// from wrong-password responses.
 ///
+/// Exactly ONE Argon2id verification pass runs under exactly ONE semaphore
+/// permit: the decoy PHC string is precomputed once (at [`Argon2idHasher`]
+/// construction) with the SAME `m_cost`/`t_cost`/`parallelism` as real
+/// production hashes, so the unknown-handle path pays the identical CPU cost
+/// as a wrong-password response — never 2x.
+///
 /// # Errors
 ///
 /// Propagates [`ErrorCode::Unavailable`] when the hash queue times out.
 pub async fn decoy_hash_verify(hasher: &Argon2idHasher, decoy_password: &str) -> Result<()> {
-    // Build a production-cost decoy hash with the SAME m_cost/t_cost/
-    // parallelism as real hashes, then run a full verification pass against a
-    // non-matching password. The verification always fails; the point is the
-    // identical CPU cost.
-    let encoded = hasher
-        .hash_password(decoy_password)
-        .await?
-        .as_str()
-        .to_owned();
-    // Verify the decoy against a DIFFERENT password: this exercises the full
-    // Argon2id KDF at identical cost and always fails closed.
+    // Single verification pass against the precomputed production-cost decoy
+    // PHC string: full Argon2id KDF at identical cost, always failing closed.
     match hasher
-        .verify_password("decoy-mismatch-password", &encoded)
+        .verify_password(decoy_password, hasher.decoy_encoded())
         .await
     {
         Err(err) if err.code() == ErrorCode::Unauthorized => Ok(()),
@@ -622,43 +657,53 @@ impl AuthRateLimiter {
 
     /// TTL-prune expired entries and explicitly evict LRU entries down to the
     /// hard capacity cap.
+    ///
+    /// Retained `(key, entry)` values are REINSERTED into `state.entries` and
+    /// `state.lru` is truncated to the same most-recently-used order, so
+    /// eviction never wipes rate-limiter state (spray-eviction bypass).
     fn prune_and_evict(&self, state: &mut LimiterState, now: Instant) {
         // TTL pruning: drop entries whose window has fully expired and that are
         // not locked.
         state
             .entries
             .retain(|_, entry| now < entry.window_end || entry.locked_until.is_some());
-        // Rebuild the LRU order lazily from `last_seen` (bounded work: at most
+        // Rebuild the LRU order from `last_seen` (bounded work: at most
         // capacity entries) and explicitly evict the least-recently-used keys
         // when over capacity. This never uses HashMap iteration order.
         if state.entries.len() <= self.capacity {
             return;
         }
-        let mut order: Vec<(RateKey, Instant)> = std::mem::take(&mut state.entries)
-            .into_iter()
-            .map(|(key, entry)| (key, entry.last_seen))
-            .collect();
-        order.sort_by_key(|(_, last_seen)| *last_seen);
+        let mut order: Vec<(RateKey, RateEntry)> = state.entries.drain().collect();
+        order.sort_by_key(|(_, entry)| entry.last_seen);
         let excess = order.len() - self.capacity;
-        for (key, _) in order.drain(..excess) {
-            state.entries.remove(&key);
-            state.lru.retain(|k| *k != key);
-        }
+        // Reinsert the retained (most-recent) entries so state is never wiped.
         state.entries.shrink_to(self.capacity);
+        state.lru.clear();
+        for (key, entry) in order.drain(excess..) {
+            state.entries.insert(key.clone(), entry);
+            state.lru.push(key);
+        }
     }
 
-    /// Whether the `(client_ip, handle)` key is currently locked out.
+    /// Whether the `(client_ip, handle)` key OR the per-IP ceiling is
+    /// currently locked out. A per-IP lockout gates ALL handles from that IP
+    /// (spray across distinct handles cannot bypass the pre-Argon2id gate).
     #[must_use]
     pub fn is_locked_out(&self, ip: IpAddr, handle: &AccountHandle) -> bool {
         let now = Instant::now();
         let state = self.lock();
-        state
+        let handle_locked = state
             .entries
             .get(&RateKey::HandleKey {
                 ip,
                 handle: handle.clone(),
             })
-            .is_some_and(|entry| entry.locked_until.is_some_and(|until| now < until))
+            .is_some_and(|entry| entry.locked_until.is_some_and(|until| now < until));
+        let ip_locked = state
+            .entries
+            .get(&RateKey::IpKey { ip })
+            .is_some_and(|entry| entry.locked_until.is_some_and(|until| now < until));
+        handle_locked || ip_locked
     }
 
     /// Number of tracked entries (test/observability aid).
@@ -729,6 +774,32 @@ mod tests {
             params.validate().err().map(|e| e.code()),
             Some(ErrorCode::InvalidInput)
         );
+        // Tightened ceilings: m_cost > 256 MiB, t_cost > 16, parallelism > 8.
+        let mut params = test_params();
+        params.m_cost_kib = MAX_ARGON2_M_COST_KIB + 1;
+        assert_eq!(
+            params.validate().err().map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+        let mut params = test_params();
+        params.t_cost = MAX_ARGON2_T_COST + 1;
+        assert_eq!(
+            params.validate().err().map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+        let mut params = test_params();
+        params.parallelism = MAX_ARGON2_PARALLELISM + 1;
+        assert_eq!(
+            params.validate().err().map(|e| e.code()),
+            Some(ErrorCode::InvalidInput)
+        );
+        // The exact ceiling values are accepted.
+        let params = Argon2Params {
+            m_cost_kib: MAX_ARGON2_M_COST_KIB,
+            t_cost: MAX_ARGON2_T_COST,
+            parallelism: MAX_ARGON2_PARALLELISM,
+        };
+        assert!(params.validate().is_ok());
     }
 
     #[tokio::test]
@@ -795,6 +866,73 @@ mod tests {
         // Decoy verification always fails closed but must complete without
         // erroring (timing equalization executed a full KDF pass).
         assert!(decoy_hash_verify(&hasher, "decoy").await.is_ok());
+        // Exactly ONE production-cost verification pass: a single permit is
+        // held during the pass and fully released afterwards.
+        assert_eq!(hasher.available_permits(), 2);
+        // The precomputed decoy PHC string parses with the SAME cost
+        // parameters as the hasher itself (production shape).
+        let parsed = parse_stored_params(hasher.decoy_encoded()).unwrap_or_else(|_| {
+            panic!("precomputed decoy PHC must parse");
+        });
+        assert_eq!(parsed, hasher.params);
+    }
+
+    #[test]
+    fn prune_and_evict_retains_recent_entries() {
+        // Capacity 8, handle budget 100, per-IP budget 100: overflow the map
+        // with distinct (ip, handle) keys.
+        let limiter = AuthRateLimiter::new(
+            8,
+            100,
+            100,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let ip = std::net::IpAddr::from([10, 9, 9, 9]);
+        // First spray 64 distinct handles from a DIFFERENT IP to force eviction
+        // (capacity 8: each spray insert beyond the first 8 evicts the LRU key).
+        let spray_ip = std::net::IpAddr::from([10, 0, 0, 1]);
+        for i in 0..64u8 {
+            let h = handle(&format!("user{i}@example.com"));
+            let _ = limiter.register_failure(spray_ip, &h);
+        }
+        assert!(limiter.tracked_entries() <= 8);
+        // NOW lock out `ip`'s IpKey so the lockout-bearing key is among the
+        // MOST-recently-used entries at eviction time (capacity 8: the 64
+        // sprayed keys have already been pruned down, and this key is touched
+        // last). Exhaust the per-IP budget (budget 100: the 101st failure
+        // trips the lockout).
+        let locked = handle("locked@example.com");
+        for _ in 0..101 {
+            let _ = limiter.register_failure(ip, &locked);
+        }
+        assert!(limiter.is_locked_out(ip, &locked));
+        // The per-IP lockout MUST survive eviction (state never wiped): ANY
+        // handle from that IP is still gated by the per-IP lockout check.
+        assert!(limiter.is_locked_out(ip, &handle("other@example.com")));
+    }
+
+    #[test]
+    fn is_locked_out_catches_per_ip_lockout_for_any_handle() {
+        // Per-IP ceiling exhausted => EVERY handle from that IP is gated
+        // pre-Argon2id, even handles never seen before.
+        let limiter =
+            AuthRateLimiter::new(64, 100, 2, Duration::from_secs(60), Duration::from_secs(60))
+                .unwrap();
+        let ip = std::net::IpAddr::from([10, 0, 0, 1]);
+        let h_a = handle("alice@example.com");
+        // Two failures exhaust the per-IP budget (budget 2): the third call
+        // sees failures >= budget and locks the IpKey.
+        assert!(limiter.register_failure(ip, &h_a).is_ok());
+        assert!(limiter.register_failure(ip, &h_a).is_ok());
+        assert_eq!(
+            limiter.register_failure(ip, &h_a).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+        // The per-IP key is now locked; a brand-new handle from the same IP
+        // must still be reported locked out.
+        assert!(limiter.is_locked_out(ip, &handle("mallory@example.com")));
     }
 
     #[test]
