@@ -821,7 +821,10 @@ impl KeyVaultStore for PostgresKeyVaultStore {
         &self,
         workspace_id: WorkspaceId,
         resource_id: ResourceId,
+        limit: u32,
+        after_revision: Option<u64>,
     ) -> Result<Vec<BlobFreshnessCommitment>> {
+        let after = crate::store::validate_commitment_page(limit, after_revision)?;
         type Row = (
             String,
             String,
@@ -837,10 +840,13 @@ impl KeyVaultStore for PostgresKeyVaultStore {
             "SELECT workspace_id, resource_id, opaque_blob_id, revision, key_version, \
              authority_seq, prev_blob_sha256, blob_sha256, statement_bytes \
              FROM blob_freshness_commitments \
-             WHERE workspace_id = $1 AND resource_id = $2 ORDER BY revision ASC",
+             WHERE workspace_id = $1 AND resource_id = $2 AND revision > $3 \
+             ORDER BY revision ASC LIMIT $4",
         )
         .bind(workspace_id.as_str())
         .bind(resource_id.as_str())
+        .bind(after)
+        .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;

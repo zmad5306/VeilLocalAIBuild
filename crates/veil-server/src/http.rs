@@ -199,12 +199,14 @@ pub trait DynKeyVaultStore: Send + Sync + 'static {
         >,
     >;
 
-    /// Fetch every persisted `BlobFreshnessCommitment` for a resource,
-    /// ordered by ascending revision (see [`KeyVaultStore`]).
+    /// Fetch persisted `BlobFreshnessCommitment` rows for a resource in bounded
+    /// pages, ordered by ascending revision (see [`KeyVaultStore`]).
     fn get_blob_freshness_commitments<'a>(
         &'a self,
         workspace_id: WorkspaceId,
         resource_id: ResourceId,
+        limit: u32,
+        after_revision: Option<u64>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = crate::error::Result<Vec<BlobFreshnessCommitment>>>
@@ -413,6 +415,8 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
         &'a self,
         workspace_id: WorkspaceId,
         resource_id: ResourceId,
+        limit: u32,
+        after_revision: Option<u64>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = crate::error::Result<Vec<BlobFreshnessCommitment>>>
@@ -424,6 +428,8 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
             self,
             workspace_id,
             resource_id,
+            limit,
+            after_revision,
         ))
     }
 }
@@ -936,6 +942,11 @@ async fn post_commitment(
         resource_id: commitment.resource_id,
         revision: commitment.revision,
         raw_bytes_hex: hex::encode(commitment.statement_raw_bytes),
+        opaque_blob_id: commitment.opaque_blob_id,
+        blob_sha256_hex: hex::encode(commitment.blob_sha256),
+        prev_blob_sha256_hex: hex::encode(commitment.prev_blob_sha256),
+        key_version: commitment.key_version,
+        authority_seq: commitment.authority_seq,
     }))
 }
 
@@ -1173,14 +1184,16 @@ async fn get_envelope(
 async fn get_commitments(
     State(state): State<AppState>,
     path: std::result::Result<axum::extract::Path<(String, String)>, PathRejection>,
+    uri: axum::http::Uri,
 ) -> Result<Json<Vec<CommitmentResponse>>, ServerError> {
     let path = path?;
     let (workspace_raw, resource_raw) = path.0;
     let workspace_id = workspace_id(&workspace_raw)?;
     let resource_id = resource_id(&resource_raw)?;
+    let (limit, after_revision) = parse_commitment_page_query(uri.query())?;
     let commitments = state
         .store()
-        .get_blob_freshness_commitments(workspace_id, resource_id)
+        .get_blob_freshness_commitments(workspace_id, resource_id, limit, after_revision)
         .await?;
     Ok(Json(
         commitments
@@ -1190,9 +1203,95 @@ async fn get_commitments(
                 resource_id: commitment.resource_id,
                 revision: commitment.revision,
                 raw_bytes_hex: hex::encode(commitment.statement_raw_bytes),
+                opaque_blob_id: commitment.opaque_blob_id,
+                blob_sha256_hex: hex::encode(commitment.blob_sha256),
+                prev_blob_sha256_hex: hex::encode(commitment.prev_blob_sha256),
+                key_version: commitment.key_version,
+                authority_seq: commitment.authority_seq,
             })
             .collect(),
     ))
+}
+
+/// Strictly parse the optional bounded-pagination query string of the
+/// commitment listing route.
+///
+/// Only `limit` and `after_revision` are accepted, each at most once, with a
+/// non-empty value consisting purely of ASCII digits (no leading `+`, no
+/// sign, no whitespace). `after_revision` must additionally be `>= 1`;
+/// `limit` must be `>= 1` and `<= [crate::store::MAX_COMMITMENT_PAGE_LIMIT]`.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidInput`] (mapped to HTTP 400) for any
+/// malformed, duplicate, unknown, empty, zero, negative, or out-of-range
+/// value — before any store call is performed.
+fn parse_commitment_page_query(query: Option<&str>) -> crate::error::Result<(u32, Option<u64>)> {
+    let mut limit: Option<u32> = None;
+    let mut after_revision: Option<u64> = None;
+    if let Some(query) = query {
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                return Err(crate::error::ServerError::new(ErrorCode::InvalidInput));
+            };
+            match key {
+                "limit" => {
+                    if limit.is_some() {
+                        return Err(crate::error::ServerError::new(ErrorCode::InvalidInput));
+                    }
+                    limit = Some(parse_positive_u32(value)?);
+                }
+                "after_revision" => {
+                    if after_revision.is_some() {
+                        return Err(crate::error::ServerError::new(ErrorCode::InvalidInput));
+                    }
+                    let parsed = parse_positive_u64(value)?;
+                    if parsed == 0 {
+                        return Err(crate::error::ServerError::new(ErrorCode::InvalidInput));
+                    }
+                    after_revision = Some(parsed);
+                }
+                _ => {
+                    return Err(crate::error::ServerError::new(ErrorCode::InvalidInput));
+                }
+            }
+        }
+    }
+    let Some(limit) = limit else {
+        return Ok((crate::store::DEFAULT_COMMITMENT_PAGE_LIMIT, after_revision));
+    };
+    crate::store::validate_commitment_page(limit, after_revision)?;
+    Ok((limit, after_revision))
+}
+
+/// Parse a strictly non-empty string of ASCII digits into a `u32`.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidInput`] on empty, non-digit, sign-prefixed,
+/// or out-of-range values.
+fn parse_positive_u32(value: &str) -> crate::error::Result<u32> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(crate::error::ServerError::new(ErrorCode::InvalidInput));
+    }
+    value
+        .parse::<u32>()
+        .map_err(|_| crate::error::ServerError::new(ErrorCode::InvalidInput))
+}
+
+/// Parse a strictly non-empty string of ASCII digits into a `u64`.
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidInput`] on empty, non-digit, sign-prefixed,
+/// or out-of-range values.
+fn parse_positive_u64(value: &str) -> crate::error::Result<u64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(crate::error::ServerError::new(ErrorCode::InvalidInput));
+    }
+    value
+        .parse::<u64>()
+        .map_err(|_| crate::error::ServerError::new(ErrorCode::InvalidInput))
 }
 
 /// Response body for opaque resource routes.
@@ -1260,6 +1359,18 @@ pub struct CommitmentResponse {
     pub revision: u64,
     /// Hex-encoded canonical signed-statement bytes.
     pub raw_bytes_hex: String,
+    /// Opaque storage blob identifier from the signed transcript.
+    pub opaque_blob_id: String,
+    /// Hex-encoded SHA-256 digest of the committed blob (64 lowercase hex
+    /// characters).
+    pub blob_sha256_hex: String,
+    /// Hex-encoded SHA-256 digest of the previous committed blob (64
+    /// lowercase hex characters; zero-filled before revision 1).
+    pub prev_blob_sha256_hex: String,
+    /// WKEK key version the commitment is bound to.
+    pub key_version: u64,
+    /// Authority sequence of the signing statement.
+    pub authority_seq: u64,
 }
 
 /// The canonical route-registration table: exactly the documented

@@ -363,6 +363,30 @@
           },
           {
             "$ref": "#/components/parameters/ResourceId"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of commitment rows to return. Strictly validated at the HTTP boundary: zero, negative, non-numeric, duplicate, or above-maximum values are rejected with 400 INVALID_INPUT before any store call.",
+            "schema": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          },
+          {
+            "name": "after_revision",
+            "in": "query",
+            "required": false,
+            "description": "Cursor for keyset pagination: return only commitments with revision strictly greater than this value, ordered by ascending revision. Zero, negative, non-numeric, duplicate, or malformed values are rejected with 400 INVALID_INPUT.",
+            "schema": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 1
+            }
           }
         ],
         "responses": {
@@ -858,7 +882,12 @@
           "workspace_id",
           "resource_id",
           "revision",
-          "raw_bytes_hex"
+          "raw_bytes_hex",
+          "opaque_blob_id",
+          "blob_sha256_hex",
+          "prev_blob_sha256_hex",
+          "key_version",
+          "authority_seq"
         ],
         "properties": {
           "workspace_id": {
@@ -874,6 +903,30 @@
           "raw_bytes_hex": {
             "type": "string",
             "description": "Exact canonical signed-statement bytes that verified successfully."
+          },
+          "opaque_blob_id": {
+            "type": "string",
+            "description": "Opaque storage blob identifier from the verified signed transcript."
+          },
+          "blob_sha256_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Hex-encoded SHA-256 digest of the committed blob (64 lowercase hex characters)."
+          },
+          "prev_blob_sha256_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Hex-encoded SHA-256 digest of the previous committed blob (64 lowercase hex characters; zero-filled before revision 1)."
+          },
+          "key_version": {
+            "type": "integer",
+            "format": "uint64",
+            "description": "WKEK key version the commitment is bound to."
+          },
+          "authority_seq": {
+            "type": "integer",
+            "format": "uint64",
+            "description": "Authority sequence of the signing statement."
           }
         }
       },
