@@ -702,16 +702,33 @@ impl AuthRateLimiter {
                 entry.failures = entry.failures.saturating_sub(1);
                 entry.last_seen = now;
             }
-            self.touch_lru(&mut state, &ip_key);
+            // When the refund drains the per-IP entry to zero failures, REMOVE
+            // it outright instead of retaining a zombie zero-failure entry:
+            // otherwise repeated success cycles would fill the LRU with dead
+            // keys and could evict live brute-force lockouts under capacity
+            // pressure. The guard above already excludes active lockouts and
+            // prior accumulated failures (> 0), so this removal can never clear
+            // a lockout or reset a live budget.
+            let drained = state
+                .entries
+                .get(&ip_key)
+                .is_some_and(|entry| entry.failures == 0);
+            if drained {
+                self.remove_entry(&mut state, &ip_key);
+            } else {
+                self.touch_lru(&mut state, &ip_key);
+            }
         }
     }
 
     /// Record a success against the `(client_ip, handle)` key ONLY.
     ///
-    /// The per-IP ceiling (`RateKey::IpKey`) is deliberately NOT cleared: a
-    /// successful login must never reset the per-IP failure budget/lockout,
-    /// which would let an attacker bypass the ceiling by authenticating
-    /// against their own account or cycling through fresh handles.
+    /// The `(client_ip, handle)` key is REMOVED outright (not zeroed in place),
+    /// so no zombie zero-failure entry lingers in the LRU. The per-IP ceiling
+    /// (`RateKey::IpKey`) is deliberately NOT cleared: a successful login must
+    /// never reset the per-IP failure budget/lockout, which would let an
+    /// attacker bypass the ceiling by authenticating against their own account
+    /// or cycling through fresh handles.
     ///
     /// Retained for the conformance/unit tests: production auth handlers use
     /// [`Self::release_success_reservation`] (which additionally refunds the
@@ -731,15 +748,21 @@ impl AuthRateLimiter {
         );
     }
 
-    fn clear_entry(&self, state: &mut LimiterState, key: RateKey, now: Instant) {
-        if state.entries.contains_key(&key) {
-            if let Some(entry) = state.entries.get_mut(&key) {
-                entry.failures = 0;
-                entry.locked_until = None;
-                entry.last_seen = now;
-            }
-            self.touch_lru(state, &key);
-        }
+    fn clear_entry(&self, state: &mut LimiterState, key: RateKey, _now: Instant) {
+        // A successful authentication ENDS the handle-side budget: the key is
+        // REMOVED outright (from both `entries` and the explicit LRU) rather
+        // than zeroed in place. Zeroing would leave zombie zero-failure entries
+        // that occupy LRU slots and can evict live brute-force lockouts under
+        // capacity pressure.
+        self.remove_entry(state, &key);
+    }
+
+    /// Remove a key from BOTH the entry map and the explicit LRU order, keeping
+    /// the two structures strictly synchronized (the same removal pattern used
+    /// by LRU eviction in [`Self::touch_lru`]).
+    fn remove_entry(&self, state: &mut LimiterState, key: &RateKey) {
+        state.entries.remove(key);
+        state.lru.retain(|k| k != key);
     }
 
     fn touch_lru(&self, state: &mut LimiterState, key: &RateKey) {
@@ -1548,6 +1571,85 @@ mod tests {
             2
         );
         drop(state);
+        assert_eq!(
+            limiter.register_failure(ip, &h).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+    }
+
+    #[test]
+    fn success_zombie_spray_never_evicts_active_lockout() {
+        // Capacity 8, handle budget 100, per-IP budget 2: arm the ip_a lockout,
+        // then run 3x capacity failure+success cycles from ip_b across distinct
+        // handles. The success path must REMOVE tracked keys (no zombie
+        // zero-failure entries), so the ip_a lockout survives and `entries`
+        // stays strictly synchronized with the LRU within capacity.
+        let limiter =
+            AuthRateLimiter::new(8, 100, 2, Duration::from_secs(60), Duration::from_secs(60))
+                .unwrap();
+        let ip_a = std::net::IpAddr::from([10, 9, 9, 1]);
+        let ip_b = std::net::IpAddr::from([10, 9, 9, 2]);
+        let h = handle("alice@example.com");
+        assert!(limiter.register_failure(ip_a, &h).is_ok());
+        assert!(limiter.register_failure(ip_a, &h).is_ok());
+        assert_eq!(
+            limiter.register_failure(ip_a, &h).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+        assert!(limiter.ip_is_locked_out(ip_a));
+        // 3x capacity failure+success cycles from ip_b, each with a distinct
+        // handle: every success must leave NO tracked entry behind.
+        for i in 0..24u32 {
+            let spray = handle(&format!("cycle{i}@example.com"));
+            assert!(limiter.register_failure(ip_b, &spray).is_ok());
+            limiter.release_success_reservation(ip_b, &spray);
+        }
+        // The ip_a lockout survived the entire spray.
+        assert!(limiter.ip_is_locked_out(ip_a));
+        // No zombie zero-failure entries remain for ip_b, and the internal
+        // state stays bounded with `entries` and the LRU in sync.
+        assert!(limiter.tracked_entries() <= 8);
+        let state = limiter.lock();
+        assert_eq!(state.entries.len(), state.lru.len());
+        for key in &state.lru {
+            assert!(state.entries.contains_key(key));
+        }
+        assert!(!state.entries.values().any(|entry| entry.failures == 0));
+        drop(state);
+        // ip_b budget still enforced exactly: budget 2 trips on the third
+        // failure with no refund games.
+        let h2 = handle("final@example.com");
+        assert!(limiter.register_failure(ip_b, &h2).is_ok());
+        assert!(limiter.register_failure(ip_b, &h2).is_ok());
+        assert_eq!(
+            limiter.register_failure(ip_b, &h2).err().map(|e| e.code()),
+            Some(ErrorCode::TooManyRequests)
+        );
+    }
+
+    #[test]
+    fn release_success_reservation_leaves_no_zombie_entry() {
+        // Per-IP budget 2: one failure + one success drains the per-IP entry to
+        // zero failures, which must REMOVE the key entirely (no zombie
+        // zero-failure entry). Subsequent failures then debit from a clean
+        // slate and trip at exactly the per-IP budget.
+        let limiter =
+            AuthRateLimiter::new(64, 100, 2, Duration::from_secs(60), Duration::from_secs(60))
+                .unwrap();
+        let ip = std::net::IpAddr::from([10, 0, 0, 9]);
+        let h = handle("alice@example.com");
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        limiter.release_success_reservation(ip, &h);
+        // The success drained the per-IP key: it is removed, not zeroed.
+        {
+            let state = limiter.lock();
+            assert!(!state.entries.contains_key(&RateKey::IpKey { ip }));
+            assert_eq!(state.entries.len(), state.lru.len());
+        }
+        assert_eq!(limiter.ip_failure_count(ip), 0);
+        // The budget still trips at exactly ip_budget failures.
+        assert!(limiter.register_failure(ip, &h).is_ok());
+        assert!(limiter.register_failure(ip, &h).is_ok());
         assert_eq!(
             limiter.register_failure(ip, &h).err().map(|e| e.code()),
             Some(ErrorCode::TooManyRequests)
