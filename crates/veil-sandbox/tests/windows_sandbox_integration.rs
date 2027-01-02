@@ -180,18 +180,35 @@ fn host_scratch_lease_has_owner_only_protected_dacl_and_cleans_up() {
 
 #[test]
 fn host_scratch_lease_cleans_up_on_panic_unwind() {
-    let before = scratch_dir_count();
-    let panicked = std::panic::catch_unwind(|| {
+    // Capture the exact lease directory before panicking, then prove that
+    // `HostScratchLease::drop` removes it during stack unwinding — no
+    // explicit `drop(lease)` and no global scratch-dir count deltas.
+    let captured: std::sync::Arc<std::sync::OnceLock<std::path::PathBuf>> =
+        std::sync::Arc::new(std::sync::OnceLock::new());
+    let captured_inner = std::sync::Arc::clone(&captured);
+    let panicked = std::panic::catch_unwind(move || {
         let mut lease = expect_ok!(HostScratchLease::acquire(4096), "acquire");
         expect_ok!(lease.write_file("doc.bin", &[0xAAu8; 64]), "write");
-        drop(lease);
+        let _ = captured_inner.set(lease.path().to_path_buf());
+        // No explicit drop: `HostScratchLease::drop` must run during
+        // stack unwinding and remove the exact directory.
         #[allow(clippy::panic)]
         {
             panic!("simulated worker panic");
         }
     });
     assert!(panicked.is_err());
-    assert!(scratch_dir_count() <= before);
+    let dir = captured.get().unwrap_or_else(|| {
+        #[allow(clippy::panic)]
+        {
+            panic!("lease path must be captured before the panic")
+        }
+    });
+    assert!(
+        !dir.exists(),
+        "lease dir {} must be removed during unwinding",
+        dir.display()
+    );
 }
 
 #[test]

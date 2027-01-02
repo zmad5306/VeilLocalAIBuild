@@ -891,6 +891,25 @@ int main(int argc, char **argv) {
     Some((exe, lease))
 }
 
+/// Fail closed when the probe binary cannot be compiled: on macOS the live
+/// Seatbelt confinement probes are the only proof that the generated SBPL
+/// profile actually confines, so a missing C compiler must surface as a
+/// diagnostic panic rather than a silent pass.
+#[cfg(target_os = "macos")]
+fn require_probe_binary() -> (std::path::PathBuf, HostScratchLease) {
+    match compile_probe() {
+        Some(pair) => pair,
+        None => {
+            #[allow(clippy::panic)]
+            {
+                panic!(
+                    "probe compilation failed: no working C compiler (`cc`) available to build the macOS Seatbelt confinement probe"
+                );
+            }
+        }
+    }
+}
+
 /// Outcome of running a compiled probe under the generated SBPL profile.
 /// Distinguishes a confinement verdict from a harness failure so the macOS
 /// tests never pass vacuously when `/usr/bin/sandbox-exec` is missing or the
@@ -973,13 +992,7 @@ fn require_probe(outcome: ProbeOutcome, expectation: &'static str) {
 #[cfg(target_os = "macos")]
 #[test]
 fn seatbelt_blocks_outbound_ipv4_and_ipv6_sockets() {
-    let Some((exe, _probe_lease)) = compile_probe() else {
-        // No C compiler on this runner: the confinement probes cannot run,
-        // but the cross-platform profile tests above still cover the SBPL
-        // surface. Fail closed only if sandbox-exec itself is present, since
-        // then the backend must at least compile the profile.
-        return;
-    };
+    let (exe, _probe_lease) = require_probe_binary();
     let lease = expect_ok(HostScratchLease::acquire(64 * 1024), "lease");
     require_probe(
         probe_under_profile(&exe, lease.path(), "net4"),
@@ -994,9 +1007,7 @@ fn seatbelt_blocks_outbound_ipv4_and_ipv6_sockets() {
 #[cfg(target_os = "macos")]
 #[test]
 fn seatbelt_blocks_user_home_access_and_outside_lease_writes() {
-    let Some((exe, _probe_lease)) = compile_probe() else {
-        return;
-    };
+    let (exe, _probe_lease) = require_probe_binary();
     let lease = expect_ok(HostScratchLease::acquire(64 * 1024), "lease");
     require_probe(
         probe_under_profile(&exe, lease.path(), "write"),
@@ -1015,9 +1026,7 @@ fn seatbelt_allows_writes_inside_the_lease_root() {
     // the generated profile must emit the narrow lease-root write allow AFTER
     // the blanket `(deny file-write*)`. If the ordering regresses, every write
     // — including inside the lease root — is denied and this test fails.
-    let Some((exe, _probe_lease)) = compile_probe() else {
-        return;
-    };
+    let (exe, _probe_lease) = require_probe_binary();
     let lease = expect_ok(HostScratchLease::acquire(64 * 1024), "lease");
     let root = lease
         .path()
