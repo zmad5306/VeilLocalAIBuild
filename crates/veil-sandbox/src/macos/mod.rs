@@ -9,6 +9,12 @@
 //! and the embedded entitlement manifest ([`WORKER_ENTITLEMENTS_PLIST`]) are
 //! available on every platform so the profile surface is unit-tested on Linux
 //! and Windows CI runners without Apple tooling.
+//!
+//! The generated profile is **default-deny**: `(deny default)` is the first
+//! rule, followed by a minimal explicit runtime allow set (process exec, Mach
+//! lookups, sysctl reads, self-targeted signals) and the blanket network,
+//! `/Users` read, and file-write denies. The narrow lease-root allows are
+//! emitted LAST because Seatbelt is last-match-wins.
 
 use std::path::{Path, PathBuf};
 
@@ -49,11 +55,11 @@ fn escape_sbpl_string(value: &str) -> Result<String> {
             '\t' => out.push_str("\\t"),
             c if c.is_control() => {
                 // Escape any remaining control character as \xNN so it can
-                // never smuggle SBPL syntax into the profile.
-                let byte = u32::from(c);
-                // Control characters are always < 0x20, so this is bounded.
-                #[allow(clippy::cast_possible_wrap)]
-                let byte = byte as u8;
+                // never smuggle SBPL syntax into the profile. Control
+                // characters are always < 0x20, so the conversion is total;
+                // `try_from` keeps it that way without a lint suppression.
+                let byte = u8::try_from(u32::from(c))
+                    .map_err(|_| SandboxError::invalid_policy("control-char-out-of-range"))?;
                 out.push_str(&format!("\\x{byte:02x}"));
             }
             c => out.push(c),
@@ -95,13 +101,47 @@ fn canonical_lease_root(lease_root: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
+/// Build the canonical Seatbelt (SBPL) confinement profile for a document
+/// worker whose scratch lease root canonicalizes to `root_escaped` (already
+/// SBPL-escaped).
+///
+/// The profile is **default-deny**: `(deny default)` is the first rule, so
+/// every operation is denied unless an explicit allow below grants it. The
+/// minimal runtime allow set covers only what a sandboxed child needs to
+/// exec and run (`process-exec`, `mach-lookup`, `sysctl-read`, and
+/// self-targeted signals). Network operations, `/Users` reads, and all file
+/// writes outside the canonicalized
+/// [`HostScratchLease`](crate::HostScratchLease) root remain denied.
+fn canonical_profile(root_escaped: &str) -> String {
+    // Rule ORDERING is security-critical: Seatbelt evaluates filters with
+    // last-match-wins, so the default-deny posture must be emitted FIRST and
+    // the narrow lease-root allows LAST. A trailing blanket `(deny file-write*)`
+    // after the lease allow would override it and deny every write — including
+    // inside the lease root.
+    format!(
+        r#"(version 1)
+(deny default)
+(allow process-exec)
+(allow mach-lookup)
+(allow sysctl-read)
+(allow signal (target self))
+(deny network*)
+(deny network-outbound)
+(deny network-bind)
+(deny file-read* (subpath "/Users"))
+(deny file-write*)
+(allow file-write* (subpath "{root_escaped}"))
+(allow file-read-data file-read-metadata (subpath "{root_escaped}"))
+"#
+    )
+}
+
 /// Build the Seatbelt (SBPL) confinement profile for a document worker.
 ///
-/// The generated profile is version 1, denies by default, denies all network
-/// operations (`network*`, `network-outbound`, `network-bind`), denies
-/// reading/writing under `/Users` outside the lease root, and restricts all
-/// writes to the canonicalized [`HostScratchLease`](crate::HostScratchLease)
-/// root.
+/// The generated profile is version 1, denies by default (`(deny default)`),
+/// denies all network operations (`network*`, `network-outbound`,
+/// `network-bind`), denies reading under `/Users`, and restricts all writes
+/// to the canonicalized [`HostScratchLease`](crate::HostScratchLease) root.
 ///
 /// # Errors
 ///
@@ -110,107 +150,33 @@ fn canonical_lease_root(lease_root: &Path) -> Result<PathBuf> {
 pub fn build_sbpl_profile(lease_root: &Path) -> Result<String> {
     let root = canonical_lease_root(lease_root)?;
     let root_str = escape_sbpl_string(&root.to_string_lossy())?;
-    // Rule ORDERING is security-critical: Seatbelt evaluates filters with
-    // last-match-wins, so the broad deny-default posture must be emitted
-    // FIRST and the narrow lease-root allows LAST. A trailing blanket
-    // `(deny file-write*)` after the lease allow would override it and
-    // deny every write — including inside the lease root.
-    let profile = format!(
-        r#"(version 1)
-(allow default)
-(deny network*)
-(deny network-outbound)
-(deny network-bind)
-(deny file-read* (subpath "/Users"))
-(deny file-write*)
-(allow file-write* (subpath "{root_str}"))
-(allow file-read-data file-read-metadata (subpath "{root_str}"))
-"#
-    );
+    let profile = canonical_profile(&root_str);
     validate_sbpl_profile(&profile, lease_root)?;
     Ok(profile)
 }
 
-/// Count top-level (depth-0) balanced parenthesized expressions on a line.
+/// Validate that an SBPL profile is byte-identical to the exact canonical
+/// policy this crate generates for `lease_root`.
 ///
-/// Used by [`validate_sbpl_profile`] to reject tampered profiles that smuggle
-/// extra rule expressions onto a single line, defeating a naive line-based
-/// rule check.
-fn count_top_level_expressions(line: &str) -> usize {
-    let mut count = 0usize;
-    let mut depth = 0i32;
-    for ch in line.chars() {
-        match ch {
-            '(' => {
-                if depth == 0 {
-                    count += 1;
-                }
-                depth += 1;
-            }
-            ')' => depth -= 1,
-            _ => {}
-        }
-    }
-    count
-}
-
-/// Validate that an SBPL profile is the exact, non-over-broad policy this
-/// crate generates for `lease_root`.
-///
-/// Rejects tampered or over-broad policies: any profile that grants network
-/// access, drops the default-deny posture, widens file access outside the
-/// canonicalized lease root, or otherwise deviates from
-/// [`build_sbpl_profile`] fails closed.
+/// The check is exact canonical equality against
+/// [`canonical_profile`]: any deviation — a trailing `(allow default)`, a
+/// compound subpath allow, a multi-line or extra-whitespace rule, an
+/// unbalanced paren, a reordered rule, or a profile built for a different
+/// lease root — fails closed with
+/// [`SandboxError::InvalidPolicy`]. This eliminates every substring/line
+/// heuristic bypass a prefix-based check could suffer.
 ///
 /// # Errors
 ///
-/// Returns [`SandboxError::InvalidPolicy`] when the profile does not match
-/// the required confinement shape.
+/// Returns [`SandboxError::InvalidPolicy`] when the profile is not the
+/// canonical profile for `lease_root`.
 pub fn validate_sbpl_profile(profile: &str, lease_root: &Path) -> Result<()> {
-    if !profile.contains("(version 1)") {
-        return Err(SandboxError::invalid_policy("sbpl-missing-version"));
-    }
-    // Default posture: the profile must deny by default. Seatbelt profiles
-    // are default-deny unless explicitly allowed, but we require the explicit
-    // deny directives below so a tampered profile can never widen access.
-    for required in [
-        "(deny network*)",
-        "(deny network-outbound)",
-        "(deny network-bind)",
-        "(deny file-write*)",
-    ] {
-        if !profile.contains(required) {
-            return Err(SandboxError::invalid_policy("sbpl-missing-deny-directive"));
-        }
-    }
-    // No allow rule may grant network access of any kind.
-    let lowered = profile.to_ascii_lowercase();
-    if lowered.contains("(allow network") {
-        return Err(SandboxError::invalid_policy("sbpl-network-allow"));
-    }
-    // Writes must be confined to the canonicalized lease root: every
-    // file-write* allow rule must reference the lease subpath.
     let root = canonical_lease_root(lease_root)?;
-    let root_str = root.to_string_lossy();
-    let root_escaped = escape_sbpl_string(&root_str)?;
-    for line in profile.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("(allow file-write") && !trimmed.contains(&root_escaped) {
-            return Err(SandboxError::invalid_policy("sbpl-write-outside-lease"));
-        }
-        // Fail closed on smuggled rules: every non-comment line may carry at
-        // most one top-level parenthesized expression. A tampered profile that
-        // appends a second rule after the closing paren on the same line (e.g.
-        // `(allow file-write*) (allow network-outbound)`) must be rejected.
-        if count_top_level_expressions(trimmed) > 1 {
-            return Err(SandboxError::invalid_policy("sbpl-multiple-rules-per-line"));
-        }
+    let root_escaped = escape_sbpl_string(&root.to_string_lossy())?;
+    if profile == canonical_profile(&root_escaped) {
+        return Ok(());
     }
-    // The lease root must be explicitly writable.
-    if !profile.contains(&format!("(allow file-write* (subpath \"{root_escaped}\"))")) {
-        return Err(SandboxError::invalid_policy("sbpl-missing-lease-write"));
-    }
-    Ok(())
+    Err(SandboxError::invalid_policy("sbpl-profile-not-canonical"))
 }
 
 /// macOS Seatbelt executor: launches document workers under an SBPL profile
@@ -357,18 +323,46 @@ mod tests {
     }
 
     #[test]
-    fn build_sbpl_profile_denies_network_and_confines_writes() {
+    fn build_sbpl_profile_is_default_deny_and_confines_writes() {
         let mut lease = match_ok(HostScratchLease::acquire(1024), "acquire");
         let profile = match_ok(build_sbpl_profile(lease.path()), "profile");
         assert!(profile.contains("(version 1)"));
+        assert!(profile.contains("(deny default)"));
+        assert!(!profile.contains("(allow default)"));
         assert!(profile.contains("(deny network*)"));
         assert!(profile.contains("(deny network-outbound)"));
         assert!(profile.contains("(deny network-bind)"));
         assert!(profile.contains("(deny file-write*)"));
         assert!(profile.contains("/Users"));
-        // Writes are confined to the canonicalized lease root.
+        // Ordering invariant (Seatbelt is last-match-wins): the blanket
+        // `(deny file-write*)` must precede the lease-root write allow.
+        let deny_pos = match profile.find("(deny file-write*)") {
+            Some(pos) => pos,
+            None => {
+                #[allow(clippy::panic)]
+                {
+                    panic!("blanket deny must exist");
+                }
+            }
+        };
         let root = lease.path().canonicalize().ok();
         if let Some(root) = root {
+            let allow_pos = match profile.find(&format!(
+                "(allow file-write* (subpath \"{}\"))",
+                root.to_string_lossy()
+            )) {
+                Some(pos) => pos,
+                None => {
+                    #[allow(clippy::panic)]
+                    {
+                        panic!("lease write allow must exist");
+                    }
+                }
+            };
+            assert!(
+                deny_pos < allow_pos,
+                "the lease-root write allow must follow the blanket deny"
+            );
             assert!(
                 profile.contains(&root.to_string_lossy().to_string()),
                 "profile must embed the lease root"
@@ -417,23 +411,68 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_smuggled_rules_on_a_single_line() {
+    fn validate_rejects_every_review_bypass_variant() {
         let mut lease = match_ok(HostScratchLease::acquire(1024), "acquire");
         let profile = match_ok(build_sbpl_profile(lease.path()), "profile");
-        // A tampered profile that appends a second top-level rule expression
-        // after the closing paren on the same line must fail closed — the
-        // line-based rule check must not be bypassable by multi-rule lines.
-        let tampered = profile.replace(
-            "(deny network*)",
-            "(deny network*) (allow network-outbound)",
+        let root = lease
+            .path()
+            .canonicalize()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        // 1. Trailing `(allow default)` appended after the canonical profile.
+        let tampered = format!("{profile}(allow default)\n");
+        assert!(
+            validate_sbpl_profile(&tampered, lease.path()).is_err(),
+            "trailing (allow default) must be rejected"
         );
-        let err = match_err(
-            validate_sbpl_profile(&tampered, lease.path()),
-            "smuggled same-line rule must be rejected",
+
+        // 2. Compound subpath allow smuggling /Users writes.
+        let tampered = profile.replace(
+            &format!("(allow file-write* (subpath \"{root}\"))"),
+            &format!("(allow file-write* (subpath \"{root}\") (subpath \"/Users\"))"),
         );
         assert!(
-            matches!(err, SandboxError::InvalidPolicy(_)),
-            "error: {err}"
+            validate_sbpl_profile(&tampered, lease.path()).is_err(),
+            "compound subpath allow must be rejected"
+        );
+
+        // 3. Multi-line allow rule injected after the version header.
+        let tampered = profile.replace(
+            "(version 1)",
+            "(version 1)\n(allow\n  file-write* (subpath \"/Users\"))",
+        );
+        assert!(
+            validate_sbpl_profile(&tampered, lease.path()).is_err(),
+            "multi-line allow must be rejected"
+        );
+
+        // 4. Extra-whitespace variant of a canonical rule.
+        let tampered = profile.replace("(deny network*)", "(deny  network*)");
+        assert!(
+            validate_sbpl_profile(&tampered, lease.path()).is_err(),
+            "extra-whitespace allow must be rejected"
+        );
+
+        // 5. Unbalanced ')' prefix driving any depth heuristic negative.
+        let tampered = format!(")))\n{profile}");
+        assert!(
+            validate_sbpl_profile(&tampered, lease.path()).is_err(),
+            "unbalanced ')' prefix must be rejected"
+        );
+
+        // 6. Rule reordering: blanket deny removed entirely.
+        let tampered = profile.replace("(deny file-write*)\n", "");
+        assert!(
+            validate_sbpl_profile(&tampered, lease.path()).is_err(),
+            "dropped blanket deny must be rejected"
+        );
+
+        // 7. Empty profile must fail closed.
+        assert!(
+            validate_sbpl_profile("", lease.path()).is_err(),
+            "empty profile must be rejected"
         );
         match_ok(lease.release(), "release");
     }

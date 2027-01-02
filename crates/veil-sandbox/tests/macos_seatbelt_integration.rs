@@ -78,6 +78,13 @@ fn sbpl_profile_is_default_deny_and_confines_writes_to_the_lease() {
     let profile = expect_ok(build_sbpl_profile(lease.path()), "build profile");
 
     assert!(profile.contains("(version 1)"), "missing version header");
+    // The generated profile is default-deny: `(deny default)` is the first
+    // rule and `(allow default)` must never appear anywhere.
+    assert!(profile.contains("(deny default)"), "missing (deny default)");
+    assert!(
+        !profile.contains("(allow default)"),
+        "profile must never contain (allow default)"
+    );
     assert!(profile.contains("(deny network*)"), "missing network* deny");
     assert!(
         profile.contains("(deny network-outbound)"),
@@ -159,6 +166,56 @@ fn validate_rejects_tampered_and_over_broad_profiles() {
     assert!(
         validate_sbpl_profile(&tampered, lease.path()).is_err(),
         "missing deny file-write* must be rejected"
+    );
+
+    // 2b. Every byte-level deviation from the canonical profile must fail
+    // closed: a trailing `(allow default)`, a compound subpath allow, a
+    // multi-line allow, an extra-whitespace allow, and an unbalanced ')'
+    // prefix are all rejected by exact canonical equality.
+    let tampered = format!("{profile}(allow default)\n");
+    assert!(
+        validate_sbpl_profile(&tampered, lease.path()).is_err(),
+        "trailing (allow default) must be rejected"
+    );
+    let tampered = profile.replace(
+        &format!(
+            "(allow file-write* (subpath \"{}\"))",
+            lease
+                .path()
+                .canonicalize()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default()
+        ),
+        &format!(
+            "(allow file-write* (subpath \"{}\") (subpath \"/Users\"))",
+            lease
+                .path()
+                .canonicalize()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default()
+        ),
+    );
+    assert!(
+        validate_sbpl_profile(&tampered, lease.path()).is_err(),
+        "compound subpath allow must be rejected"
+    );
+    let tampered = profile.replace(
+        "(deny default)\n",
+        "(allow\n  file-write* (subpath \"/Users\"))\n(deny default)\n",
+    );
+    assert!(
+        validate_sbpl_profile(&tampered, lease.path()).is_err(),
+        "multi-line allow must be rejected"
+    );
+    let tampered = profile.replace("(deny network*)", " (deny network*)");
+    assert!(
+        validate_sbpl_profile(&tampered, lease.path()).is_err(),
+        "extra-whitespace rule must be rejected"
+    );
+    let tampered = format!("))\n{profile}");
+    assert!(
+        validate_sbpl_profile(&tampered, lease.path()).is_err(),
+        "unbalanced ')' prefix must be rejected"
     );
 
     // 3. Widening writes beyond the lease root must fail closed.
@@ -528,11 +585,16 @@ fn scratch_teardown_leaves_zero_residue_on_release_and_drop() {
 /// `None` when no C compiler is available. The probe attempts network
 /// connections and writes outside the lease so the test can assert Seatbelt
 /// blocks them.
+///
+/// Returns the compiled probe executable together with the [`HostScratchLease`]
+/// that owns it. The lease must be kept alive (and is dropped deterministically
+/// by the test) for as long as the probe binary is executed — never leaked via
+/// `std::mem::forget`.
 #[cfg(target_os = "macos")]
-fn compile_probe() -> Option<std::path::PathBuf> {
-    let dir = expect_ok(HostScratchLease::acquire(64 * 1024), "probe lease");
-    let src = dir.path().join("probe.c");
-    let exe = dir.path().join("probe");
+fn compile_probe() -> Option<(std::path::PathBuf, HostScratchLease)> {
+    let lease = expect_ok(HostScratchLease::acquire(64 * 1024), "probe lease");
+    let src = lease.path().join("probe.c");
+    let exe = lease.path().join("probe");
     let source = r#"
 #include <stdio.h>
 #include <stdlib.h>
@@ -570,7 +632,13 @@ int main(int argc, char **argv) {
     }
     if (strcmp(mode, "write") == 0) {
         FILE *f = fopen("/Users/veil-probe-outside-lease.txt", "w");
-        if (f == NULL) { return 0; } /* blocked => success */
+        if (f == NULL) {
+            /* Only a genuine permission denial (Seatbelt) counts as blocked.
+             * ENOENT/ENOTDIR (path simply unavailable) must not masquerade
+             * as a denial — mirror the 'read' mode semantics. */
+            if (errno == EPERM || errno == EACCES) { return 0; } /* blocked => success */
+            return 1; /* opened/other => failure */
+        }
         fprintf(f, "leak");
         fclose(f);
         remove("/Users/veil-probe-outside-lease.txt");
@@ -618,11 +686,10 @@ int main(int argc, char **argv) {
     if !status.success() {
         return None;
     }
-    // Keep the lease alive for the duration of the process by leaking its
-    // path: the probe binary lives inside the lease, so the lease must not
-    // be released while the probe runs.
-    std::mem::forget(dir);
-    Some(exe)
+    // The lease is returned to the caller so the probe binary inside it stays
+    // alive for exactly as long as the test needs it, then is dropped
+    // deterministically (zero residue) — no `std::mem::forget` leak.
+    Some((exe, lease))
 }
 
 /// Outcome of running a compiled probe under the generated SBPL profile.
@@ -707,7 +774,7 @@ fn require_probe(outcome: ProbeOutcome, expectation: &'static str) {
 #[cfg(target_os = "macos")]
 #[test]
 fn seatbelt_blocks_outbound_ipv4_and_ipv6_sockets() {
-    let Some(exe) = compile_probe() else {
+    let Some((_exe, _probe_lease)) = compile_probe() else {
         // No C compiler on this runner: the confinement probes cannot run,
         // but the cross-platform profile tests above still cover the SBPL
         // surface. Fail closed only if sandbox-exec itself is present, since
@@ -728,7 +795,7 @@ fn seatbelt_blocks_outbound_ipv4_and_ipv6_sockets() {
 #[cfg(target_os = "macos")]
 #[test]
 fn seatbelt_blocks_user_home_access_and_outside_lease_writes() {
-    let Some(exe) = compile_probe() else {
+    let Some((exe, _probe_lease)) = compile_probe() else {
         return;
     };
     let lease = expect_ok(HostScratchLease::acquire(64 * 1024), "lease");
@@ -749,7 +816,7 @@ fn seatbelt_allows_writes_inside_the_lease_root() {
     // the generated profile must emit the narrow lease-root write allow AFTER
     // the blanket `(deny file-write*)`. If the ordering regresses, every write
     // — including inside the lease root — is denied and this test fails.
-    let Some(exe) = compile_probe() else {
+    let Some((_exe, _probe_lease)) = compile_probe() else {
         return;
     };
     let lease = expect_ok(HostScratchLease::acquire(64 * 1024), "lease");

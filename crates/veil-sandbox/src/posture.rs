@@ -201,17 +201,16 @@ impl SandboxExecutor for SharedExecutor {
 }
 
 /// Placeholder executor used when a `PlatformAdaptive` policy requests the
-/// native backend but no native backend exists yet (sibling stories). Its
+/// native backend but the host reports no native backend available (or the
+/// platform has no native backend implemented yet, e.g. Linux today). Its
 /// `spawn` always fails, which the posture manager treats as the
 /// pre-submission startup failure that licenses the pipe fallback.
-/// Only compiled on platforms without a native backend yet (Linux today):
 /// macOS and Windows builds route the native backend through the real
-/// Seatbelt / AppContainer executors instead.
-#[cfg(any(not(target_os = "macos"), not(target_os = "windows")))]
+/// Seatbelt / AppContainer executors instead; this placeholder is only
+/// consulted when `native_available` is false.
 #[derive(Debug, Clone, Copy)]
 struct NoNativeBackend;
 
-#[cfg(any(not(target_os = "macos"), not(target_os = "windows")))]
 impl SandboxExecutor for NoNativeBackend {
     fn spawn(&self, _policy: &SandboxPolicy) -> Result<Box<dyn SandboxWorker>> {
         Err(SandboxError::NativeBackendUnavailable)
