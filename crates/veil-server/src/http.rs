@@ -17,8 +17,11 @@
 //! - Bearer authentication runs in an Axum middleware layer BEFORE any
 //!   `Path`/body extractor, and `PathRejection` is mapped to a JSON
 //!   `400 {"error":"INVALID_INPUT"}` body — never Axum's plaintext rejection.
-//! - Ed25519 statements are verified EXCLUSIVELY against the
-//!   server-configured [`crate::config::ServerConfig::authority_signer_pk`].
+//! - Ed25519 statements are verified per-role against keys resolved from the
+//!   [`DynIdentityStore`] and the verified `WorkspaceAuthorityStatement`
+//!   (owner `RSK_u` for authority statements, unique Active Owner|Admin
+//!   rotator `DPK_d` for WKEK commitments, write-capable writer `DPK_d` for
+//!   blob freshness commitments) — no process-global signer key exists.
 
 use std::sync::Arc;
 
@@ -442,7 +445,7 @@ impl<T: KeyVaultStore + 'static> DynKeyVaultStore for T {
 /// Shared application state: the object-safe store plus validated config.
 ///
 /// `Debug` is implemented manually and renders `[REDACTED]` for the bearer
-/// token and signer key so a `{state:?}` in logs can never leak secrets.
+/// token so a `{state:?}` in logs can never leak secrets.
 #[derive(Clone)]
 pub struct AppState {
     store: Arc<dyn DynKeyVaultStore>,
@@ -453,7 +456,6 @@ pub struct AppState {
     /// SHA-256 digest of the expected bearer token (fixed width — token
     /// comparison never leaks length or plaintext).
     token_digest: Arc<zeroize::Zeroizing<[u8; 32]>>,
-    authority_signer_pk: Arc<zeroize::Zeroizing<[u8; 32]>>,
     /// Auth session store (story #76).
     session_store: Arc<dyn DynSessionStore>,
     /// TOTP MFA store (story #76).
@@ -471,7 +473,6 @@ impl std::fmt::Debug for AppState {
         // Redacted Debug: secret values are NEVER rendered.
         f.debug_struct("AppState")
             .field("token_digest", &"[REDACTED]")
-            .field("authority_signer_pk", &"[REDACTED]")
             .finish()
     }
 }
@@ -487,15 +488,17 @@ fn sha256_digest(value: &str) -> zeroize::Zeroizing<[u8; 32]> {
 
 impl AppState {
     /// Construct the shared state from a store and config, re-validating the
-    /// config invariants fail-closed: an empty/whitespace bearer token or an
-    /// invalid/weak authority signer key is rejected even when the
-    /// [`ServerConfig`] was constructed programmatically.
+    /// config invariants fail-closed: an empty/whitespace bearer token is
+    /// rejected even when the [`ServerConfig`] was constructed programmatically.
+    ///
+    /// Per-role statement verification keys are resolved from the
+    /// [`DynIdentityStore`] and the verified `WorkspaceAuthorityStatement`
+    /// inside the HTTP handlers — no process-global signer key exists.
     ///
     /// # Errors
     ///
     /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
-    /// empty/whitespace-only or the signer key is not a valid, non-weak
-    /// Ed25519 verifying key.
+    /// empty/whitespace-only.
     pub fn new(
         store: Arc<dyn DynKeyVaultStore>,
         config: &ServerConfig,
@@ -525,8 +528,7 @@ impl AppState {
     /// # Errors
     ///
     /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
-    /// empty/whitespace-only or the signer key is not a valid, non-weak
-    /// Ed25519 verifying key.
+    /// empty/whitespace-only.
     #[cfg(test)]
     pub fn with_identity_store(
         store: Arc<dyn DynKeyVaultStore>,
@@ -552,8 +554,7 @@ impl AppState {
     /// # Errors
     ///
     /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
-    /// empty/whitespace-only or the signer key is not a valid, non-weak
-    /// Ed25519 verifying key.
+    /// empty/whitespace-only.
     #[allow(clippy::too_many_arguments)]
     pub fn with_auth_stores(
         store: Arc<dyn DynKeyVaultStore>,
@@ -565,10 +566,8 @@ impl AppState {
         config: &ServerConfig,
     ) -> Result<Self, ServerError> {
         // Re-validate at the state seam so programmatic ServerConfig
-        // construction cannot enable empty-token auth or a weak signer key.
+        // construction cannot enable empty-token auth.
         let bearer_token = crate::config::validate_secret(&config.bearer_token)?;
-        let authority_signer_pk =
-            crate::config::validate_signer_pk(&hex::encode(&config.authority_signer_pk))?;
         let token_digest = sha256_digest(&bearer_token);
         let auth_config = AuthConfig::default();
         let argon2_hasher = Arc::new(
@@ -582,7 +581,6 @@ impl AppState {
             identity_store,
             account_identity_store,
             token_digest: Arc::new(token_digest),
-            authority_signer_pk: Arc::new(authority_signer_pk),
             session_store,
             totp_store,
             dpop_nonce_store,
@@ -642,10 +640,6 @@ impl AppState {
     fn token_digest(&self) -> &[u8; 32] {
         &self.token_digest
     }
-
-    fn authority_signer_pk(&self) -> &[u8; 32] {
-        &self.authority_signer_pk
-    }
 }
 
 /// Build the dev-only in-memory [`AppState`] from a validated config.
@@ -659,8 +653,7 @@ impl AppState {
 /// # Errors
 ///
 /// Returns [`ErrorCode::InvalidInput`] when the bearer token is
-/// empty/whitespace-only or the signer key is not a valid, non-weak
-/// Ed25519 verifying key (fail-closed re-validation in
+/// empty/whitespace-only (fail-closed re-validation in
 /// [`AppState::with_auth_stores`]).
 pub fn build_in_memory_state(config: &ServerConfig) -> Result<AppState, ServerError> {
     let (account_identity_store, session_store) = crate::in_memory_identity_session_pair();
@@ -849,7 +842,8 @@ fn decode_hex_body(raw: &[u8]) -> Result<Vec<u8>, ServerError> {
 }
 
 /// `POST /v1/workspaces/{id}/authority` — persist a strictly verified
-/// `WorkspaceAuthorityStatement` against the server-configured signer key.
+/// `WorkspaceAuthorityStatement` against the workspace Owner's pinned
+/// identity root key (`RSK_u`) resolved from the identity store.
 async fn post_authority(
     State(state): State<AppState>,
     path: std::result::Result<axum::extract::Path<String>, PathRejection>,
@@ -859,8 +853,15 @@ async fn post_authority(
     let workspace_id = workspace_id(&path.0)?;
     let raw = read_bounded_body(body).await?;
     let statement_bytes = decode_hex_body(&raw)?;
-    // Verify EXCLUSIVELY against the server-configured authority signer pk
-    // inside `put_authority_statement` (before any lock is acquired).
+    // Resolve + strictly verify the signer against the pinned Owner root key
+    // BEFORE any store mutation (strictly before any lock is acquired).
+    let signer_pk = crate::store::resolve_authority_signer_pk(
+        &*state.store(),
+        &*state.identity_store(),
+        workspace_id.clone(),
+        &statement_bytes,
+    )
+    .await?;
     let record = state
         .store()
         .put_authority_statement(
@@ -868,7 +869,7 @@ async fn post_authority(
                 workspace_id,
                 raw_bytes: statement_bytes,
             },
-            state.authority_signer_pk(),
+            &signer_pk,
         )
         .await?;
     Ok(Json(AuthorityStatementResponse {
@@ -878,7 +879,8 @@ async fn post_authority(
 }
 
 /// `POST /v1/workspaces/{id}/wkek-commitment` — persist a strictly verified
-/// `WkekEpochCommitment` bound to the current epoch.
+/// `WkekEpochCommitment` bound to the current epoch, verified against the
+/// UNIQUE Active rotator device key (`DPK_d`) of an Owner|Admin member.
 async fn post_wkek_commitment(
     State(state): State<AppState>,
     path: std::result::Result<axum::extract::Path<String>, PathRejection>,
@@ -888,8 +890,14 @@ async fn post_wkek_commitment(
     let workspace_id = workspace_id(&path.0)?;
     let raw = read_bounded_body(body).await?;
     let commitment_bytes = decode_hex_body(&raw)?;
-    // Verify EXCLUSIVELY against the server-configured authority signer pk
-    // inside `put_wkek_epoch_commitment` (before any lock is acquired).
+    // Resolve + strictly verify the signer BEFORE any store mutation.
+    let signer_pk = crate::store::resolve_rotator_signer_pk(
+        &*state.store(),
+        &*state.identity_store(),
+        workspace_id.clone(),
+        &commitment_bytes,
+    )
+    .await?;
     let record = state
         .store()
         .put_wkek_epoch_commitment(
@@ -897,7 +905,7 @@ async fn post_wkek_commitment(
                 workspace_id,
                 raw_bytes: commitment_bytes,
             },
-            state.authority_signer_pk(),
+            &signer_pk,
         )
         .await?;
     Ok(Json(WkekEpochCommitmentResponse {
@@ -982,6 +990,14 @@ async fn post_rotate_wkek(
         serde_json::from_slice(&raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
     let commitment_raw_bytes = decode_hex_body(request.commitment_hex.as_bytes())?;
     let envelopes = parse_rotate_envelopes(&workspace_id, &request.envelopes)?;
+    // Resolve + strictly verify the rotator signer BEFORE any store mutation.
+    let signer_pk = crate::store::resolve_rotator_signer_pk(
+        &*state.store(),
+        &*state.identity_store(),
+        workspace_id.clone(),
+        &commitment_raw_bytes,
+    )
+    .await?;
     // Epoch binding, strict Ed25519 commitment verification, atomic epoch
     // retirement + activation, commitment persistence, and envelope inserts
     // all happen inside the store's single critical section.
@@ -990,7 +1006,7 @@ async fn post_rotate_wkek(
         .rotate_wkek_epoch(&WkekEpochRotation::new(
             workspace_id,
             commitment_raw_bytes,
-            *state.authority_signer_pk(),
+            signer_pk,
             envelopes,
         ))
         .await?;
@@ -1125,6 +1141,15 @@ async fn post_commitment(
     let request: CommitmentRequest =
         serde_json::from_slice(&raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
     let statement_raw_bytes = decode_hex_body(request.statement_hex.as_bytes())?;
+    // Resolve + strictly verify the writer signer BEFORE any store mutation.
+    let signer_pk = crate::store::resolve_writer_signer_pk(
+        &*state.store(),
+        &*state.identity_store(),
+        workspace_id.clone(),
+        resource_id.clone(),
+        &statement_raw_bytes,
+    )
+    .await?;
     let commitment = state
         .store()
         .commit_blob_freshness(&BlobFreshnessCommitmentInput {
@@ -1132,7 +1157,7 @@ async fn post_commitment(
             resource_id: resource_id.clone(),
             expected_revision: request.expected_revision,
             statement_raw_bytes,
-            expected_signer_pk: *state.authority_signer_pk(),
+            expected_signer_pk: signer_pk,
         })
         .await?;
     Ok(Json(CommitmentResponse {
@@ -1174,6 +1199,14 @@ async fn post_keys_rotate(
         serde_json::from_slice(&raw).map_err(|_| ServerError::new(ErrorCode::InvalidInput))?;
     let commitment_raw_bytes = decode_hex_body(request.commitment_hex.as_bytes())?;
     let envelopes = parse_rotate_envelopes(&request.workspace_id, &request.envelopes)?;
+    // Resolve + strictly verify the rotator signer BEFORE any store mutation.
+    let signer_pk = crate::store::resolve_rotator_signer_pk(
+        &*state.store(),
+        &*state.identity_store(),
+        request.workspace_id.clone(),
+        &commitment_raw_bytes,
+    )
+    .await?;
     // Fail closed on absent/stale epochs INSIDE the store's single atomic
     // critical section via `RotationPolicy::RequireActive` — never by a
     // handler-side pre-check that races with mark_wkek_epoch_stale across
@@ -1186,7 +1219,7 @@ async fn post_keys_rotate(
             &WkekEpochRotation::new(
                 request.workspace_id,
                 commitment_raw_bytes,
-                *state.authority_signer_pk(),
+                signer_pk,
                 envelopes,
             )
             .with_policy(crate::types::RotationPolicy::RequireActive),
@@ -2583,7 +2616,6 @@ mod tests {
         let mut config = crate::ServerConfig {
             database_url: None,
             bearer_token: Zeroizing::new(String::new()),
-            authority_signer_pk: Zeroizing::new([0x11u8; 32]),
             allow_in_memory: true,
             bind_addr: "127.0.0.1:0".to_owned(),
         };
@@ -2593,29 +2625,11 @@ mod tests {
     }
 
     #[test]
-    fn app_state_rejects_invalid_signer_pk() {
-        let store = Arc::new(crate::InMemoryKeyVaultStore::new());
-        // Identity/small-order torsion point must be rejected even when the
-        // config is constructed programmatically.
-        let mut weak = [0u8; 32];
-        weak[0] = 0x01;
-        let config = crate::ServerConfig {
-            database_url: None,
-            bearer_token: Zeroizing::new("token".to_owned()),
-            authority_signer_pk: Zeroizing::new(weak),
-            allow_in_memory: true,
-            bind_addr: "127.0.0.1:0".to_owned(),
-        };
-        check_state_rejected(store, &config);
-    }
-
-    #[test]
     fn app_state_debug_is_redacted() -> Result<(), crate::error::ServerError> {
         let store = Arc::new(crate::InMemoryKeyVaultStore::new());
         let config = crate::ServerConfig {
             database_url: Some(Zeroizing::new("postgres://secret-db".to_owned())),
             bearer_token: Zeroizing::new("super-secret-token".to_owned()),
-            authority_signer_pk: Zeroizing::new([0x11u8; 32]),
             allow_in_memory: true,
             bind_addr: "127.0.0.1:0".to_owned(),
         };
