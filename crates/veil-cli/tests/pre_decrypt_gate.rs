@@ -33,6 +33,7 @@ use veil_crypto::workspace_manifest::{
     decode_manifest_bounded, seal_manifest, FileEntry, FolderEntry, FolderId, ManifestContext,
     VirtualPath, WorkspaceManifest,
 };
+use veil_server::store::DEFAULT_COMMITMENT_PAGE_LIMIT;
 use veil_server::{
     AuthorityStatementRecord, BlobFreshnessCommitmentInput, InMemoryKeyVaultStore, KeyVaultStore,
     OpaqueResource, PostgresKeyVaultStore, WkekEpochCommitmentRecord,
@@ -2499,7 +2500,12 @@ async fn run_dual_backend_gate_scenario<S: KeyVaultStore>(store: &S, tag: &str) 
         .await
         .map_err(|e| fail(format!("get epochs: {e}")))?;
     let fresh_recs = store
-        .get_blob_freshness_commitments(fx.workspace_id.clone(), fx.resource_id.clone())
+        .get_blob_freshness_commitments(
+            fx.workspace_id.clone(),
+            fx.resource_id.clone(),
+            DEFAULT_COMMITMENT_PAGE_LIMIT,
+            None,
+        )
         .await
         .map_err(|e| fail(format!("get freshness: {e}")))?;
     check(fresh_recs.len() == 2, "expected 2 freshness commitments")?;

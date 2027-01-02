@@ -786,6 +786,122 @@ fn openapi_document_declares_bearer_security_scheme_and_error_codes() -> TestRes
     Ok(())
 }
 
+/// Issue #90 — the OpenAPI document must document the expanded
+/// `CommitmentResponse` schema (all 9 required fields with exact types) and
+/// the `limit`/`after_revision` bounded-pagination query parameters on
+/// GET /v1/workspaces/{id}/resources/{res}/commitment, matching the live
+/// handler contract in `veil_server::http`.
+#[test]
+fn openapi_commitment_response_schema_and_pagination_parity() -> TestResult {
+    let doc = openapi_document()?;
+    let schema = &doc["components"]["schemas"]["CommitmentResponse"];
+    let required = schema["required"]
+        .as_array()
+        .ok_or_else(|| fail("CommitmentResponse missing required array"))?;
+    let expected_required = [
+        "workspace_id",
+        "resource_id",
+        "revision",
+        "raw_bytes_hex",
+        "opaque_blob_id",
+        "blob_sha256_hex",
+        "prev_blob_sha256_hex",
+        "key_version",
+        "authority_seq",
+    ];
+    check(
+        required.len() == expected_required.len(),
+        format!("CommitmentResponse must require exactly {expected_required:?}, got {required:?}"),
+    )?;
+    for field in expected_required {
+        check(
+            required.iter().any(|v| v == field),
+            format!("CommitmentResponse must require {field}"),
+        )?;
+    }
+    // Exact types: string-typed hex/id fields vs integer-typed counters.
+    for field in [
+        "workspace_id",
+        "resource_id",
+        "raw_bytes_hex",
+        "opaque_blob_id",
+    ] {
+        check(
+            schema["properties"][field]["type"] == "string",
+            format!("CommitmentResponse.{field} must be a string"),
+        )?;
+    }
+    for field in ["blob_sha256_hex", "prev_blob_sha256_hex"] {
+        let prop = &schema["properties"][field];
+        check(
+            prop["type"] == "string" && prop["pattern"] == "^[0-9a-f]{64}$",
+            format!("CommitmentResponse.{field} must be 64-char lowercase hex"),
+        )?;
+    }
+    for field in ["revision", "key_version", "authority_seq"] {
+        check(
+            schema["properties"][field]["type"] == "integer",
+            format!("CommitmentResponse.{field} must be an integer"),
+        )?;
+    }
+
+    // GET commitment documents `limit` and `after_revision` query parameters
+    // with the exact documented bounds.
+    let params = doc["paths"]["/v1/workspaces/{id}/resources/{res}/commitment"]["get"]
+        ["parameters"]
+        .as_array()
+        .ok_or_else(|| fail("GET commitment missing parameters array"))?;
+    let mut limit_param: Option<&Value> = None;
+    let mut after_param: Option<&Value> = None;
+    for param in params {
+        match param["name"].as_str() {
+            Some("limit") => {
+                check(
+                    limit_param.is_none(),
+                    "duplicate limit query parameter documented",
+                )?;
+                limit_param = Some(param);
+            }
+            Some("after_revision") => {
+                check(
+                    after_param.is_none(),
+                    "duplicate after_revision query parameter documented",
+                )?;
+                after_param = Some(param);
+            }
+            _ => {}
+        }
+    }
+    let limit_param = limit_param.ok_or_else(|| fail("GET commitment missing limit parameter"))?;
+    let after_param =
+        after_param.ok_or_else(|| fail("GET commitment missing after_revision parameter"))?;
+    for param in [limit_param, after_param] {
+        check(
+            param["in"] == "query",
+            "pagination parameters must be query parameters",
+        )?;
+        check(
+            param["required"] == false,
+            "pagination parameters must be optional",
+        )?;
+        check(
+            param["schema"]["type"] == "integer",
+            "pagination parameters must be integers",
+        )?;
+    }
+    check(
+        limit_param["schema"]["minimum"] == 1
+            && limit_param["schema"]["maximum"] == veil_server::store::MAX_COMMITMENT_PAGE_LIMIT
+            && limit_param["schema"]["default"] == veil_server::store::DEFAULT_COMMITMENT_PAGE_LIMIT,
+        "limit must document minimum 1, maximum MAX_COMMITMENT_PAGE_LIMIT, default DEFAULT_COMMITMENT_PAGE_LIMIT",
+    )?;
+    check(
+        after_param["schema"]["minimum"] == 1,
+        "after_revision must document minimum 1",
+    )?;
+    Ok(())
+}
+
 /// The EXACT documented HTTP response status set for every mounted
 /// `(method, path)` route, derived from the handler contracts in
 /// `veil_server::http` (not from substring heuristics). An empty slice means
@@ -1857,6 +1973,138 @@ async fn http_blob_commitment_cas_and_staleness() -> TestResult {
             )?;
             let (status, body) = send(app(Arc::clone(&store))?, req).await?;
             assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+
+            // -----------------------------------------------------------------
+            // Issue #90 — GET /commitment bounded pagination and the expanded
+            // CommitmentResponse schema.
+            // -----------------------------------------------------------------
+            // Default page: all 3 revisions, ascending, with the full 9-field
+            // schema and 64-char lowercase hex chain ratchet.
+            let req = authed_req("GET", &uri, Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for default commitment page, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            let list = json
+                .as_array()
+                .ok_or_else(|| fail("commitment list array"))?;
+            check(list.len() == 3, "default page must return the full chain")?;
+            for (idx, expected_rev) in [1u64, 2, 3].into_iter().enumerate() {
+                let item = &list[idx];
+                check(
+                    item["revision"] == expected_rev,
+                    format!("GET page must be ascending by revision at index {idx}"),
+                )?;
+                for field in [
+                    "workspace_id",
+                    "resource_id",
+                    "revision",
+                    "raw_bytes_hex",
+                    "opaque_blob_id",
+                    "blob_sha256_hex",
+                    "prev_blob_sha256_hex",
+                    "key_version",
+                    "authority_seq",
+                ] {
+                    check(
+                        item[field].is_string() || item[field].is_u64(),
+                        format!("CommitmentResponse item must carry {field}"),
+                    )?;
+                }
+                for field in ["blob_sha256_hex", "prev_blob_sha256_hex"] {
+                    let hex = item[field]
+                        .as_str()
+                        .ok_or_else(|| fail(format!("missing {field}")))?;
+                    check(
+                        hex.len() == 64
+                            && hex
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                        format!("{field} must be 64-char lowercase hex"),
+                    )?;
+                }
+            }
+            // Chain ratchet: rev N+1 prev == rev N blob digest.
+            check(
+                list[1]["prev_blob_sha256_hex"] == list[0]["blob_sha256_hex"],
+                "rev 2 prev digest must equal rev 1 blob digest",
+            )?;
+            check(
+                list[2]["prev_blob_sha256_hex"] == list[1]["blob_sha256_hex"],
+                "rev 3 prev digest must equal rev 2 blob digest",
+            )?;
+
+            // First page truncated to exactly one row.
+            let req = authed_req("GET", &format!("{uri}?limit=1"), Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for limit=1 page, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            let page = json.as_array().ok_or_else(|| fail("page array"))?;
+            check(
+                page.len() == 1 && page[0]["revision"] == 1,
+                "limit=1 must return revision 1 only",
+            )?;
+
+            // Cursor continuation: after_revision=1 returns revisions 2 and 3.
+            let req = authed_req("GET", &format!("{uri}?after_revision=1"), Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for after_revision=1 page, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            let page = json.as_array().ok_or_else(|| fail("page array"))?;
+            check(
+                page.len() == 2,
+                "after_revision=1 must return revisions 2 and 3",
+            )?;
+            check(
+                page[0]["revision"] == 2 && page[1]["revision"] == 3,
+                "cursor continuation ordering",
+            )?;
+
+            // Cursor past the last revision -> empty page.
+            let req = authed_req("GET", &format!("{uri}?after_revision=3"), Body::empty())?;
+            let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+            check(
+                status == StatusCode::OK,
+                format!("expected 200 for past-the-end page, got {status}"),
+            )?;
+            let json: Value = serde_json::from_slice(&body).map_err(|_| fail("json body"))?;
+            check(
+                json.as_array().is_some_and(|arr| arr.is_empty()),
+                "cursor past the end must be empty",
+            )?;
+
+            // Negative-case matrix: every malformed pagination query fails closed
+            // with 400 INVALID_INPUT BEFORE any store call.
+            for query in [
+                "limit=0",
+                "limit=-1",
+                "limit=501",
+                "limit=abc",
+                "limit=",
+                "limit=+1",
+                "limit=1&limit=2",
+                "after_revision=0",
+                "after_revision=-1",
+                "after_revision=abc",
+                "after_revision=",
+                "after_revision=9223372036854775808",
+                "after_revision=1&after_revision=2",
+                "unexpected=1",
+                "limit=1&unexpected=1",
+                "limit",
+            ] {
+                let req = authed_req("GET", &format!("{uri}?{query}"), Body::empty())?;
+                let (status, body) = send(app(Arc::clone(&store))?, req).await?;
+                assert_status_and_error(status, &body, StatusCode::BAD_REQUEST, "INVALID_INPUT")?;
+            }
             Ok(())
         })
     })

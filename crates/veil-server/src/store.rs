@@ -31,6 +31,39 @@ use crate::types::{
 };
 use crate::verify::{verify_blob_freshness_commitment, verify_workspace_authority_statement};
 
+/// Default bounded page size for `get_blob_freshness_commitments` listings.
+pub const DEFAULT_COMMITMENT_PAGE_LIMIT: u32 = 100;
+
+/// Hard maximum bounded page size for `get_blob_freshness_commitments`
+/// listings; any larger `limit` is rejected with
+/// [`ErrorCode::InvalidInput`] before any store call.
+pub const MAX_COMMITMENT_PAGE_LIMIT: u32 = 500;
+
+/// Validate the bounded pagination arguments shared by every backend's
+/// `get_blob_freshness_commitments`:
+///
+/// - `limit` must be `>= 1` and `<= [`MAX_COMMITMENT_PAGE_LIMIT`];
+/// - `after_revision` must be `>= 1` when present (revision 0 is never a
+///   persisted revision — the ratchet starts at 1) and must fit the DB `i64`
+///   column domain.
+///
+/// Returns the validated `after_revision` as the `i64` SQL cursor value
+/// (`None` maps to `0`, i.e. "from the beginning of the chain").
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::InvalidInput`] on any violation documented above.
+pub fn validate_commitment_page(limit: u32, after_revision: Option<u64>) -> Result<i64> {
+    if limit == 0 || limit > MAX_COMMITMENT_PAGE_LIMIT {
+        return Err(invalid_input());
+    }
+    match after_revision {
+        None => Ok(0),
+        Some(0) => Err(invalid_input()),
+        Some(value) => i64_bound(value),
+    }
+}
+
 /// Construct the typed stale-WKEK error (never carries raw SQL or secrets).
 #[must_use]
 pub fn wkek_epoch_stale() -> ServerError {
@@ -328,17 +361,24 @@ pub trait KeyVaultStore: Send + Sync {
         input: &BlobFreshnessCommitmentInput,
     ) -> impl std::future::Future<Output = Result<BlobFreshnessCommitment>> + Send;
 
-    /// Fetch every persisted `BlobFreshnessCommitment` for a resource, ordered
-    /// by ascending `revision`.
+    /// Fetch persisted `BlobFreshnessCommitment` rows for a resource in bounded
+    /// pages, ordered by ascending `revision`.
+    ///
+    /// `limit` must be `>= 1` and `<= [`MAX_COMMITMENT_PAGE_LIMIT`]; rows with
+    /// `revision > after_revision` (when present) form the page, truncated to
+    /// at most `limit` rows. `after_revision == None` starts from revision 1.
     ///
     /// # Errors
     ///
     /// Typed [`ServerError`] only; an empty vector is returned when no
-    /// commitment has been committed yet for the resource.
+    /// commitment matches the page window. Invalid pagination arguments are
+    /// rejected with [`ErrorCode::InvalidInput`] before any storage access.
     fn get_blob_freshness_commitments(
         &self,
         workspace_id: WorkspaceId,
         resource_id: ResourceId,
+        limit: u32,
+        after_revision: Option<u64>,
     ) -> impl std::future::Future<Output = Result<Vec<BlobFreshnessCommitment>>> + Send;
 
     /// Create the initial WKEK epoch (`epoch = 1`, `ACTIVE`) for a workspace.
