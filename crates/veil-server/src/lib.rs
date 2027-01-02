@@ -25,11 +25,11 @@ pub use config::ServerConfig;
 pub use error::{ErrorCode, Result, ServerError};
 pub use http::{build_router, mounted_routes, AppState, DynKeyVaultStore};
 
-pub use memory::InMemoryKeyVaultStore;
-pub use postgres::PostgresKeyVaultStore;
-pub use store::KeyVaultStore;
+pub use memory::{InMemoryIdentityStore, InMemoryKeyVaultStore};
+pub use postgres::{PostgresIdentityStore, PostgresKeyVaultStore};
+pub use store::{IdentityStore, KeyVaultStore};
 pub use types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
-    CommitmentRevision, OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord, WkekEpochStatus,
-    WrappedKeyEnvelope,
+    CommitmentRevision, DeviceRosterRecord, IdentityRootKey, OpaqueResource, WkekEpoch,
+    WkekEpochCommitmentRecord, WkekEpochStatus, WrappedKeyEnvelope,
 };
