@@ -456,13 +456,26 @@ import platform
 arch = platform.machine()
 if arch == "x86_64":
     syscalls = [("PTRACE", 101), ("BPF", 321), ("MOUNT", 165), ("KEXEC", 246), ("IO_URING", 425)]
+    socket_nr = 41
 else:
     syscalls = [("PTRACE", 117), ("BPF", 280), ("MOUNT", 40), ("KEXEC", 104), ("IO_URING", 425)]
+    socket_nr = 198
 for name, nr in syscalls:
     ctypes.set_errno(0)
     rc = libc.syscall(nr, 0, 0, 0, 0, 0)
     err = ctypes.get_errno()
     lines.append(f"SECCOMP_{{name}}={{'EPERM' if rc == -1 and err == errno.EPERM else f'rc={{rc}},err={{err}}'}}")
+
+# Raw-syscall probes for high-bit-masked socket families: the kernel truncates
+# the 64-bit domain argument to a 32-bit int, so (1<<32)|AF_INET reaches the
+# kernel as plain AF_INET and must still be denied by the seccomp filter.
+libc.syscall.restype = ctypes.c_long
+for label, fam in [("SECCOMP_INET_HI", socket.AF_INET), ("SECCOMP_INET6_HI", socket.AF_INET6)]:
+    ctypes.set_errno(0)
+    masked = (1 << 32) | fam
+    rc = libc.syscall(socket_nr, masked, socket.SOCK_STREAM, 0)
+    err = ctypes.get_errno()
+    lines.append(f"{{label}}={{'EPERM' if rc == -1 and err == errno.EPERM else f'rc={{rc}},err={{err}}'}}")
 
 report = ("\n".join(lines) + "\n").encode("utf-8")
 frame = b"VMEM\x01\x00" + struct.pack(">I", len(report)) + token + report
@@ -509,6 +522,8 @@ sys.stdout.buffer.flush()
                 "SECCOMP_MOUNT=EPERM",
                 "SECCOMP_KEXEC=EPERM",
                 "SECCOMP_IO_URING=EPERM",
+                "SECCOMP_INET_HI=EPERM",
+                "SECCOMP_INET6_HI=EPERM",
             ] {
                 assert!(
                     report.lines().any(|line| line == expected),
