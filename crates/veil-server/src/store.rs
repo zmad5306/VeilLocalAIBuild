@@ -1469,6 +1469,20 @@ pub trait SessionStore: Send + Sync {
     ) -> impl std::future::Future<Output = Result<u64>> + Send;
 }
 
+/// The stored L2 device-roster row: the raw canonical signed wire bytes plus
+/// the decoded `roster_seq` ratchet value, mirroring PostgreSQL's
+/// `device_rosters (account_id, roster_seq, roster_bytes)` row. Keeping the
+/// raw bytes allows read-time Ed25519 re-verification against the account's
+/// pinned root key on both backends.
+#[derive(Clone)]
+pub struct StoredDeviceRoster {
+    /// The signed roster sequence number (monotonic ratchet value).
+    pub roster_seq: u64,
+    /// The raw canonical signed wire bytes (never re-parsed from a decoded
+    /// statement — the exact bytes that passed strict verification are stored).
+    pub raw_bytes: Vec<u8>,
+}
+
 /// Shared identity/session state backing BOTH [`InMemoryIdentityStore`] and
 /// [`InMemorySessionStore`].
 ///
@@ -1485,8 +1499,10 @@ pub struct IdentitySessionState {
     pub(crate) accounts: BTreeMap<AccountHandle, IdentityAccount>,
     /// L2: device public keys keyed by (account, device).
     pub(crate) device_keys: BTreeMap<(AccountId, DeviceId), DevicePublicKeyRecord>,
-    /// L2: latest verified roster per account.
-    pub(crate) rosters: BTreeMap<AccountId, DeviceRosterStatement>,
+    /// L2: latest verified roster per account (raw canonical wire bytes,
+    /// re-verified at read time against the account's pinned root key —
+    /// identical to PostgreSQL's `device_rosters.roster_bytes` column).
+    pub(crate) rosters: BTreeMap<AccountId, StoredDeviceRoster>,
     /// L3: sessions keyed by token hash digest (ordered by the digest bytes).
     pub(crate) sessions: BTreeMap<SessionTokenKey, SessionRecord>,
     /// Monotonic L1 identifier allocator.
@@ -1509,6 +1525,33 @@ impl IdentitySessionState {
     pub fn new_pair() -> (SharedIdentitySessionState, SharedIdentitySessionState) {
         let state = Arc::new(RwLock::new(Self::new()));
         (Arc::clone(&state), Arc::clone(&state))
+    }
+
+    /// Fault-injection helper for conformance tests: remove the account's
+    /// pinned root public key so `get_device_roster` fails closed with
+    /// [`ErrorCode::VerificationFailed`] (mirroring the PostgreSQL
+    /// missing-pinned-key path). Not part of the stable store contract.
+    #[doc(hidden)]
+    pub fn clear_account_root_public_key(&mut self, account_id: AccountId) {
+        if let Some(account) = self
+            .accounts
+            .values_mut()
+            .find(|account| account.account_id == account_id)
+        {
+            account.root_public_key = None;
+        }
+    }
+
+    /// Fault-injection helper for conformance tests: replace the stored raw
+    /// canonical roster wire bytes so read-time verification fails closed with
+    /// [`ErrorCode::VerificationFailed`] (mirroring tampered
+    /// `device_rosters.roster_bytes` on PostgreSQL). Not part of the stable
+    /// store contract.
+    #[doc(hidden)]
+    pub fn replace_roster_bytes(&mut self, account_id: AccountId, raw_bytes: Vec<u8>) {
+        if let Some(stored) = self.rosters.get_mut(&account_id) {
+            stored.raw_bytes = raw_bytes;
+        }
     }
 }
 

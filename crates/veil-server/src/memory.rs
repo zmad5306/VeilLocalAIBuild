@@ -882,20 +882,49 @@ impl AccountIdentityStore for InMemoryAccountIdentityStore {
         } else {
             return Err(unauthorized());
         }
-        // `BTreeMap::insert` returns `None` when the key was NEW; the monotonic
-        // ratchet above guarantees the sequence advanced, so the write always
-        // succeeds here.
-        state.rosters.insert(account_id, statement.clone());
+        // Store the RAW canonical wire bytes (not the decoded statement) so the
+        // read path re-verifies the exact bytes against the pinned root key —
+        // identical to PostgreSQL's `device_rosters.roster_bytes` column.
+        state.rosters.insert(
+            account_id,
+            crate::store::StoredDeviceRoster {
+                roster_seq: statement.roster_seq,
+                raw_bytes: submission.raw_bytes.clone(),
+            },
+        );
         Ok(statement)
     }
 
     async fn get_device_roster(&self, account_id: AccountId) -> Result<DeviceRosterStatement> {
-        let state = read_identity_state(&self.state)?;
-        state
-            .rosters
-            .get(&account_id)
-            .cloned()
-            .ok_or_else(crate::store::not_found)
+        // Resolve the owning account's normalized handle and pinned root public
+        // key under the read guard first (UNAUTHORIZED when the account does not
+        // exist — no existence oracle), then release the guard BEFORE any
+        // cryptographic verification (identical to the PostgreSQL path).
+        let (handle, pinned_pk, raw_bytes) = {
+            let state = read_identity_state(&self.state)?;
+            let account = state
+                .accounts
+                .values()
+                .find(|account| account.account_id == account_id)
+                .ok_or_else(unauthorized)?;
+            let handle = account.handle.clone();
+            let pinned_pk = account.root_public_key.clone();
+            let raw_bytes = state
+                .rosters
+                .get(&account_id)
+                .map(|stored| stored.raw_bytes.clone())
+                .ok_or_else(crate::store::not_found)?;
+            (handle, pinned_pk, raw_bytes)
+        };
+        // Fail closed when the account has no pinned root public key.
+        let root_pk = pinned_pk.ok_or_else(crate::store::verification_failed)?;
+        // Read-time strict Ed25519 re-verification of the stored raw canonical
+        // bytes against the pinned signer key, then the normalized-handle
+        // binding check — byte-for-byte parity with the PostgreSQL backend.
+        let statement =
+            crate::verify::verify_device_roster_statement(&raw_bytes, root_pk.as_bytes())?;
+        validate_roster_binding(&statement, &handle)?;
+        Ok(statement)
     }
 
     async fn put_device_public_key(
@@ -1364,12 +1393,15 @@ impl TotpStore for InMemoryTotpStore {
         self.account_exists(account_id)?;
         let now = now_epoch_seconds();
         let mut step_up_tokens = self.lock_step_up_tokens()?;
-        // Expired tokens never occupy an active slot: prune first so expiry
-        // always frees per-user capacity. Unexpired consumed tokens remain
-        // retained so duplicate token hashes still fail with Conflict (parity
-        // with PostgreSQL's `DELETE ... WHERE expires_at <= now` and UNIQUE
-        // `token_hash` constraint).
-        step_up_tokens.retain(|_, record| record.expires_at > now);
+        // Expired tokens never occupy an active slot: prune ONLY the calling
+        // account's expired rows first so expiry always frees per-user capacity
+        // (parity with PostgreSQL's `DELETE FROM totp_step_up_tokens WHERE
+        // account_id = $1 AND expires_at <= now`). Other accounts' expired rows
+        // are left untouched — global cleanup stays exclusively in
+        // `prune_expired_step_up_tokens`. Unexpired consumed tokens remain
+        // retained so duplicate token hashes still fail with Conflict.
+        step_up_tokens
+            .retain(|_, record| record.account_id != account_id || record.expires_at > now);
         // Bounded per-user active token count.
         let active = step_up_tokens
             .values()
