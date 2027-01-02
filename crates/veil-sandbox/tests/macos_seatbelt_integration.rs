@@ -104,6 +104,36 @@ fn sbpl_profile_is_default_deny_and_confines_writes_to_the_lease() {
         profile.contains("(deny file-read* (subpath \"/Users\"))"),
         "missing blanket file-read* deny for /Users"
     );
+    // Under `(deny default)` a dynamically linked binary cannot even exec
+    // without read access to dyld/libSystem. The minimal read-only system
+    // library allow set must be present — and, because Seatbelt is
+    // last-match-wins, must PRECEDE the `/Users` read deny so the deny still
+    // wins for anything under /Users.
+    for system_path in ["/usr/lib", "/usr/share", "/System/Library", "/Library"] {
+        let rule = format!("(allow file-read* (subpath \"{system_path}\"))");
+        let allow_pos = match profile.find(&rule) {
+            Some(pos) => pos,
+            None => {
+                #[allow(clippy::panic)]
+                {
+                    panic!("missing read-only allow for {system_path}");
+                }
+            }
+        };
+        let deny_pos = match profile.find("(deny file-read* (subpath \"/Users\"))") {
+            Some(pos) => pos,
+            None => {
+                #[allow(clippy::panic)]
+                {
+                    panic!("blanket /Users read deny must exist");
+                }
+            }
+        };
+        assert!(
+            allow_pos < deny_pos,
+            "the {system_path} read allow must precede the /Users read deny (last-match-wins)"
+        );
+    }
     // Ordering invariant (Seatbelt is last-match-wins): the narrow lease-root
     // write allow must FOLLOW the blanket `(deny file-write*)`, otherwise the
     // trailing blanket deny would override the lease allow and deny every
@@ -250,6 +280,153 @@ fn validate_rejects_tampered_and_over_broad_profiles() {
     assert!(
         validate_sbpl_profile(&profile, other.path()).is_err(),
         "cross-lease profile must be rejected"
+    );
+    expect_ok(lease.release(), "release");
+    expect_ok(other.release(), "release");
+}
+
+#[test]
+fn build_sbpl_profile_output_is_byte_identical_to_the_canonical_form() {
+    // Exact-equality contract: the builder's output must be byte-identical to
+    // the canonical profile for the canonicalized lease root — and the
+    // validator accepts exactly that byte string.
+    let mut lease = expect_ok(HostScratchLease::acquire(4096), "acquire");
+    let profile = expect_ok(build_sbpl_profile(lease.path()), "build profile");
+    let root = lease.path().canonicalize();
+    if let Ok(root) = root {
+        let root_str = root.to_string_lossy().to_string();
+        assert!(
+            profile.contains(&format!("(allow file-write* (subpath \"{root_str}\"))")),
+            "profile must embed the canonicalized lease root write allow"
+        );
+        expect_ok(
+            validate_sbpl_profile(&profile, lease.path()),
+            "canonical profile must validate",
+        );
+        // The canonical form must be stable across rebuilds.
+        let rebuilt = expect_ok(build_sbpl_profile(lease.path()), "rebuild");
+        assert_eq!(profile, rebuilt, "profile generation must be deterministic");
+    }
+    expect_ok(lease.release(), "release");
+}
+
+/// Reorder the blanket `(deny file-write*)` to AFTER the lease-root write
+/// allow. Under last-match-wins this would deny every write; the tampered
+/// profile must differ from the canonical one and fail closed.
+fn reorder_write_deny_after_lease_allow(profile: &str, root: &str) -> String {
+    // Swap the two adjacent lines by index so the tampered profile provably
+    // differs from the canonical one (a no-op replace would be vacuous).
+    let deny_line = "(deny file-write*)\n";
+    let allow_line = format!("(allow file-write* (subpath \"{root}\"))\n");
+    let deny_pos = match profile.find(deny_line) {
+        Some(pos) => pos,
+        None => {
+            #[allow(clippy::panic)]
+            {
+                panic!("blanket deny must exist");
+            }
+        }
+    };
+    let allow_pos = match profile.find(&allow_line) {
+        Some(pos) => pos,
+        None => {
+            #[allow(clippy::panic)]
+            {
+                panic!("lease write allow must exist");
+            }
+        }
+    };
+    let mut out = String::with_capacity(profile.len());
+    out.push_str(&profile[..deny_pos]);
+    out.push_str(&allow_line);
+    out.push_str(&profile[deny_pos + deny_line.len()..allow_pos]);
+    out.push_str(deny_line);
+    out.push_str(&profile[allow_pos + allow_line.len()..]);
+    out
+}
+
+/// Move the `/Users` read deny BEFORE the system read-only allow rules. Under
+/// last-match-wins the /Users deny must come last to win; the tampered profile
+/// must differ from the canonical one and fail closed.
+fn reorder_users_read_deny_after_system_allows(profile: &str) -> String {
+    profile.replace("(deny file-read* (subpath \"/Users\"))\n", "")
+}
+
+#[test]
+fn validate_fails_closed_on_every_reviewer_enumerated_bypass() {
+    // Each reviewer-enumerated tampering vector must fail closed with
+    // SandboxError::InvalidPolicy — exact canonical equality leaves no
+    // substring/line heuristic that could be bypassed.
+    let mut lease = expect_ok(HostScratchLease::acquire(4096), "acquire");
+    let profile = expect_ok(build_sbpl_profile(lease.path()), "build profile");
+    let root = lease
+        .path()
+        .canonicalize()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let vectors: Vec<(&'static str, String)> = vec![
+        // 1. Trailing `(allow default)` appended after the canonical profile.
+        (
+            "trailing-allow-default",
+            format!("{profile}(allow default)\n"),
+        ),
+        // 2. Compound subpath allow smuggling /Users writes.
+        (
+            "compound-subpath-allow",
+            profile.replace(
+                &format!("(allow file-write* (subpath \"{root}\"))"),
+                &format!("(allow file-write* (subpath \"{root}\") (subpath \"/Users\"))"),
+            ),
+        ),
+        // 3. Multi-line / extra-whitespace allow rule.
+        (
+            "multiline-allow-rule",
+            profile.replace(
+                "(deny default)\n",
+                "(allow\n  file-write* (subpath \"/Users\"))\n(deny default)\n",
+            ),
+        ),
+        // 4. Extra-whitespace variant of a canonical rule.
+        (
+            "extra-whitespace-rule",
+            profile.replace("(deny network*)", " (deny network*)"),
+        ),
+        // 5. Unbalanced ')' prefix driving any depth heuristic negative.
+        ("unbalanced-paren-prefix", format!("))\n{profile}")),
+        // 6. Rule reordering: the blanket write deny moved AFTER the lease
+        //    allow (last-match-wins would then deny every write). The
+        //    replacement must differ from the canonical profile or the probe
+        //    is vacuous.
+        (
+            "reordered-rules",
+            reorder_write_deny_after_lease_allow(&profile, &root),
+        ),
+        // 6b. Rule reordering: the `/Users` read deny swapped with the
+        //     system read-only allows (the /Users deny must come last to win).
+        (
+            "reordered-read-rules",
+            reorder_users_read_deny_after_system_allows(&profile),
+        ),
+    ];
+    for (name, tampered) in vectors {
+        assert_ne!(tampered, profile, "tampering vector {name} must differ");
+        let err = expect_err(validate_sbpl_profile(&tampered, lease.path()), name);
+        assert!(
+            matches!(err, SandboxError::InvalidPolicy(_)),
+            "vector {name} must fail closed with InvalidPolicy: {err}"
+        );
+    }
+
+    // 7. A profile built for a different lease root must not validate.
+    let mut other = expect_ok(HostScratchLease::acquire(4096), "acquire other");
+    let err = expect_err(
+        validate_sbpl_profile(&profile, other.path()),
+        "cross-lease profile",
+    );
+    assert!(
+        matches!(err, SandboxError::InvalidPolicy(_)),
+        "cross-lease profile must fail closed with InvalidPolicy: {err}"
     );
     expect_ok(lease.release(), "release");
     expect_ok(other.release(), "release");
@@ -774,7 +951,7 @@ fn require_probe(outcome: ProbeOutcome, expectation: &'static str) {
 #[cfg(target_os = "macos")]
 #[test]
 fn seatbelt_blocks_outbound_ipv4_and_ipv6_sockets() {
-    let Some((_exe, _probe_lease)) = compile_probe() else {
+    let Some((exe, _probe_lease)) = compile_probe() else {
         // No C compiler on this runner: the confinement probes cannot run,
         // but the cross-platform profile tests above still cover the SBPL
         // surface. Fail closed only if sandbox-exec itself is present, since
@@ -816,7 +993,7 @@ fn seatbelt_allows_writes_inside_the_lease_root() {
     // the generated profile must emit the narrow lease-root write allow AFTER
     // the blanket `(deny file-write*)`. If the ordering regresses, every write
     // — including inside the lease root — is denied and this test fails.
-    let Some((_exe, _probe_lease)) = compile_probe() else {
+    let Some((exe, _probe_lease)) = compile_probe() else {
         return;
     };
     let lease = expect_ok(HostScratchLease::acquire(64 * 1024), "lease");

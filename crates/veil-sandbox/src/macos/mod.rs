@@ -12,9 +12,13 @@
 //!
 //! The generated profile is **default-deny**: `(deny default)` is the first
 //! rule, followed by a minimal explicit runtime allow set (process exec, Mach
-//! lookups, sysctl reads, self-targeted signals) and the blanket network,
-//! `/Users` read, and file-write denies. The narrow lease-root allows are
-//! emitted LAST because Seatbelt is last-match-wins.
+//! lookups, sysctl reads, self-targeted signals, and read-only access to the
+//! system dynamic-library paths — dyld/libSystem — so a dynamically linked
+//! worker can exec at all under `(deny default)`), and then the blanket
+//! network, `/Users` read, and file-write denies. The narrow lease-root
+//! allows are emitted LAST because Seatbelt is last-match-wins; the `/Users`
+//! read deny still wins over the system read-only allows because it is
+//! emitted after them.
 
 use std::path::{Path, PathBuf};
 
@@ -108,9 +112,11 @@ fn canonical_lease_root(lease_root: &Path) -> Result<PathBuf> {
 /// The profile is **default-deny**: `(deny default)` is the first rule, so
 /// every operation is denied unless an explicit allow below grants it. The
 /// minimal runtime allow set covers only what a sandboxed child needs to
-/// exec and run (`process-exec`, `mach-lookup`, `sysctl-read`, and
-/// self-targeted signals). Network operations, `/Users` reads, and all file
-/// writes outside the canonicalized
+/// exec and run (`process-exec`, `mach-lookup`, `sysctl-read`,
+/// self-targeted signals, and read-only access to the system dynamic-library
+/// paths `/usr/lib`, `/usr/share`, `/System/Library`, and `/Library` so
+/// dyld/libSystem can be mapped by a dynamically linked worker). Network
+/// operations, `/Users` reads, and all file writes outside the canonicalized
 /// [`HostScratchLease`](crate::HostScratchLease) root remain denied.
 fn canonical_profile(root_escaped: &str) -> String {
     // Rule ORDERING is security-critical: Seatbelt evaluates filters with
@@ -125,6 +131,10 @@ fn canonical_profile(root_escaped: &str) -> String {
 (allow mach-lookup)
 (allow sysctl-read)
 (allow signal (target self))
+(allow file-read* (subpath "/usr/lib"))
+(allow file-read* (subpath "/usr/share"))
+(allow file-read* (subpath "/System/Library"))
+(allow file-read* (subpath "/Library"))
 (deny network*)
 (deny network-outbound)
 (deny network-bind)

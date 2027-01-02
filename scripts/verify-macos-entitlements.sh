@@ -97,6 +97,14 @@ def start(name, attrs=None):
         state["dict_depth"] = depth
         state["in_dict"] = True
     elif name == "key" and state["in_dict"] and depth == state["dict_depth"] + 1:
+        if state["key"] is not None:
+            # Two consecutive <key> elements with no value element between
+            # them: the previous key has no value. Fail closed instead of
+            # silently overwriting the pending key.
+            errors.append(
+                "entitlement key %r has no value element (consecutive <key> elements)"
+                % state["key"]
+            )
         state["key"] = ""
         state["kind"] = None
     elif state["key"] is not None and depth == state["dict_depth"] + 1:
@@ -341,6 +349,14 @@ EOF
 <plist version="1.0">
 <dict>
 	<key>com.apple.security.app-sandbox</key>
+	<true/>
+</dict>
+</plist>'
+        probe "consecutive-keys-no-value" "fail" '<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<key>com.apple.security.inherit</key>
 	<true/>
 </dict>
 </plist>'
