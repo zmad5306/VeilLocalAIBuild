@@ -1,16 +1,21 @@
-//! Linux-native confinement backend (Issue #84).
+//! Linux namespace / RAM-backed tmpfs / seccomp-bpf sandbox backend
+//! (Issue #84).
 //!
-//! This module hosts the Linux namespace / RAM-backed tmpfs / seccomp-bpf
-//! sandbox backend behind `#[cfg(target_os = "linux")]`:
+//! This module tree implements the native Linux confinement backend:
 //!
-//! - [`ffi`]: the crate's ONLY unsafe boundary — every raw `extern "C"`
-//!   declaration and every `unsafe` block lives in `ffi.rs` alone (added to
-//!   the `scripts/audit-unsafe.sh` exact-file allowlist). Each unsafe block
-//!   carries a `// SAFETY:` comment.
-//!
-//! Later stories of Issue #84 build on this boundary:
-//! `namespaces.rs` (clone3/clone orchestration + pivot_root + tmpfs),
-//! `seccomp.rs` (hand-built cBPF filter tables), and `worker.rs`
-//! (`LinuxNamespaceWorker`).
+//! - [`ffi`]: the crate's ONLY unsafe boundary — raw Linux syscall FFI
+//!   (`clone3`, `unshare`, `mount`, `pivot_root`, `statfs`, `setrlimit`,
+//!   `prctl`, `execve`), confined to the exact file allowlisted by
+//!   `scripts/audit-unsafe.sh`.
+//! - [`namespaces`]: safe orchestration of the user-namespace /
+//!   `pivot_root` / RAM-backed tmpfs spawn sequence.
+//! - [`worker`]: [`LinuxNamespaceWorker`], the `SandboxWorker`
+//!   implementation mirroring the `OsPipeWorker` reap contract.
+
+#![cfg(target_os = "linux")]
 
 pub mod ffi;
+pub mod namespaces;
+pub mod worker;
+
+pub use worker::LinuxNamespaceWorker;
