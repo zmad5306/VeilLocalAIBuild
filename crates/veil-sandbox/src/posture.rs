@@ -78,8 +78,9 @@ impl SandboxPostureManager {
 
     /// The executor the posture manager would consult for this policy's
     /// backend: the injected executor when one is installed (test builds),
-    /// otherwise the internal `NoNativeBackend` / `SeatbeltSandboxExecutor`
-    /// (macOS) / `OsPipeSandboxExecutor`.
+    /// otherwise the platform-native executor (`LinuxNamespaceSandboxExecutor`
+    /// on Linux, `AppContainerSandboxExecutor` on Windows,
+    /// `SeatbeltSandboxExecutor` on macOS) or `OsPipeSandboxExecutor`.
     fn executor_for(&self, backend: BackendKind) -> Box<dyn SandboxExecutor> {
         #[cfg(any(test, feature = "__test-injection"))]
         {
@@ -89,6 +90,14 @@ impl SandboxPostureManager {
         }
         match backend {
             BackendKind::Native => {
+                #[cfg(target_os = "linux")]
+                {
+                    if self.native_available {
+                        Box::new(crate::linux::LinuxNamespaceSandboxExecutor::new())
+                    } else {
+                        Box::new(NoNativeBackend)
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 {
                     if self.native_available {
@@ -105,11 +114,8 @@ impl SandboxPostureManager {
                         Box::new(NoNativeBackend)
                     }
                 }
-                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
-                    // The Linux native backend lands in a sibling story;
-                    // until it lands, Strict + Native fails closed rather
-                    // than silently downgrading.
                     Box::new(NoNativeBackend)
                 }
             }
@@ -142,11 +148,12 @@ impl SandboxPostureManager {
                     return Err(SandboxError::NativeBackendUnavailable);
                 }
                 // Single fail-closed spawn path: `executor_for` already
-                // selects the real Seatbelt executor on macOS and the real
-                // AppContainer executor on Windows for `BackendKind::Native`
-                // (and the always-failing `NoNativeBackend` elsewhere), so a
-                // failing native backend propagates its typed error — zero
-                // silent downgrade.
+                // selects the real Linux namespace executor on Linux, the
+                // real Seatbelt executor on macOS, and the real AppContainer
+                // executor on Windows for `BackendKind::Native` (and the
+                // always-failing `NoNativeBackend` elsewhere), so a failing
+                // native backend propagates its typed error — zero silent
+                // downgrade.
                 let worker = self.executor_for(policy.backend()).spawn(policy)?;
                 Ok(WorkerSession::new(worker, policy))
             }
@@ -200,14 +207,14 @@ impl SandboxExecutor for SharedExecutor {
     }
 }
 
-/// Placeholder executor used when a `PlatformAdaptive` policy requests the
-/// native backend but the host reports no native backend available (or the
-/// platform has no native backend implemented yet, e.g. Linux today). Its
-/// `spawn` always fails, which the posture manager treats as the
-/// pre-submission startup failure that licenses the pipe fallback.
-/// macOS and Windows builds route the native backend through the real
-/// Seatbelt / AppContainer executors instead; this placeholder is only
-/// consulted when `native_available` is false.
+/// Placeholder executor used when `native_available` is `false` (or on an
+/// unsupported OS target with no native backend). Its `spawn` always fails
+/// with `NativeBackendUnavailable`, which the posture manager treats as the
+/// pre-submission startup failure that licenses a single pipe fallback under
+/// `PlatformAdaptive` and fails closed under `Strict`.
+/// Linux, macOS, and Windows builds route `BackendKind::Native` through
+/// `LinuxNamespaceSandboxExecutor`, `SeatbeltSandboxExecutor`, and
+/// `AppContainerSandboxExecutor` respectively when `native_available` is `true`.
 #[derive(Debug, Clone, Copy)]
 struct NoNativeBackend;
 
