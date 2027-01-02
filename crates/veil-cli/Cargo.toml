@@ -20,6 +20,14 @@ veil-storage = { path = "../veil-storage", version = "0.1.0" }
 # routes through `veil_crypto::signing::SignedStatement::verify` (strict
 # Ed25519 `verify_strict`) — never through the raw key types.
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+# Argon2id passphrase derivation for the once-per-session vault unlock
+# controller (step-2 `vault_session`); parameters are validated against the
+# same bounds as `veil-server::auth::Argon2Params`.
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+# AES-256-GCM sealing of the session-scoped unwrap capability held in RAM.
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+# OS entropy for proof nonces and AEAD nonces (never a software RNG).
+getrandom = { workspace = true }
 # Lowercase hex codec for binding fixed-size byte identifiers (device ids,
 # key hashes) into opaque pin-store records.
 hex = { version = "0.4", features = ["std", "serde"] }
