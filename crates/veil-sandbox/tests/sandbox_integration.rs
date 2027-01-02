@@ -402,10 +402,11 @@ fn teardown_on_close_leaves_zero_residual_dirs_and_orphans() {
     );
     let mut worker = expect_ok!(executor.spawn(&p), "spawn");
     expect_ok!(worker.submit_document_frame(b"payload"), "submit");
-    let lease_dir = {
-        // The child's cwd is the lease dir; find it via /proc/<child>/cwd.
-        find_child_cwd_of_scratch()
-    };
+    // Capture the lease dir via the child's cwd (/proc/<child>/cwd), pinned
+    // to this worker's exact pid so concurrent tests cannot collide.
+    let lease_dir = worker
+        .child_pid()
+        .and_then(|pid| child_cwd(pid).filter(|d| d.starts_with(std::env::temp_dir())));
     expect_ok!(worker.close(), "close");
 
     assert!(
@@ -426,25 +427,14 @@ fn teardown_on_close_leaves_zero_residual_dirs_and_orphans() {
     );
 }
 
+/// Read the working directory of a specific process via `/proc/<pid>/cwd`.
+///
+/// Unlike scanning every process in `/proc`, this is pinned to the exact
+/// child pid of the worker under test, so concurrently running tests in
+/// this binary (and other processes on the host) cannot collide.
 #[cfg(target_os = "linux")]
-fn find_child_cwd_of_scratch() -> Option<std::path::PathBuf> {
-    let entries = std::fs::read_dir("/proc").ok()?;
-    for entry in entries.filter_map(|entry| entry.ok()) {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let cwd_path = format!("/proc/{name}/cwd");
-        if let Ok(target) = std::fs::read_link(&cwd_path) {
-            if let Some(file_name) = target.file_name() {
-                if file_name.to_string_lossy().starts_with("veil-scratch-") {
-                    return Some(target);
-                }
-            }
-        }
-    }
-    None
+fn child_cwd(pid: u32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
 
 #[cfg(target_os = "linux")]
