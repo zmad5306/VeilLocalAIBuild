@@ -36,16 +36,30 @@ serde_json = "1"
 sha2 = { version = "0.11", default-features = false, features = ["alloc"] }
 subtle = { workspace = true }
 zeroize = { workspace = true }
+# Explicit base server URL parsing/validation for VeilApiClient (no hard-coded
+# hosts, no embedded userinfo).
+url = "2"
+# HTTP client for the shared VeilApiClient. `rustls-tls` only: no OpenSSL, no
+# native-tls, no `unsafe` FFI. `json` provides typed request/response bodies.
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "json",
+] }
 
 [dev-dependencies]
 veil-server = { path = "../veil-server", version = "0.1.0" }
-tokio = { version = "1", features = ["rt", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
 # In-process HTTP driving for the cross-crate E2E test: the live
 # `veil_server::build_router` surface is exercised via `tower::oneshot`
 # (no network listener, no flaky ports).
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 http-body-util = "0.1"
 tower = { version = "0.5", default-features = false, features = ["util"] }
+# Ephemeral self-signed CA + leaf certificates for TLS E2E tests (step-3).
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+# rustls TLS client/server plumbing for the TLS E2E tests (step-3).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
