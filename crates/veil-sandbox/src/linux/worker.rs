@@ -10,7 +10,7 @@
 
 use crate::error::{Result, SandboxError};
 use crate::executor::SandboxWorker;
-use crate::linux::{ffi, namespaces::PrivateRoot};
+use crate::linux::{namespaces, namespaces::PrivateRoot};
 use crate::vmem::{VmemChannel, VmemFrame};
 
 /// A document worker confined by Linux user/mount/pid/net/ipc/uts
@@ -126,9 +126,9 @@ impl Drop for LinuxNamespaceWorker {
 }
 
 fn kill_child(pid: i32) -> Result<()> {
-    // SAFETY: `kill` takes a process id by value; SIGKILL is a valid signal
-    // constant and no pointer arguments are involved.
-    let rc = ffi::kill_raw(pid, ffi::SIGKILL);
+    // `kill` takes a process id by value; SIGKILL is a valid signal constant
+    // and no pointer arguments are involved.
+    let rc = namespaces::kill_raw(pid, namespaces::SIGKILL);
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -137,9 +137,9 @@ fn kill_child(pid: i32) -> Result<()> {
 
 fn wait_status(pid: i32) -> Option<i32> {
     let mut status: i32 = 0;
-    // SAFETY: `waitpid` writes the exit status into the caller-provided
-    // integer; the pid and options are valid values for this call.
-    let rc = ffi::waitpid_raw(pid, &mut status as *mut i32, 0);
+    // `waitpid` writes the exit status into the caller-provided integer; the
+    // pid and options are valid values for this call.
+    let rc = namespaces::waitpid_raw(pid, &mut status as *mut i32, 0);
     if rc < 0 {
         return None;
     }
@@ -152,14 +152,8 @@ fn wait_status(pid: i32) -> Option<i32> {
 
 /// Adopt a raw fd into a streaming file handle exactly once.
 pub(crate) fn adopt_fd(fd: std::os::unix::io::RawFd) -> Result<std::fs::File> {
-    // SAFETY: the fd is owned by this process and is transferred into an
-    // `OwnedFd` exactly once here, so it is closed exactly once.
-    let owned = adopt_fd_local(fd);
+    // The fd is owned by this process and is transferred into an `OwnedFd`
+    // exactly once here, so it is closed exactly once.
+    let owned = namespaces::adopt_fd_owned(fd);
     Ok(std::fs::File::from(owned))
-}
-
-fn adopt_fd_local(fd: std::os::unix::io::RawFd) -> std::os::fd::OwnedFd {
-    // SAFETY: the fd is owned by this process and is transferred into an
-    // `OwnedFd` exactly once here, so it is closed exactly once.
-    ffi::adopt_fd(fd)
 }
