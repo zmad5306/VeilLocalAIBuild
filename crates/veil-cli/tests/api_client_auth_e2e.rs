@@ -739,6 +739,220 @@ async fn mismatched_device_returns_dpop_device_mismatch_and_locks_session() -> T
     Ok(())
 }
 
+/// After a single passphrase unlock, repeated workspace/document key-access
+/// operations (seal -> unwrap/open round trips) and multiple auto-DPoP
+/// authenticated requests all succeed with `derivation_count() == 1`, and all
+/// fail closed with `VaultSessionLocked` after lock/logout and
+/// `VaultSessionExpired` after TTL expiry (with `has_access_token() == false`).
+#[tokio::test]
+async fn single_unlock_serves_repeated_key_access_and_auto_dpop_requests() -> TestResult {
+    let state = build_app_state()?;
+    let seeded = seed_device_bound_session_with_totp(&state, "seal", "device-seal", 0x83).await?;
+    let server = spawn_http_server(build_router(state)).await?;
+
+    let cfg = ApiClientConfig::new(&server.base_url, None, seeded.device_id.as_str())
+        .map_err(|e| TestFailure(format!("config: {e}")))?;
+    let mut client = VeilApiClient::new(cfg).map_err(|e| TestFailure(format!("client: {e}")))?;
+    client
+        .unlock_session(
+            &vault_passphrase(),
+            &seeded.signing_key,
+            Duration::from_secs(300),
+        )
+        .map_err(|e| TestFailure(format!("unlock: {e}")))?;
+    client.set_access_token(seeded.bearer_token.clone());
+    check_eq(
+        client.session().derivation_count(),
+        1,
+        "exactly one derivation after unlock",
+    )?;
+
+    // Repeated workspace/document key-access round trips: seal_session_key ->
+    // unwrap_session_key / open_sealed_blob, all served without re-prompting.
+    let workspace_key = Zeroizing::new(random_hex(32)?);
+    let document_key = Zeroizing::new(random_hex(16)?);
+    let workspace_key_bytes = Zeroizing::new(workspace_key.as_bytes().to_vec());
+    let document_key_bytes = Zeroizing::new(document_key.as_bytes().to_vec());
+    let sealed_ws = client
+        .seal_session_key(workspace_key.as_bytes())
+        .map_err(|e| TestFailure(format!("seal workspace key: {e}")))?;
+    let sealed_doc = client
+        .seal_session_key(document_key.as_bytes())
+        .map_err(|e| TestFailure(format!("seal document key: {e}")))?;
+    check(
+        sealed_ws.len() > 28,
+        "sealed workspace blob carries payload",
+    )?;
+    check(
+        sealed_doc.len() > 28,
+        "sealed document blob carries payload",
+    )?;
+
+    for _ in 0..4 {
+        let ws_len = client
+            .unwrap_session_key(&sealed_ws, |plain| {
+                check_eq(
+                    plain.as_slice().to_vec(),
+                    workspace_key_bytes.as_slice().to_vec(),
+                    "workspace key round trip",
+                )
+                .map_err(|_| CliError::verification_failed("workspace key round trip"))?;
+                Ok(plain.len())
+            })
+            .map_err(|e| TestFailure(format!("unwrap workspace key: {e}")))?;
+        check_eq(ws_len, workspace_key_bytes.len(), "workspace key len")?;
+
+        let doc_len = client
+            .open_sealed_blob(&sealed_doc, |plain| {
+                check_eq(
+                    plain.as_slice().to_vec(),
+                    document_key_bytes.as_slice().to_vec(),
+                    "document key round trip",
+                )
+                .map_err(|_| CliError::verification_failed("document key round trip"))?;
+                Ok(plain.len())
+            })
+            .map_err(|e| TestFailure(format!("open document key: {e}")))?;
+        check_eq(doc_len, document_key_bytes.len(), "document key len")?;
+
+        let cap_len = client
+            .with_unwrapped_capability(|cap| Ok(cap.len()))
+            .map_err(|e| TestFailure(format!("with_unwrapped_capability: {e}")))?;
+        check_eq(cap_len, 32, "capability length")?;
+
+        let key_len = client
+            .with_device_signing_key(|key| Ok(key.as_bytes().len()))
+            .map_err(|e| TestFailure(format!("with_device_signing_key: {e}")))?;
+        check_eq(key_len, 32, "device signing key length")?;
+    }
+
+    // Multiple auto-DPoP authenticated requests against the live server.
+    let code = totp_code_string(&seeded.totp_seed, now_epoch_seconds())?;
+    let confirm_json = client
+        .send_authenticated_request(
+            reqwest::Method::POST,
+            auth_routes::TOTP_CONFIRM,
+            None,
+            Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({ "code": code.as_str() }))
+                    .map_err(|_| TestFailure("serialize body".to_owned()))?,
+            ),
+        )
+        .await
+        .map_err(|e| TestFailure(format!("send_authenticated_request confirm: {e}")))?;
+    check_eq(
+        confirm_json
+            .get("confirmed")
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "auto-DPoP request reaches the server",
+    )?;
+    let _echo = client
+        .send_authenticated_request(
+            reqwest::Method::GET,
+            "/v1/auth/totp/confirm",
+            None,
+            Zeroizing::new(Vec::new()),
+        )
+        .await; // Any typed error is fine; the session must stay unlocked.
+    check_eq(
+        client.session().state(),
+        VaultState::Unlocked,
+        "session stays unlocked through auto-DPoP requests",
+    )?;
+    check_eq(
+        client.session().derivation_count(),
+        1,
+        "no additional Argon2id derivations across the whole session",
+    )?;
+
+    // Expired session (TTL zero) fails closed: the first post-expiry check
+    // reports VaultSessionExpired and transitions the session to Locked
+    // (zeroizing the cached access token), so subsequent checks report
+    // VaultSessionLocked — the intended fail-closed lifecycle.
+    client
+        .unlock_session(&vault_passphrase(), &seeded.signing_key, Duration::ZERO)
+        .map_err(|e| TestFailure(format!("unlock zero ttl: {e}")))?;
+    client.set_access_token(Zeroizing::new("stale-token".to_owned()));
+    check_eq(
+        client.seal_session_key(b"x").err(),
+        Some(CliError::VaultSessionExpired),
+        "first expired check fails closed with VaultSessionExpired",
+    )?;
+    check_eq(
+        client.unwrap_session_key(&sealed_ws, |_| Ok(())).err(),
+        Some(CliError::VaultSessionLocked),
+        "post-expiry unwrap fails closed with VaultSessionLocked",
+    )?;
+    check_eq(
+        client.open_sealed_blob(&sealed_ws, |_| Ok(())).err(),
+        Some(CliError::VaultSessionLocked),
+        "post-expiry open fails closed with VaultSessionLocked",
+    )?;
+    check_eq(
+        client
+            .send_authenticated_request(
+                reqwest::Method::POST,
+                auth_routes::TOTP_CONFIRM,
+                None,
+                Zeroizing::new(Vec::new()),
+            )
+            .await
+            .err(),
+        Some(CliError::VaultSessionLocked),
+        "post-expiry auto-DPoP request fails closed with VaultSessionLocked",
+    )?;
+    check_eq(
+        client.session().state(),
+        VaultState::Locked,
+        "expired session transitions to locked",
+    )?;
+    check(
+        !client.has_access_token(),
+        "expired session zeroizes cached token",
+    )?;
+
+    // Re-unlock, then lock_session/logout: all key access fails closed with
+    // VaultSessionLocked.
+    client
+        .unlock_session(
+            &vault_passphrase(),
+            &seeded.signing_key,
+            Duration::from_secs(300),
+        )
+        .map_err(|e| TestFailure(format!("re-unlock: {e}")))?;
+    client.lock_session();
+    check_eq(
+        client.seal_session_key(b"x").err(),
+        Some(CliError::VaultSessionLocked),
+        "locked seal fails closed",
+    )?;
+    check_eq(
+        client.unwrap_session_key(&sealed_ws, |_| Ok(())).err(),
+        Some(CliError::VaultSessionLocked),
+        "locked unwrap fails closed",
+    )?;
+    check_eq(
+        client
+            .send_authenticated_request(
+                reqwest::Method::POST,
+                auth_routes::TOTP_CONFIRM,
+                None,
+                Zeroizing::new(Vec::new()),
+            )
+            .await
+            .err(),
+        Some(CliError::VaultSessionLocked),
+        "locked auto-DPoP request fails closed",
+    )?;
+    check_eq(
+        client.session().derivation_count(),
+        3,
+        "exactly one derivation per explicit unlock, never silently re-derived",
+    )?;
+    Ok(())
+}
+
 /// Locked and expired vault sessions fail closed for every client operation.
 #[tokio::test]
 async fn locked_and_expired_sessions_fail_closed() -> TestResult {

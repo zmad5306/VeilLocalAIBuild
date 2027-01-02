@@ -368,6 +368,27 @@ impl VaultSession {
         operation(&signing_key)
     }
 
+    /// Seal session-scoped key material (e.g. a workspace or document key)
+    /// under the session capability.
+    ///
+    /// Output layout: `nonce (12) || AES-256-GCM ciphertext || tag (16)` with
+    /// `SEAL_AAD` as associated data — the same layout used by
+    /// [`unwrap_session_key`](Self::unwrap_session_key) and
+    /// [`open_sealed_blob`](Self::open_sealed_blob). Empty plaintext is
+    /// rejected: sealed blobs always carry at least one plaintext byte so the
+    /// open path can distinguish a valid envelope from a truncated one.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed per [`ensure_active`](Self::ensure_active)
+    /// ([`CliError::VaultSessionLocked`] / [`CliError::VaultSessionExpired`])
+    /// or with [`CliError::VaultSecretZeroizationFailed`] when `key_bytes` is
+    /// empty.
+    pub fn seal_session_key(&mut self, key_bytes: &[u8]) -> Result<Vec<u8>> {
+        self.ensure_active()?;
+        seal_bytes(&self.capability, key_bytes)
+    }
+
     /// Unwrap a session-scoped document/workspace key with the derived master
     /// key (AES-256-GCM), returning it in a locally scoped [`Zeroizing`]
     /// buffer that is zeroized when the closure returns.
@@ -387,11 +408,13 @@ impl VaultSession {
         operation(plaintext)
     }
 
-    /// Decrypt a sealed blob with the session capability, returning the
-    /// plaintext in a locally scoped [`Zeroizing`] buffer.
+    /// Intentional alias of [`unwrap_session_key`](Self::unwrap_session_key):
+    /// both methods perform the identical session-scoped AES-256-GCM open and
+    /// are kept as a stable public pair for readability at call sites that
+    /// reason about sealed document/workspace blobs versus session keys.
     ///
     /// Sealed blob layout: `nonce (12) || ciphertext || tag (16)` with
-    /// `SEAL_AAD` as associated data (see [`seal_capability`]).
+    /// `SEAL_AAD` as associated data (see [`seal_session_key`]).
     ///
     /// # Errors
     ///
@@ -403,9 +426,7 @@ impl VaultSession {
         sealed: &[u8],
         operation: impl FnOnce(Zeroizing<Vec<u8>>) -> Result<T>,
     ) -> Result<T> {
-        self.ensure_active()?;
-        let plaintext = open_sealed(&self.capability, sealed)?;
-        operation(plaintext)
+        self.unwrap_session_key(sealed, operation)
     }
 
     /// Sign an `X-Veil-DPoP` proof for a request using the session's device
@@ -461,6 +482,20 @@ fn seal_capability(
     capability: &[u8],
     device_secret_key: &ed25519_dalek::SigningKey,
 ) -> Result<Vec<u8>> {
+    seal_bytes(capability, device_secret_key.as_bytes())
+}
+
+/// Seal arbitrary plaintext under the session capability with AES-256-GCM.
+///
+/// Output layout: `nonce (12 bytes) || AES-256-GCM ciphertext || tag (16
+/// bytes)` where `SEAL_AAD` is the associated data. Empty plaintext is
+/// rejected so the open path's length check (`sealed.len() <= NONCE_LEN +
+/// TAG_LEN`) stays unambiguous — every sealed blob carries at least one
+/// plaintext byte.
+fn seal_bytes(capability: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    if plaintext.is_empty() {
+        return Err(CliError::VaultSecretZeroizationFailed);
+    }
     let cipher = Aes256Gcm::new_from_slice(capability)
         .map_err(|_| CliError::VaultSecretZeroizationFailed)?;
     let mut nonce_bytes = [0u8; NONCE_LEN]; // 96-bit nonce
@@ -468,11 +503,9 @@ fn seal_capability(
         .map_err(|_| CliError::verification_failed("entropy-unavailable"))?;
     let nonce = Nonce::<aes_gcm::aead::consts::U12>::try_from(&nonce_bytes[..])
         .map_err(|_| CliError::verification_failed("entropy-unavailable"))?;
-    let mut out = Zeroizing::new(Vec::with_capacity(
-        NONCE_LEN + device_secret_key.as_bytes().len() + TAG_LEN,
-    ));
+    let mut out = Zeroizing::new(Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN));
     out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(device_secret_key.as_bytes());
+    out.extend_from_slice(plaintext);
     // Encrypt the plaintext region in place; the nonce prefix stays untouched.
     let (nonce_prefix, ct_body) = out.split_at_mut(NONCE_LEN);
     debug_assert_eq!(nonce_prefix, &nonce_bytes[..]);
@@ -758,6 +791,180 @@ mod tests {
             session.open_sealed_blob(&tampered, |_| Ok(())),
             Err(CliError::VaultSecretZeroizationFailed)
         );
+    }
+
+    #[test]
+    fn seal_session_key_roundtrips_through_both_open_aliases() {
+        let mut session = unlocked_session();
+        let key_bytes = [0xABu8; 32];
+        let sealed = session
+            .seal_session_key(&key_bytes)
+            .map_err(|e| format!("seal: {e:?}"))
+            .expect("seal session key");
+        // Layout: nonce (12) || ciphertext (32) || tag (16).
+        assert_eq!(sealed.len(), NONCE_LEN + key_bytes.len() + TAG_LEN);
+
+        // unwrap_session_key alias round trip.
+        let len = session
+            .unwrap_session_key(&sealed, |plain| {
+                assert_eq!(plain.as_slice(), &key_bytes[..]);
+                Ok(plain.len())
+            })
+            .expect("unwrap session key");
+        assert_eq!(len, key_bytes.len());
+
+        // open_sealed_blob intentional alias round trip.
+        let len = session
+            .open_sealed_blob(&sealed, |plain| {
+                assert_eq!(plain.as_slice(), &key_bytes[..]);
+                Ok(plain.len())
+            })
+            .expect("open sealed blob");
+        assert_eq!(len, key_bytes.len());
+
+        // Empty plaintext is rejected fail-closed.
+        assert_eq!(
+            session.seal_session_key(&[]),
+            Err(CliError::VaultSecretZeroizationFailed)
+        );
+    }
+
+    #[test]
+    fn seal_session_key_tampering_and_truncation_fail_closed() {
+        let mut session = unlocked_session();
+        let sealed = session
+            .seal_session_key(b"workspace-key-material")
+            .map_err(|e| format!("seal: {e:?}"))
+            .expect("seal");
+
+        // Tampered ciphertext byte fails closed.
+        let mut tampered_ct = sealed.clone();
+        let idx = NONCE_LEN;
+        tampered_ct[idx] ^= 1;
+        assert_eq!(
+            session.unwrap_session_key(&tampered_ct, |_| Ok(())),
+            Err(CliError::VaultSecretZeroizationFailed)
+        );
+
+        // Tampered tag byte fails closed.
+        let mut tampered_tag = sealed.clone();
+        let last = tampered_tag.len() - 1;
+        tampered_tag[last] ^= 1;
+        assert_eq!(
+            session.open_sealed_blob(&tampered_tag, |_| Ok(())),
+            Err(CliError::VaultSecretZeroizationFailed)
+        );
+
+        // Tampered nonce byte fails closed.
+        let mut tampered_nonce = sealed.clone();
+        tampered_nonce[0] ^= 1;
+        assert_eq!(
+            session.unwrap_session_key(&tampered_nonce, |_| Ok(())),
+            Err(CliError::VaultSecretZeroizationFailed)
+        );
+
+        // Truncated / too-short blobs fail closed.
+        for truncated in [&sealed[..NONCE_LEN], &sealed[..NONCE_LEN + TAG_LEN]] {
+            assert_eq!(
+                session.unwrap_session_key(truncated, |_| Ok(())),
+                Err(CliError::VaultSecretZeroizationFailed)
+            );
+        }
+
+        // A blob sealed under a different session's capability fails closed
+        // (wrong key / AAD mismatch).
+        let mut other = unlocked_session();
+        let foreign = other
+            .seal_session_key(b"foreign-key-material")
+            .map_err(|e| format!("seal: {e:?}"))
+            .expect("seal");
+        assert_eq!(
+            session.unwrap_session_key(&foreign, |_| Ok(())),
+            Err(CliError::VaultSecretZeroizationFailed)
+        );
+    }
+
+    #[test]
+    fn seal_and_open_fail_closed_when_locked_or_expired() {
+        let mut session = unlocked_session();
+        let sealed = session
+            .seal_session_key(b"doc-key")
+            .map_err(|e| format!("seal: {e:?}"))
+            .expect("seal");
+
+        // Locked: every key-access method fails closed with VaultSessionLocked.
+        session.lock();
+        assert_eq!(
+            session.seal_session_key(b"x"),
+            Err(CliError::VaultSessionLocked)
+        );
+        assert_eq!(
+            session.unwrap_session_key(&sealed, |_| Ok(())),
+            Err(CliError::VaultSessionLocked)
+        );
+        assert_eq!(
+            session.open_sealed_blob(&sealed, |_| Ok(())),
+            Err(CliError::VaultSessionLocked)
+        );
+        assert_eq!(
+            session.with_unwrapped_capability(|_| Ok(())),
+            Err(CliError::VaultSessionLocked)
+        );
+        assert_eq!(
+            session.with_device_signing_key(|_| Ok(())),
+            Err(CliError::VaultSessionLocked)
+        );
+
+        // Expired (TTL zero) fails closed with VaultSessionExpired on the
+        // first key-access attempt, which transitions to Locked and zeroizes
+        // the capability buffers; subsequent attempts fail closed with
+        // VaultSessionLocked.
+        let mut expired = VaultSession::new();
+        expired
+            .unlock(&passphrase(b"pw"), &device_key(), Duration::ZERO)
+            .expect("unlock");
+        assert_eq!(
+            expired.seal_session_key(b"x"),
+            Err(CliError::VaultSessionExpired)
+        );
+        assert_eq!(
+            expired.unwrap_session_key(&sealed, |_| Ok(())),
+            Err(CliError::VaultSessionLocked)
+        );
+        assert_eq!(
+            expired.open_sealed_blob(&sealed, |_| Ok(())),
+            Err(CliError::VaultSessionLocked)
+        );
+        assert_eq!(expired.state(), VaultState::Locked);
+        assert!(expired.capability.is_empty());
+        assert!(expired.sealed_device_key.is_empty());
+    }
+
+    #[test]
+    fn unwrapped_plaintext_stays_scoped_in_zeroizing_buffer() {
+        let mut session = unlocked_session();
+        let sealed = session
+            .seal_session_key(b"scoped-plaintext")
+            .map_err(|e| format!("seal: {e:?}"))
+            .expect("seal");
+        // The plaintext is only observable inside the closure; the closure
+        // receives it as a Zeroizing buffer that is zeroized on return.
+        let observed = session
+            .unwrap_session_key(&sealed, |plain| {
+                assert_eq!(plain.as_slice(), b"scoped-plaintext");
+                Ok(plain.len())
+            })
+            .expect("unwrap");
+        assert_eq!(observed, b"scoped-plaintext".len());
+        // Capability itself never escapes: with_unwrapped_capability hands out
+        // only a borrow scoped to the closure.
+        let cap_len = session
+            .with_unwrapped_capability(|cap| {
+                assert_eq!(cap.len(), CAPABILITY_LEN);
+                Ok(cap.len())
+            })
+            .expect("capability");
+        assert_eq!(cap_len, CAPABILITY_LEN);
     }
 
     #[test]
