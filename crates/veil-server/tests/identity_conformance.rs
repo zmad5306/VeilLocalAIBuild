@@ -390,11 +390,6 @@ async fn conf_weak_root_and_bad_generation_rejected(store: &dyn DynIdentityStore
         format!("all-zero root_pk must be INVALID_INPUT, got {}", err.code()),
     )?;
 
-    // Merge-conflict resolution note (issue #94): this block is the HEAD-side
-    // of the origin/main sync conflict in this file; the main side was empty,
-    // so the root_generation=0 rejection assertions below are the canonical
-    // contract for both backends.
-    //
     // A signed roster bound to root_generation = 0 is rejected even when the
     // caller supplies the all-zero expected root key: generation 0 is reserved
     // for the "unpinned" state and can never anchor a real identity chain.

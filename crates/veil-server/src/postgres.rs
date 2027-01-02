@@ -37,8 +37,9 @@ use crate::store::{
     unauthorized, validate_device_key, validate_root_pk, validate_roster_binding,
     validate_session_creation, verify_authority_statement_input, verify_blob_freshness_input,
     verify_device_roster_input, verify_roster_submission, AccountId, AccountIdentityStore,
-    AccountRegistration, DevicePublicKeyRecord, DeviceStatus, IdentityAccount, KeyVaultStore,
-    PublicKey32, RosterSubmission, SessionCreation, SessionId, SessionRecord, SessionStore,
+    AccountRegistration, DevicePublicKeyRecord, DeviceStatus, IdentityAccount, IdentityStore,
+    KeyVaultStore, PublicKey32, RosterSubmission, SessionCreation, SessionId, SessionRecord,
+    SessionStore,
 };
 use crate::types::{
     AccountHandle, AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
@@ -930,7 +931,7 @@ impl PostgresIdentityStore {
     }
 }
 
-impl crate::store::IdentityStore for PostgresIdentityStore {
+impl IdentityStore for PostgresIdentityStore {
     async fn pin_identity_root(
         &self,
         user_id: &UserId,
