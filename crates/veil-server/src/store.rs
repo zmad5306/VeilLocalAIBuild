@@ -21,11 +21,12 @@ use veil_core::{ResourceId, WorkspaceId};
 
 use veil_core::UserId;
 use veil_crypto::signing::{
-    BlobFreshnessCommitment as SignedBlobCommitment, DeviceRosterStatement, SignedStatement,
-    WorkspaceAuthorityStatement,
+    BlobFreshnessCommitment as SignedBlobCommitment, CanonicalStatement, DeviceRosterStatement,
+    DeviceStatus, SignedStatement, WkekEpochCommitment, WorkspaceAuthorityStatement, WorkspaceRole,
 };
 
 use crate::error::{ErrorCode, Result, ServerError};
+use crate::http::DynKeyVaultStore;
 use crate::types::{
     AuthorityStatementRecord, BlobFreshnessCommitment, BlobFreshnessCommitmentInput,
     DeviceRosterRecord, IdentityRootKey, OpaqueResource, WkekEpoch, WkekEpochCommitmentRecord,
@@ -880,6 +881,353 @@ pub fn validate_rotation_envelopes(rotation: &WkekEpochRotation, next_epoch: u64
 #[must_use]
 pub fn epoch_is_stale(status: WkekEpochStatus) -> bool {
     matches!(status, WkekEpochStatus::Stale)
+}
+
+// ---------------------------------------------------------------------------
+// Per-role Ed25519 signer resolution (FIND-002 remediation)
+// ---------------------------------------------------------------------------
+//
+// The five signed-statement HTTP endpoints must verify against DISTINCT
+// per-role keys — never a single process-global signer:
+//
+// * `POST /v1/workspaces/{id}/authority` verifies the incoming
+//   `WorkspaceAuthorityStatement` against the workspace Owner's pinned
+//   identity root key (`RSK_u`);
+// * the three rotation routes verify a `WkekEpochCommitment` against the
+//   UNIQUE Active rotator device key (`DPK_d`) of an Owner|Admin member,
+//   mirroring `veil_cli::pre_decrypt::rotator_epoch_dpk`;
+// * `POST /v1/workspaces/{id}/resources/{res}/commitment` verifies a
+//   `BlobFreshnessCommitment` against the writer device key (`DPK_d`)
+//   named by the commitment's own signer coordinates.
+//
+// All three resolvers are backend-agnostic (they consume only the
+// [`DynIdentityStore`]/[`DynKeyVaultStore`] traits), run STRICT Ed25519
+// verification via [`crate::verify`] BEFORE any lock or transaction, and
+// fail closed with [`ErrorCode::VerificationFailed`] — never leaking raw
+// key bytes or statement bytes in error values.
+
+/// Construct the typed fail-closed verification error (never carries raw key
+/// bytes, statement bytes, SQL text, or credentials).
+#[must_use]
+pub fn verification_failed() -> ServerError {
+    ServerError::new(ErrorCode::VerificationFailed)
+}
+
+/// Construct the typed identity-not-found error (never carries raw bytes).
+#[must_use]
+pub fn identity_not_found() -> ServerError {
+    ServerError::new(ErrorCode::NotFound)
+}
+
+/// Resolve the workspace Owner's pinned identity root key (`RSK_u`) that must
+/// sign the incoming `WorkspaceAuthorityStatement`.
+///
+/// Semantics (strictly BEFORE any lock or transaction):
+///
+/// * when the workspace already has a verified authority statement, the
+///   statement's single unique `Owner` member is resolved and the signer must
+///   be that Owner's pinned root key;
+/// * when no verified authority statement exists yet (genesis bootstrap), the
+///   incoming statement must carry exactly one `Owner` member, whose pinned
+///   root the signature must verify against.
+///
+/// Unrostered, non-Owner, ambiguous, or forged signers all fail closed with
+/// [`ErrorCode::VerificationFailed`].
+///
+/// # Errors
+///
+/// - [`ErrorCode::VerificationFailed`] for unrostered, non-Owner, ambiguous,
+///   forged, or wrong-key statements.
+/// - [`ErrorCode::NotFound`] when the resolved Owner has no pinned root yet.
+/// - [`ErrorCode::InvalidInput`] when the statement's `authority_seq`/
+///   `genesis_wk_version` violate the DB column-domain invariants.
+pub async fn resolve_authority_signer_pk(
+    vault: &dyn DynKeyVaultStore,
+    identity: &dyn DynIdentityStore,
+    workspace_id: WorkspaceId,
+    raw: &[u8],
+) -> Result<[u8; 32]> {
+    // The currently verified authority statement (if any) defines the trusted
+    // Owner set; the incoming statement must be verified against that Owner's
+    // pinned root BEFORE any state mutation.
+    let current = match vault.get_authority_statement(workspace_id.clone()).await {
+        Ok(record) => Some(record),
+        Err(error) if error.code() == ErrorCode::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let incoming = decode_authority_raw(raw)?;
+    let trusted_owner = match &current {
+        Some(record) => {
+            let current_statement = decode_authority_statement(record)?;
+            Some(unique_owner_user_id(&current_statement)?)
+        }
+        None => Some(unique_owner_user_id(&incoming)?),
+    };
+    let owner_user_id = trusted_owner.ok_or_else(verification_failed)?;
+    let root_pk = pinned_root_pk(identity, &owner_user_id).await?;
+    // Strict Ed25519 verification against the Owner's pinned root key.
+    verify_workspace_authority_statement(raw, &root_pk).map_err(|_| verification_failed())?;
+    Ok(root_pk)
+}
+
+/// Resolve the UNIQUE Active rotator device key (`DPK_d`) that must sign the
+/// incoming `WkekEpochCommitment`, mirroring
+/// `veil_cli::pre_decrypt::rotator_epoch_dpk`:
+///
+/// every member of the verified authority statement holding the Owner or Admin
+/// role must have a strictly verified latest `DeviceRosterStatement` with
+/// unique device ids; the commitment must verify against EXACTLY ONE such
+/// Active device's `ed25519_dpk`. A revoked match, an absent roster, a
+/// duplicate device id, or an ambiguous (>1) match all fail closed.
+///
+/// # Errors
+///
+/// - [`ErrorCode::VerificationFailed`] for unrostered, revoked, ambiguous,
+///   duplicate-device, wrong-role, or forged signers.
+/// - [`ErrorCode::NotFound`] when a required identity root or roster is absent.
+pub async fn resolve_rotator_signer_pk(
+    vault: &dyn DynKeyVaultStore,
+    identity: &dyn DynIdentityStore,
+    workspace_id: WorkspaceId,
+    raw: &[u8],
+) -> Result<[u8; 32]> {
+    // Decode the commitment structurally first so its workspace binding is
+    // checked before any store read.
+    let commitment = decode_wkek_commitment(raw)?;
+    if commitment.workspace_id != workspace_id {
+        return Err(verification_failed());
+    }
+    // The verified authority statement defines the Owner|Admin rotator set.
+    let record = vault
+        .get_authority_statement(workspace_id.clone())
+        .await
+        .map_err(|_| verification_failed())?;
+    let statement = decode_authority_statement(&record)?;
+    if statement.workspace_id != workspace_id {
+        return Err(verification_failed());
+    }
+    let mut matches = 0usize;
+    let mut resolved: Option<[u8; 32]> = None;
+    for member in &statement.members {
+        if !matches!(member.role, WorkspaceRole::Owner | WorkspaceRole::Admin) {
+            continue;
+        }
+        let roster = identity
+            .get_latest_device_roster(&member.user_id)
+            .await
+            .map_err(|_| verification_failed())?;
+        let root_pk = identity
+            .get_identity_root(&member.user_id, roster.root_generation)
+            .await
+            .map_err(|_| verification_failed())?;
+        // Strict Ed25519 verification of the roster against the pinned root.
+        let roster_statement =
+            verify_device_roster_statement(&roster.statement_raw_bytes, &root_pk.root_pk)
+                .map_err(|_| verification_failed())?;
+        if roster_statement.user_id != member.user_id {
+            return Err(verification_failed());
+        }
+        let mut seen: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
+        for device in &roster_statement.devices {
+            if !seen.insert(device.ed25519_dpk) {
+                // Duplicate device ids inside a verified roster fail closed.
+                return Err(verification_failed());
+            }
+            if device.status != DeviceStatus::Active {
+                continue;
+            }
+            if ed25519_verifies(raw, &device.ed25519_dpk) {
+                matches += 1;
+                resolved = Some(device.ed25519_dpk);
+            }
+        }
+    }
+    if matches == 1 {
+        Ok(resolved.ok_or_else(verification_failed)?)
+    } else {
+        // Absent, revoked-only, or ambiguous (>1 Active match): fail closed.
+        Err(verification_failed())
+    }
+}
+
+/// Resolve the writer device key (`DPK_d`) that must sign the incoming
+/// `BlobFreshnessCommitment`, from the commitment's OWN signer coordinates
+/// `(signer_user_id, signer_root_generation, signer_roster_seq,
+/// signer_device_id)`:
+///
+/// the named user must hold a write-capable role (Owner|Admin|Editor) in the
+/// verified authority statement, the named roster must strictly verify against
+/// the pinned root, the named device must be Active with a unique device id,
+/// and the commitment must strictly verify against that device's
+/// `ed25519_dpk`. Viewer, unrostered, revoked, ambiguous, or forged signers
+/// fail closed.
+///
+/// # Errors
+///
+/// - [`ErrorCode::VerificationFailed`] for unrostered, revoked, Viewer,
+///   ambiguous, duplicate-device, wrong-role, or forged signers.
+/// - [`ErrorCode::NotFound`] when the named identity root or roster is absent.
+pub async fn resolve_writer_signer_pk(
+    vault: &dyn DynKeyVaultStore,
+    identity: &dyn DynIdentityStore,
+    workspace_id: WorkspaceId,
+    resource_id: ResourceId,
+    raw: &[u8],
+) -> Result<[u8; 32]> {
+    // Decode the commitment structurally and enforce the workspace/resource
+    // binding before any store read.
+    let commitment = decode_blob_commitment(raw)?;
+    if commitment.workspace_id != workspace_id || commitment.resource_id != resource_id {
+        return Err(verification_failed());
+    }
+    // The verified authority statement must grant the signer a write-capable
+    // role in THIS workspace.
+    let record = vault
+        .get_authority_statement(workspace_id.clone())
+        .await
+        .map_err(|_| verification_failed())?;
+    let statement = decode_authority_statement(&record)?;
+    if statement.workspace_id != workspace_id {
+        return Err(verification_failed());
+    }
+    let write_capable = statement.members.iter().any(|member| {
+        member.user_id == commitment.signer_user_id
+            && matches!(
+                member.role,
+                WorkspaceRole::Owner | WorkspaceRole::Admin | WorkspaceRole::Editor
+            )
+    });
+    if !write_capable {
+        return Err(verification_failed());
+    }
+    // Resolve the signer's roster strictly against the pinned root.
+    let roster = identity
+        .get_latest_device_roster(&commitment.signer_user_id)
+        .await
+        .map_err(|_| verification_failed())?;
+    let root_pk = identity
+        .get_identity_root(&commitment.signer_user_id, roster.root_generation)
+        .await
+        .map_err(|_| verification_failed())?;
+    let roster_statement =
+        verify_device_roster_statement(&roster.statement_raw_bytes, &root_pk.root_pk)
+            .map_err(|_| verification_failed())?;
+    if roster_statement.user_id != commitment.signer_user_id {
+        return Err(verification_failed());
+    }
+    if roster_statement.root_generation != commitment.signer_root_generation {
+        return Err(verification_failed());
+    }
+    if roster_statement.roster_seq != commitment.signer_roster_seq {
+        return Err(verification_failed());
+    }
+    let mut seen: std::collections::BTreeSet<[u8; 32]> = std::collections::BTreeSet::new();
+    let mut matches = 0usize;
+    let mut resolved: Option<[u8; 32]> = None;
+    for device in &roster_statement.devices {
+        if !seen.insert(device.ed25519_dpk) {
+            return Err(verification_failed());
+        }
+        if device.status != DeviceStatus::Active {
+            continue;
+        }
+        if device.ed25519_dpk == *commitment.signer_device_id.as_str().as_bytes()
+            && ed25519_verifies(raw, &device.ed25519_dpk)
+        {
+            matches += 1;
+            resolved = Some(device.ed25519_dpk);
+        }
+    }
+    if matches == 1 {
+        Ok(resolved.ok_or_else(verification_failed)?)
+    } else {
+        Err(verification_failed())
+    }
+}
+
+/// Look up the pinned root key for `user_id` at the latest pinned generation
+/// discoverable via the user's latest verified roster (never trusts a
+/// client-supplied generation).
+async fn pinned_root_pk(identity: &dyn DynIdentityStore, user_id: &UserId) -> Result<[u8; 32]> {
+    let roster = identity
+        .get_latest_device_roster(user_id)
+        .await
+        .map_err(|_| verification_failed())?;
+    let root = identity
+        .get_identity_root(user_id, roster.root_generation)
+        .await
+        .map_err(|_| identity_not_found())?;
+    validate_root_pk(&root.root_pk)?;
+    Ok(root.root_pk)
+}
+
+/// Strictly decode raw bytes into a canonical signed
+/// [`WorkspaceAuthorityStatement`], mapping any framing failure to
+/// [`ErrorCode::VerificationFailed`] (no raw bytes in the error).
+fn decode_authority_raw(raw: &[u8]) -> Result<WorkspaceAuthorityStatement> {
+    SignedStatement::<WorkspaceAuthorityStatement>::decode(raw)
+        .map(|signed| signed.statement)
+        .map_err(|_| verification_failed())
+}
+
+/// Strictly decode an already-persisted authority statement record's canonical
+/// bytes (defense in depth — persisted bytes were verified before persistence).
+fn decode_authority_statement(
+    record: &AuthorityStatementRecord,
+) -> Result<WorkspaceAuthorityStatement> {
+    decode_authority_raw(&record.raw_bytes)
+}
+
+/// Strictly decode raw bytes into a canonical signed
+/// [`veil_crypto::signing::WkekEpochCommitment`].
+fn decode_wkek_commitment(raw: &[u8]) -> Result<veil_crypto::signing::WkekEpochCommitment> {
+    SignedStatement::<veil_crypto::signing::WkekEpochCommitment>::decode(raw)
+        .map(|signed| signed.statement)
+        .map_err(|_| verification_failed())
+}
+
+/// Strictly decode raw bytes into a canonical signed
+/// [`veil_crypto::signing::BlobFreshnessCommitment`].
+fn decode_blob_commitment(raw: &[u8]) -> Result<veil_crypto::signing::BlobFreshnessCommitment> {
+    SignedStatement::<veil_crypto::signing::BlobFreshnessCommitment>::decode(raw)
+        .map(|signed| signed.statement)
+        .map_err(|_| verification_failed())
+}
+
+/// Return the unique `Owner` user of a verified authority statement; ambiguous
+/// (0 or >1 Owner entries) fail closed.
+fn unique_owner_user_id(statement: &WorkspaceAuthorityStatement) -> Result<UserId> {
+    let mut owners = statement
+        .members
+        .iter()
+        .filter(|member| member.role == WorkspaceRole::Owner)
+        .map(|member| member.user_id.clone());
+    let first = owners.next().ok_or_else(verification_failed)?;
+    if owners.next().is_some() {
+        return Err(verification_failed());
+    }
+    Ok(first)
+}
+
+/// Strict Ed25519 `verify_strict` of `raw` (a canonical signed
+/// [`WkekEpochCommitment`] envelope) against `pk`, returning whether the
+/// signature verifies (never propagates raw bytes).
+fn ed25519_verifies(raw: &[u8], pk: &[u8; 32]) -> bool {
+    let Ok(signed) = SignedStatement::<WkekEpochCommitment>::decode(raw) else {
+        return false;
+    };
+    let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(pk) else {
+        return false;
+    };
+    let Ok(transcript) = signed.statement.encode_canonical_transcript() else {
+        return false;
+    };
+    verifying_key
+        .verify_strict(
+            &transcript,
+            &ed25519_dalek::Signature::from_bytes(&signed.signature.ed25519_signature),
+        )
+        .is_ok()
 }
 
 /// Gate a workspace mutation on the workspace's current WKEK epoch, enforcing
