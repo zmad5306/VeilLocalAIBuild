@@ -38,7 +38,11 @@ sha2 = { version = "0.10" }
 # RFC 6238 TOTP (HMAC-SHA1, 6-digit codes) — see verify.rs.
 hmac = { version = "0.12", default-features = false }
 sha1 = { version = "0.10" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+# Argon2id password hashing (RFC 9106) for /v1/auth/register and /v1/auth/login.
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+# OS entropy for TOTP seed generation (>=16 random bytes).
+getrandom = { workspace = true }
 http-body-util = "0.1"
 serde_json = "1"
 

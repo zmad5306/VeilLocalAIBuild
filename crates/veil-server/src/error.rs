@@ -58,6 +58,13 @@ pub enum ErrorCode {
     VerificationFailed,
     /// The request is malformed or violates a policy bound.
     InvalidInput,
+    /// The per-IP or (client_ip, handle) failure budget is exhausted: the
+    /// client must back off (HTTP 429). Carries no client-identifying detail.
+    TooManyRequests,
+    /// The DPoP proof's bound device does not match the session's enrolled
+    /// device (HTTP 403): an intercepted token replayed from a different
+    /// device is rejected fail-closed.
+    DpopDeviceMismatch,
     /// An internal failure that must never leak raw SQL text or credentials.
     Internal,
 }
@@ -101,6 +108,8 @@ impl ErrorCode {
             Self::Unauthorized => "UNAUTHORIZED",
             Self::VerificationFailed => "VERIFICATION_FAILED",
             Self::InvalidInput => "INVALID_INPUT",
+            Self::TooManyRequests => "TOO_MANY_REQUESTS",
+            Self::DpopDeviceMismatch => "DPOP_DEVICE_MISMATCH",
             Self::Internal => "INTERNAL",
         }
     }

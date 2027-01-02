@@ -12,7 +12,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod config;
+pub mod dpop;
 pub mod error;
 pub mod http;
 pub mod memory;
@@ -21,13 +23,17 @@ pub mod store;
 pub mod types;
 pub mod verify;
 
+pub use auth::{
+    client_ip_from_extensions, decoy_hash_verify, Argon2Params, Argon2idHasher, AuthConfig,
+    AuthRateLimiter, SecretBytes,
+};
 pub use config::ServerConfig;
 pub use error::{ErrorCode, Result, ServerError};
 pub use http::{build_router, mounted_routes, AppState, DynKeyVaultStore};
 
 pub use memory::{
-    in_memory_identity_session_pair, InMemoryAccountIdentityStore, InMemoryIdentityStore,
-    InMemoryKeyVaultStore, InMemorySessionStore,
+    in_memory_identity_session_pair, InMemoryAccountIdentityStore, InMemoryDpopNonceStore,
+    InMemoryIdentityStore, InMemoryKeyVaultStore, InMemorySessionStore, InMemoryTotpStore,
 };
 // Note: main (#91) ships the user-scoped `IdentityStore` trait; the
 // account/session flow of story #94 uses the renamed `AccountIdentityStore`

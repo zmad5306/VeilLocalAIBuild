@@ -681,11 +681,13 @@ fn openapi_document_declares_bearer_security_scheme_and_error_codes() -> TestRes
         ErrorCode::Unauthorized,
         ErrorCode::VerificationFailed,
         ErrorCode::InvalidInput,
+        ErrorCode::TooManyRequests,
+        ErrorCode::DpopDeviceMismatch,
         ErrorCode::Internal,
     ];
     check(
-        all_codes.len() == 14,
-        "expected exactly 14 ErrorCode enum entries",
+        all_codes.len() == 16,
+        "expected exactly 16 ErrorCode enum entries",
     )?;
     for code in all_codes {
         let required = code.as_str();
@@ -948,6 +950,36 @@ fn expected_response_statuses(method: &str, path: &str) -> &'static [&'static st
         ("POST", "/v1/identity/roster") => &["201", "400", "401", "403", "404", "409"],
         // Issue #91 — latest verified roster read: 404 when unknown.
         ("GET", "/v1/identity/roster/{user}") => &["200", "400", "401", "403", "404"],
+        // Issue #76 — Argon2id registration: 201 on success, 400 for malformed
+        // input, 401/403 reserved by the global 400/401/403 rule, 409 on a
+        // duplicate handle, 429 when the per-IP/per-handle failure budget is
+        // exhausted.
+        ("POST", "/v1/auth/register") => &["201", "400", "401", "403", "409", "429"],
+        // Issue #76 — Argon2id login: 200 on success, 400 for malformed input,
+        // 401 on a wrong password or unknown handle (no existence oracle),
+        // 403 reserved by the global 400/401/403 rule, 429 when the failure
+        // budget is exhausted.
+        ("POST", "/v1/auth/login") => &["200", "400", "401", "403", "429"],
+        // Issue #76 — session rotation: 200 on success, 400 for a malformed
+        // body, 401 when the presented session token is missing/expired, 403
+        // reserved by the global 400/401/403 rule.
+        ("POST", "/v1/auth/refresh") => &["200", "400", "401", "403"],
+        // Issue #76 — session revocation: 204 on success, 400 for a
+        // malformed body, 401 when the session token is missing/expired, 403
+        // reserved by the global 400/401/403 rule.
+        ("POST", "/v1/auth/logout") => &["204", "400", "401", "403"],
+        // Issue #76 — TOTP seed mint: 200 on success, 400 for a malformed
+        // body, 401 when the session token is missing/expired, 403 reserved by
+        // the global 400/401/403 rule.
+        ("POST", "/v1/auth/totp/enroll") => &["200", "400", "401", "403"],
+        // Issue #76 — TOTP enrollment confirmation: 200 on success, 400 for a
+        // malformed body, 401 when the session token is missing/expired, 403
+        // reserved by the global 400/401/403 rule.
+        ("POST", "/v1/auth/totp/confirm") => &["200", "400", "401", "403"],
+        // Issue #76 — step-up token mint: 200 on success, 400 for a malformed
+        // body or out-of-bounds TTL, 401 when the session token is
+        // missing/expired, 403 reserved by the global 400/401/403 rule.
+        ("POST", "/v1/auth/totp/step-up") => &["200", "400", "401", "403"],
         _ => &[],
     }
 }
