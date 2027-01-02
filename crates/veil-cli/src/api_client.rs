@@ -41,6 +41,12 @@ pub mod auth_routes {
 /// Header name carrying a single-use TOTP step-up token.
 const STEP_UP_HEADER_NAME: &str = "x-veil-step-up";
 
+/// Hard ceiling on any buffered auth response body (64 KiB). Responses larger
+/// than this are rejected before the body is fully read; the check is enforced
+/// both via `Content-Length` and by aborting the streamed read the moment the
+/// accumulated buffer exceeds the ceiling.
+const MAX_AUTH_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// Validate a base server URL: must be an absolute `http`/`https` URL with a
 /// host and no embedded userinfo (credentials). The offending value is never
 /// echoed.
@@ -59,6 +65,14 @@ fn validate_base_url(base_url: &str) -> Result<reqwest::Url> {
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(CliError::InvalidConfig("embedded-base-url-userinfo"));
+    }
+    // A base URL carrying a query string or fragment would be silently
+    // discarded by origin-form path joining; reject it explicitly.
+    if url.query().is_some() {
+        return Err(CliError::InvalidConfig("base-url-query"));
+    }
+    if url.fragment().is_some() {
+        return Err(CliError::InvalidConfig("base-url-fragment"));
     }
     // Origin-only policy: a base URL carrying a non-`/` path prefix would be
     // silently discarded by origin-form path joining. Reject it explicitly so
@@ -187,7 +201,12 @@ impl fmt::Debug for ApiClientConfig {
 
 /// Build a `reqwest::Client` honouring the custom-CA-only trust policy.
 fn build_http_client(config: &ApiClientConfig) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder()
+        // Never follow redirects: auth requests must not re-POST credentials or
+        // forward X-Veil-DPoP / X-Veil-Step-Up headers to a redirect target.
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30));
     match &config.custom_ca_pem {
         Some(pem) => {
             // Custom bundle is the ONLY trust anchor: system roots are never
@@ -221,13 +240,28 @@ async fn map_response(
 ) -> Result<serde_json::Value> {
     let status = response.status();
     let code = status.as_u16();
+    // Bound the buffered body: reject early on an oversized Content-Length,
+    // then stream chunks into a zeroizing buffer, aborting the moment the
+    // accumulated size exceeds the ceiling. Never fall back to an unbounded
+    // `response.bytes()`.
+    if let Some(len) = response.content_length() {
+        if len > MAX_AUTH_RESPONSE_BYTES as u64 {
+            return Err(CliError::verification_failed("response-too-large"));
+        }
+    }
+    let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    let mut body = response;
+    loop {
+        let chunk = body.chunk().await.map_err(|_| CliError::TransportFailed)?;
+        let Some(chunk) = chunk else { break };
+        buf.extend_from_slice(&chunk);
+        if buf.len() > MAX_AUTH_RESPONSE_BYTES {
+            return Err(CliError::verification_failed("response-too-large"));
+        }
+    }
     // Body is only inspected for its stable machine-readable error code; the
     // raw body is never surfaced.
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| CliError::TransportFailed)?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    let json: serde_json::Value = serde_json::from_slice(&buf).unwrap_or(serde_json::Value::Null);
     let error_code = json
         .get("error")
         .and_then(serde_json::Value::as_str)
@@ -372,8 +406,9 @@ impl VeilApiClient {
                 .bootstrap_bearer
                 .as_ref()
                 .ok_or(CliError::InvalidConfig("missing-bootstrap-bearer"))?;
-            let bearer = HeaderValue::from_str(&format!("Bearer {}", bearer_raw.as_str()))
+            let mut bearer = HeaderValue::from_str(&format!("Bearer {}", bearer_raw.as_str()))
                 .map_err(|_| CliError::dpop_rejected("invalid-bearer-header"))?;
+            bearer.set_sensitive(true);
             map.append(auth_name, bearer);
             // Bootstrap login carries exactly one Authorization header and no
             // session X-Veil-DPoP proof.
@@ -388,20 +423,25 @@ impl VeilApiClient {
                 return Err(CliError::dpop_rejected("missing-bearer-token"));
             }
             let proof = self.sign_proof(method, path, query, body)?;
-            let bearer = HeaderValue::from_str(&format!("Bearer {}", self.access_token.as_str()))
-                .map_err(|_| CliError::dpop_rejected("invalid-bearer-header"))?;
-            let dpop = HeaderValue::from_str(&proof)
+            let mut bearer =
+                HeaderValue::from_str(&format!("Bearer {}", self.access_token.as_str()))
+                    .map_err(|_| CliError::dpop_rejected("invalid-bearer-header"))?;
+            bearer.set_sensitive(true);
+            let mut dpop = HeaderValue::from_str(&proof)
                 .map_err(|_| CliError::dpop_rejected("invalid-dpop-header"))?;
+            dpop.set_sensitive(true);
             let dpop_name = HeaderName::from_bytes(DPOP_HEADER_NAME.as_bytes())
                 .map_err(|_| CliError::dpop_rejected("invalid-header-name"))?;
             map.append(auth_name, bearer);
             map.append(dpop_name, dpop);
-            // Duplicate-header rejection preflight (fails closed before sending).
-            let pairs: Vec<(String, Vec<u8>)> = map
-                .iter()
-                .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
-                .collect();
-            dpop::extract_single_headers(pairs)?;
+            // Duplicate-header rejection preflight (fails closed before
+            // sending). Borrowing count checks only — no unzeroized heap
+            // copies of header values are ever allocated.
+            if map.get_all(dpop::AUTHORIZATION_HEADER_NAME).iter().count() != 1
+                || map.get_all(DPOP_HEADER_NAME).iter().count() != 1
+            {
+                return Err(CliError::dpop_rejected("duplicate-auth-header"));
+            }
         }
         Ok(map)
     }
@@ -430,13 +470,25 @@ impl VeilApiClient {
         method: reqwest::Method,
         path: &str,
         query: Option<&str>,
-        body: Vec<u8>,
+        body: Zeroizing<Vec<u8>>,
         bootstrap: bool,
     ) -> Result<serde_json::Value> {
-        self.ensure_session_active()?;
+        // NOTE: no unconditional `ensure_session_active()` here — the bootstrap
+        // login path must work while the vault session is still locked (Step 1
+        // precedes Step 3 unlock). [`Self::build_auth_headers`] fails closed
+        // for every non-bootstrap operation instead.
         let url = self.resolve_url(path, query)?;
         let headers = self.build_auth_headers(method.as_str(), path, query, &body, bootstrap)?;
-        let request = self.http.request(method, url).headers(headers).body(body);
+        // reqwest 0.12's `Body` only implements `From<Vec<u8>>` (not
+        // `From<Zeroizing<Vec<u8>>>`), so the zeroizing buffer is handed over
+        // as a plain `Vec<u8>` at this final serialization boundary; the
+        // transport copies it into the request body and the local zeroizing
+        // buffer is dropped/zeroized by its own `Drop` impl.
+        let request = self
+            .http
+            .request(method, url)
+            .headers(headers)
+            .body(body.to_vec());
         let response = request
             .send()
             .await
@@ -503,7 +555,13 @@ impl VeilApiClient {
         let bytes = serde_json::to_vec(&body)
             .map_err(|_| CliError::verification_failed("serialize-login-body"))?;
         let json = self
-            .send_authenticated(reqwest::Method::POST, auth_routes::LOGIN, None, bytes, true)
+            .send_authenticated(
+                reqwest::Method::POST,
+                auth_routes::LOGIN,
+                None,
+                Zeroizing::new(bytes),
+                true,
+            )
             .await?;
         let token = Self::extract_token(&json)?;
         self.set_access_token(token);
@@ -523,7 +581,7 @@ impl VeilApiClient {
             reqwest::Method::POST,
             auth_routes::TOTP_CONFIRM,
             None,
-            bytes,
+            Zeroizing::new(bytes),
             false,
         )
         .await
@@ -550,7 +608,7 @@ impl VeilApiClient {
             reqwest::Method::POST,
             auth_routes::TOTP_STEP_UP,
             None,
-            bytes,
+            Zeroizing::new(bytes),
             false,
         )
         .await
@@ -572,8 +630,10 @@ impl VeilApiClient {
             Some(code) => serde_json::json!({ "code": code.as_str() }),
             None => serde_json::json!({}),
         };
-        let bytes = serde_json::to_vec(&body)
-            .map_err(|_| CliError::verification_failed("serialize-refresh-body"))?;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&body)
+                .map_err(|_| CliError::verification_failed("serialize-refresh-body"))?,
+        );
         let mut headers =
             self.build_auth_headers("POST", auth_routes::REFRESH, None, &bytes, false)?;
         if let Some(step_up) = step_up {
@@ -582,8 +642,9 @@ impl VeilApiClient {
             }
             let name = HeaderName::from_bytes(STEP_UP_HEADER_NAME.as_bytes())
                 .map_err(|_| CliError::dpop_rejected("invalid-header-name"))?;
-            let value = HeaderValue::from_str(step_up)
+            let mut value = HeaderValue::from_str(step_up)
                 .map_err(|_| CliError::dpop_rejected("invalid-step-up-header"))?;
+            value.set_sensitive(true);
             headers.append(name, value);
         }
         let url = self.resolve_url(auth_routes::REFRESH, None)?;
@@ -591,7 +652,9 @@ impl VeilApiClient {
             .http
             .post(url)
             .headers(headers)
-            .body(bytes)
+            // See `send_authenticated`: `Body: From<Vec<u8>>` is the only
+            // byte-buffer conversion reqwest 0.12 offers.
+            .body(bytes.to_vec())
             .send()
             .await
             .map_err(|_| CliError::TransportFailed)?;
@@ -623,8 +686,10 @@ impl VeilApiClient {
             Some(code) => serde_json::json!({ "code": code.as_str() }),
             None => serde_json::json!({}),
         };
-        let bytes = serde_json::to_vec(&body)
-            .map_err(|_| CliError::verification_failed("serialize-logout-body"))?;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&body)
+                .map_err(|_| CliError::verification_failed("serialize-logout-body"))?,
+        );
         let mut headers =
             self.build_auth_headers("POST", auth_routes::LOGOUT, None, &bytes, false)?;
         if let Some(step_up) = step_up {
@@ -633,8 +698,9 @@ impl VeilApiClient {
             }
             let name = HeaderName::from_bytes(STEP_UP_HEADER_NAME.as_bytes())
                 .map_err(|_| CliError::dpop_rejected("invalid-header-name"))?;
-            let value = HeaderValue::from_str(step_up)
+            let mut value = HeaderValue::from_str(step_up)
                 .map_err(|_| CliError::dpop_rejected("invalid-step-up-header"))?;
+            value.set_sensitive(true);
             headers.append(name, value);
         }
         let url = self.resolve_url(auth_routes::LOGOUT, None)?;
@@ -642,7 +708,9 @@ impl VeilApiClient {
             .http
             .post(url)
             .headers(headers)
-            .body(bytes)
+            // See `send_authenticated`: `Body: From<Vec<u8>>` is the only
+            // byte-buffer conversion reqwest 0.12 offers.
+            .body(bytes.to_vec())
             .send()
             .await
             .map_err(|_| CliError::TransportFailed)?;
@@ -674,20 +742,14 @@ mod tests {
     use zeroize::Zeroizing;
 
     fn config(base: &str) -> ApiClientConfig {
-        // `expect` is denied crate-wide (workspace lints), even in tests; use a
-        // match so no suppression is needed.
+        // `expect` is denied crate-wide (workspace lints), even in tests; the
+        // `clippy::panic` allow is scoped to this single test-fixture seam.
+        #[allow(clippy::panic)]
         match ApiClientConfig::new(base, None, "device-alpha") {
             Ok(cfg) => cfg,
-            Err(_) => unreachable_config(),
-        }
-    }
-
-    fn unreachable_config() -> ApiClientConfig {
-        // Only reached if `config()` is ever called with an invalid base; fail
-        // closed with a minimal valid config rather than panicking.
-        match ApiClientConfig::new("https://example.com", None, "device-alpha") {
-            Ok(cfg) => cfg,
-            Err(_) => unreachable_config(),
+            Err(_) => {
+                panic!("test fixture config must be valid");
+            }
         }
     }
 
@@ -810,18 +872,12 @@ mod tests {
             .status(status)
             .header("content-type", "application/json")
             .body(body.as_bytes().to_vec());
+        #[allow(clippy::panic)]
         match built {
             Ok(built) => reqwest::Response::from(built),
-            Err(_) => unreachable_response(),
-        }
-    }
-
-    fn unreachable_response() -> reqwest::Response {
-        // Only reached if the static builder above ever fails; fail closed with
-        // a minimal 500 response rather than panicking.
-        match axum::http::Response::builder().status(500).body(Vec::new()) {
-            Ok(built) => reqwest::Response::from(built),
-            Err(_) => unreachable_response(),
+            Err(_) => {
+                panic!("test response builder must accept a static status/body");
+            }
         }
     }
 

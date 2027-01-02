@@ -755,11 +755,17 @@ async fn locked_and_expired_sessions_fail_closed() -> TestResult {
     let pw = Zeroizing::new("secret-password".to_owned());
     let code = Zeroizing::new("123456".to_owned());
 
-    // Locked session rejects every operation before any request is sent.
+    // Locked session rejects every post-unlock operation before any request is
+    // sent. NOTE: the bootstrap login path is intentionally exempt — Step 1
+    // precedes Step 3 unlock, so `login` must reach the network while the
+    // vault session is still locked.
     check_eq(
         client.login("alice", &pw).await.err(),
-        Some(CliError::VaultSessionLocked),
-        "locked login",
+        Some(CliError::ApiError {
+            status: 401,
+            code: "UNAUTHORIZED".into(),
+        }),
+        "locked bootstrap login reaches the network (Step 1 precedes Step 3)",
     )?;
     check_eq(
         client.confirm_totp(&code).await.err(),
