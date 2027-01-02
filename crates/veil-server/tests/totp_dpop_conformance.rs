@@ -652,6 +652,29 @@ async fn conf_cross_account_expired_step_up_non_pruning(backend: &Backend) -> Te
     // Wait past the 1s TTL so the calling account's row is expired.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
+    // Cross-account non-pruning invariant: the second account (still at zero
+    // active tokens) attempts to mint the SAME `hash_a`. Because mint-time
+    // pruning is strictly account-scoped on BOTH backends (InMemory retain
+    // `record.account_id != account_id || ...`; PostgreSQL
+    // `DELETE ... WHERE account_id = $1`), the calling account's expired row
+    // survives, and the global `UNIQUE (token_hash)` constraint fails the
+    // second account's mint closed with Conflict. If either backend regressed
+    // to global pruning, this assertion fails.
+    let cross_err = backend
+        .totp
+        .mint_step_up_token(backend.second_account_id, &hash_a, 60)
+        .await
+        .err()
+        .ok_or_else(|| {
+            TestFailure(
+                "cross-account duplicate hash was accepted (expired row was pruned globally)"
+                    .into(),
+            )
+        })?;
+    if cross_err.code() != ErrorCode::Conflict {
+        return fail("cross-account duplicate hash did not map to Conflict");
+    }
+
     // The second account's capacity is saturated entirely with 60-second-TTL
     // tokens (no sleep between fills and overflow), then the calling account's
     // own mint-time prune is exercised on its expired row, and finally the
@@ -715,21 +738,18 @@ async fn conf_per_user_expiry_frees_capacity(backend: &Backend) -> TestResult {
     // parallel test cannot interfere with shared PostgreSQL rows.
     let _guard = global_prune_lock().write().await;
 
-    // Fill the calling account's active-token capacity with 60-second-TTL
+    // Fill the calling account's active-token capacity with short-TTL (3s)
     // tokens. The per-user mint-time prune must free the capacity once they
     // expire, WITHOUT any call to `prune_expired_step_up_tokens`.
     //
-    // The fill tokens use the maximum 60s TTL (not 1s) so the "bound is
-    // enforced" assertion is deterministic under load: with a 1s TTL, a slow
-    // or loaded host could let the fill loop cross a wall-clock second
-    // boundary, expire some fill tokens, and let the overflow mint succeed
-    // (correctly) — making the bound assertion flaky. The 60s TTL guarantees
-    // every fill token is still active at the overflow check.
+    // The 3s TTL (not 60s, not 1s) keeps the bound assertion deterministic
+    // under load while still guaranteeing every fill token is expired by the
+    // time the post-sleep overflow mint runs (ttl + 1s of headroom).
     for i in 0..MAX_ACTIVE_STEP_UP_TOKENS_PER_USER as u8 {
         let hash = test_token_hash(b'a' + i)?;
         backend
             .totp
-            .mint_step_up_token(backend.account_id, &hash, 60)
+            .mint_step_up_token(backend.account_id, &hash, 3)
             .await
             .map_err(|err| TestFailure(format!("capacity fill mint failed: {err}")))?;
     }
@@ -744,25 +764,16 @@ async fn conf_per_user_expiry_frees_capacity(backend: &Backend) -> TestResult {
     if err.code() != ErrorCode::Conflict {
         return fail("active-token bound did not map to Conflict");
     }
-    // Expiry pruning frees capacity: a prune at a time past every token's
-    // expiry frees all of them, after which the previously-rejected overflow
-    // mint succeeds without any global far-future prune. The prune instant is
-    // capped at a safely representable epoch second (bigint + PostgreSQL
-    // `timestamp` domain), mirroring the existing bound test.
-    let prune_time = 8_000_000_000_000u64;
-    let pruned = backend
-        .totp
-        .prune_expired_step_up_tokens(prune_time)
-        .await
-        .map_err(|err| TestFailure(format!("prune failed: {err}")))?;
-    if pruned < MAX_ACTIVE_STEP_UP_TOKENS_PER_USER as u64 {
-        return fail("pruning did not free all expired tokens");
-    }
+    // Expiry pruning frees capacity: once every fill token has expired (ttl +
+    // 1s of wall-clock headroom), the calling account's own mint-time prune
+    // frees the capacity and the previously-rejected overflow mint succeeds —
+    // with NO call to `prune_expired_step_up_tokens` anywhere in this body.
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
     backend
         .totp
         .mint_step_up_token(backend.account_id, &overflow, 60)
         .await
-        .map_err(|err| TestFailure(format!("post-prune capacity mint failed: {err}")))?;
+        .map_err(|err| TestFailure(format!("post-expiry capacity mint failed: {err}")))?;
     Ok(())
 }
 
