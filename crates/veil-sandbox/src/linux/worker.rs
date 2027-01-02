@@ -126,34 +126,17 @@ impl Drop for LinuxNamespaceWorker {
 }
 
 fn kill_child(pid: i32) -> Result<()> {
-    // `kill` takes a process id by value; SIGKILL is a valid signal constant
-    // and no pointer arguments are involved.
-    let rc = namespaces::kill_raw(pid, namespaces::SIGKILL);
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
+    namespaces::kill_pid(pid)
 }
 
 fn wait_status(pid: i32) -> Option<i32> {
-    let mut status: i32 = 0;
-    // `waitpid` writes the exit status into the caller-provided integer; the
-    // pid and options are valid values for this call.
-    let rc = namespaces::waitpid_raw(pid, &mut status as *mut i32, 0);
-    if rc < 0 {
-        return None;
-    }
-    if status & 0x7F != 0 {
-        Some(status & 0x7F)
-    } else {
-        Some((status >> 8) & 0xFF)
-    }
+    namespaces::wait_status(pid)
 }
 
 /// Adopt a raw fd into a streaming file handle exactly once.
 pub(crate) fn adopt_fd(fd: std::os::unix::io::RawFd) -> Result<std::fs::File> {
     // The fd is owned by this process and is transferred into an `OwnedFd`
     // exactly once here, so it is closed exactly once.
-    let owned = namespaces::adopt_fd_owned(fd);
+    let owned = ffi::adopt_fd_owned(fd);
     Ok(std::fs::File::from(owned))
 }

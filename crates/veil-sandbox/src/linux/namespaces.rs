@@ -26,9 +26,14 @@
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Raw file-descriptor integer type used across the namespace spawn seam.
+pub(crate) type RawFd = std::os::unix::io::RawFd;
+
+/// Signal constant used to terminate the confined child (`SIGKILL`).
+pub(crate) const SIGKILL: i32 = libc::SIGKILL;
 
 use crate::error::{Result, SandboxError};
 use crate::linux::ffi;
@@ -237,8 +242,8 @@ fn run_child_confinement(executable: &str, max_scratch_bytes: u64, root: &Path) 
 /// Write the child's own uid/gid mappings so the unprivileged user
 /// namespace is usable from inside.
 fn write_uid_gid_maps() -> Result<()> {
-    let uid = getuid();
-    let gid = getgid();
+    let uid = ffi::getuid_raw();
+    let gid = ffi::getgid_raw();
     let map = format!("0 {uid} 1\n");
     write_proc_map("/proc/self/uid_map", &map)?;
     let map = format!("0 {gid} 1\n");
@@ -370,7 +375,7 @@ fn clone_child(executable: &str, max_scratch_bytes: u64, root: &Path) -> Result<
             // The boxed context is reclaimed exactly once on the failure
             // path; the child never started, so no other thread can access
             // it.
-            drop_child_context_ptr(ctx_ptr);
+            ffi::drop_child_context_ptr(ctx_ptr);
             return Err(err);
         }
     };
@@ -405,7 +410,7 @@ extern "C" fn child_entry(ctx_ptr: *mut std::ffi::c_void) -> i32 {
     // The pointer is a live boxed context owned uniquely by this child
     // process (the clone created a fresh address space for it); it is
     // reclaimed exactly once here.
-    let ctx = take_child_context_ptr(ctx_ptr);
+    let ctx = ffi::take_child_context_ptr(ctx_ptr);
     let result = run_child_confinement(&ctx.executable, ctx.max_scratch_bytes, &ctx.root);
     let status: u8 = u8::try_from(if result.is_ok() {
         0
@@ -431,7 +436,7 @@ fn write_status_byte(fd: RawFd, status: u8) -> Result<()> {
 fn adopt_fd(fd: RawFd) -> Result<std::fs::File> {
     // The fd is owned by this process and is transferred into an `OwnedFd`
     // exactly once here, so it is closed exactly once.
-    let owned = adopt_fd_owned(fd);
+    let owned = ffi::adopt_fd_owned(fd);
     Ok(std::fs::File::from(owned))
 }
 
@@ -439,28 +444,30 @@ fn pipe_cloexec() -> Result<(RawFd, RawFd)> {
     let mut fds = [0i32; 2];
     // `pipe2` writes two valid fds into the caller-provided array; the array
     // outlives the call and the kernel validates the flags.
-    let rc = pipe2_cloexec(fds.as_mut_ptr());
+    let rc = ffi::pipe2_cloexec(fds.as_mut_ptr());
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok((fds[0], fds[1]))
 }
 
-fn kill_pid(pid: i32) -> Result<()> {
+/// Terminate the confined child with `SIGKILL` (safe libc binding).
+pub(crate) fn kill_pid(pid: i32) -> Result<()> {
     // `kill` takes a process id by value; SIGKILL is a valid signal constant
     // and no pointer arguments are involved.
-    let rc = kill_raw(pid, SIGKILL);
+    let rc = ffi::kill_raw(pid, SIGKILL);
     if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
 }
 
-fn wait_status(pid: i32) -> Option<i32> {
+/// Reap the confined child and return its exit status (safe libc binding).
+pub(crate) fn wait_status(pid: i32) -> Option<i32> {
     let mut status: i32 = 0;
     // `waitpid` writes the exit status into the caller-provided integer; the
     // pid and options are valid values for this call.
-    let rc = waitpid_raw(pid, &mut status as *mut i32, 0);
+    let rc = ffi::waitpid_raw(pid, &mut status as *mut i32, 0);
     if rc < 0 {
         return None;
     }
@@ -473,14 +480,10 @@ fn wait_status(pid: i32) -> Option<i32> {
 
 /// Compute the top-of-stack pointer for the child's clone stack.
 ///
-/// # Safety of the pointer arithmetic
-///
 /// The returned pointer is `base.add(len)`, which is in-bounds for the
 /// allocation (`len` past the base is the one-past-end pointer, which is
 /// valid to form). The caller keeps the allocation alive for the duration
 /// of the clone call.
 fn stack_top_ptr(base: *mut u8, len: usize) -> u64 {
-    // `base` is a live allocation of `len` bytes; `add(len)` forms the valid
-    // one-past-the-end pointer required by the clone ABI.
-    stack_top_u64(base, len)
+    ffi::stack_top_u64(base, len)
 }
