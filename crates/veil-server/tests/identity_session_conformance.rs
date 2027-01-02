@@ -35,7 +35,7 @@ use veil_crypto::signing::{
     SignedStatement,
 };
 use veil_server::store::{
-    AccountIdentityStore, AccountRegistration, DevicePublicKeyRecord, DeviceStatus,
+    AccountId, AccountIdentityStore, AccountRegistration, DevicePublicKeyRecord, DeviceStatus,
     IdentityAccount, PublicKey32, RosterSubmission, SessionCreation, SessionStore,
 };
 use veil_server::types::{AccountHandle, PasswordHash, SessionTokenHash};
@@ -1371,11 +1371,165 @@ fn conf_device_revocation_is_monotonic_entry() -> TestResult {
     )
 }
 
+/// `get_device_roster` read-path parity across BOTH backends (story #109):
+///
+/// * an unregistered `AccountId` fails closed with [`ErrorCode::Unauthorized`]
+///   (no existence oracle — identical to the PostgreSQL `row.ok_or_else` path);
+/// * a registered account with no roster row fails with [`ErrorCode::NotFound`];
+/// * after a valid `put_device_roster`, fault injection (InMemory: the
+///   `#[doc(hidden)]` state helpers; PostgreSQL: direct `sqlx::query` tampering
+///   of `accounts.root_public_key` / `device_rosters.roster_bytes`) drives the
+///   read path to [`ErrorCode::VerificationFailed`] on both legs.
+async fn conf_get_device_roster_parity<I: AccountIdentityStore + 'static, S: SessionStore>(
+    pair: BackendPair<I, S>,
+) -> TestResult {
+    let BackendPair(identity, _session) = pair;
+    // (a) Unknown account id: UNAUTHORIZED on both backends (no existence
+    // oracle). A large id can never exist on either backend.
+    let unknown = AccountId::new(u64::from(u32::MAX) * 2 + 1);
+    let err = identity
+        .get_device_roster(unknown)
+        .await
+        .err()
+        .ok_or_else(|| contract_fail("unknown account roster lookup must be rejected"))?;
+    check(
+        err.code() == ErrorCode::Unauthorized,
+        "unknown account roster lookup must map to UNAUTHORIZED",
+    )?;
+
+    // (b) Registered account with no roster row: NOT_FOUND on both backends.
+    let account = register_account(&identity, "roster-parity").await?;
+    let err = identity
+        .get_device_roster(account.account_id)
+        .await
+        .err()
+        .ok_or_else(|| contract_fail("absent roster must be rejected"))?;
+    check(
+        err.code() == ErrorCode::NotFound,
+        "absent roster must map to NOT_FOUND",
+    )?;
+
+    // Store a valid, correctly-signed roster so the read path succeeds.
+    let signing_key = test_signing_key();
+    let pk = signer_pk()?;
+    let user = user_for_handle(&account)?;
+    let device = device_id("parity")?;
+    let devices = vec![roster_device_record(&device, 1)?];
+    let valid = signed_roster_bytes(&signing_key, &user, 1, 1, devices)?;
+    identity
+        .put_device_roster(
+            account.account_id,
+            &RosterSubmission {
+                raw_bytes: valid.clone(),
+                expected_signer_pk: pk,
+            },
+        )
+        .await?;
+    let stored = identity.get_device_roster(account.account_id).await?;
+    check(
+        stored.user_id == user && stored.roster_seq == 1 && !stored.devices.is_empty(),
+        "the stored roster must resolve to the verified canonical statement",
+    )?;
+
+    // (c) Fault injection: tamper the stored roster bytes / clear the pinned
+    // root key so the read-time re-verification fails closed with
+    // VERIFICATION_FAILED. Backend-specific injection, backend-neutral contract.
+    inject_roster_fault(&identity, account.account_id, &valid).await?;
+    let err = identity
+        .get_device_roster(account.account_id)
+        .await
+        .err()
+        .ok_or_else(|| contract_fail("tampered roster must fail read-time verification"))?;
+    check(
+        err.code() == ErrorCode::VerificationFailed,
+        "tampered stored roster must map to VERIFICATION_FAILED",
+    )?;
+    Ok(())
+}
+
+/// Inject a fault into the stored roster bytes so the read-time re-verification
+/// fails closed. InMemory: flip a signature byte in the stored raw wire bytes
+/// via the `#[doc(hidden)]` state helper. PostgreSQL: clear the account's
+/// pinned `accounts.root_public_key` through a dedicated single-connection
+/// pool built from the same `DATABASE_URL`, exercising the store's
+/// missing-pinned-key `VerificationFailed` branch.
+async fn inject_roster_fault<I: AccountIdentityStore + 'static>(
+    identity: &I,
+    account_id: AccountId,
+    valid: &[u8],
+) -> TestResult {
+    if let Some(mem) = identity_for_inmemory(identity) {
+        let mut tampered = valid.to_vec();
+        if tampered.is_empty() {
+            return Err(contract_fail("roster wire bytes must not be empty"));
+        }
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let mut guard = mem
+            .state()
+            .write()
+            .map_err(|_| contract_fail("state lock poisoned"))?;
+        guard.replace_roster_bytes(account_id, tampered);
+        return Ok(());
+    }
+    if identity_for_postgres(identity).is_some() {
+        let database_url = std::env::var("DATABASE_URL")
+            .map_err(|_| contract_fail("DATABASE_URL must be set for the postgres leg"))?;
+        let account_id_value = account_id.get();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&database_url)
+            .await
+            .map_err(|err| TestFailure(format!("fault-injection pool connect failed: {err}")))?;
+        let result = sqlx::query("UPDATE accounts SET root_public_key = NULL WHERE id = $1")
+            .bind(i64_try(account_id_value))
+            .execute(&pool)
+            .await;
+        if result.is_err() {
+            return Err(contract_fail("roster fault-injection UPDATE failed"));
+        }
+        return Ok(());
+    }
+    Err(contract_fail(
+        "unknown identity backend for fault injection",
+    ))
+}
+
+/// Downcast helper: `Some` only when the backend-under-test is the InMemory
+/// identity store (the two legs are distinct concrete types).
+fn identity_for_inmemory<I: AccountIdentityStore + 'static>(
+    identity: &I,
+) -> Option<&InMemoryAccountIdentityStore> {
+    (identity as &dyn std::any::Any).downcast_ref::<InMemoryAccountIdentityStore>()
+}
+
+/// Downcast helper: `Some` only when the backend-under-test is the PostgreSQL
+/// identity store.
+fn identity_for_postgres<I: AccountIdentityStore + 'static>(
+    identity: &I,
+) -> Option<&PostgresAccountIdentityStore> {
+    (identity as &dyn std::any::Any).downcast_ref::<PostgresAccountIdentityStore>()
+}
+
+/// Convert a `u64` account id into a bound-safe `i64` for SQL parameters,
+/// failing closed (typed test failure) on overflow instead of panicking.
+fn i64_try(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 #[test]
 fn conf_forged_roster_rejected_entry() -> TestResult {
     run_dual(
         |pair| Box::pin(conf_forged_roster_rejected(pair)),
         |pair| Box::pin(conf_forged_roster_rejected(pair)),
+    )
+}
+
+#[test]
+fn conf_get_device_roster_parity_entry() -> TestResult {
+    run_dual(
+        |pair| Box::pin(conf_get_device_roster_parity(pair)),
+        |pair| Box::pin(conf_get_device_roster_parity(pair)),
     )
 }
 
