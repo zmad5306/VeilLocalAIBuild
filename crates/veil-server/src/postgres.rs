@@ -1020,6 +1020,14 @@ impl crate::store::IdentityStore for PostgresIdentityStore {
         // wrong-key statements never mutate state.
         let statement = verify_device_roster_input(raw_bytes, expected_root_pk)?;
         validate_root_pk(expected_root_pk)?;
+        // Shared monotonicity floor (identical to the account-scoped
+        // `validate_roster_binding` rule): generation 0 and sequence 0 are
+        // reserved for the "unpinned" state and can never anchor a real
+        // identity chain, so they are rejected BEFORE any transaction opens.
+        check_roster_monotonic(None, statement.roster_seq)?;
+        if statement.root_generation < 1 {
+            return Err(crate::store::invalid_input());
+        }
         let generation = i64_try(statement.root_generation)?;
         let roster_seq = i64_try(statement.roster_seq)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;

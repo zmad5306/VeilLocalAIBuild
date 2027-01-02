@@ -390,6 +390,37 @@ async fn conf_weak_root_and_bad_generation_rejected(store: &dyn DynIdentityStore
         format!("all-zero root_pk must be INVALID_INPUT, got {}", err.code()),
     )?;
 
+    // A signed roster bound to root_generation = 0 is rejected even when the
+    // caller supplies the all-zero expected root key: generation 0 is reserved
+    // for the "unpinned" state and can never anchor a real identity chain.
+    let signer = signer_from_seed(0x45);
+    let raw_gen_zero = signed_roster_bytes(&signer, &user, 0, 1, 1)?;
+    let err = store
+        .put_device_roster(&user, &raw_gen_zero, &signer_pk(&signer))
+        .await
+        .err()
+        .ok_or_else(|| fail("roster with root_generation = 0 must be rejected"))?;
+    check(
+        err.code() == ErrorCode::InvalidInput,
+        format!(
+            "roster with root_generation = 0 must be INVALID_INPUT, got {}",
+            err.code()
+        ),
+    )?;
+    // Zero leakage: the rejected roster left no state behind.
+    let err = store
+        .get_latest_device_roster(&user)
+        .await
+        .err()
+        .ok_or_else(|| fail("rejected generation-0 roster must leak zero state"))?;
+    check(
+        err.code() == ErrorCode::NotFound,
+        format!(
+            "rejected generation-0 roster must leave the roster empty, got {}",
+            err.code()
+        ),
+    )?;
+
     // root_generation < 1 is out of domain.
     let signer = signer_from_seed(0x43);
     let err = store

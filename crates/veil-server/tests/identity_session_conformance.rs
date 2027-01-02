@@ -1432,3 +1432,48 @@ fn conf_suite_has_zero_ignore_carve_outs() -> TestResult {
     )?;
     Ok(())
 }
+
+/// Fail-closed merge guard: no unresolved `git merge` conflict markers may
+/// exist anywhere in the `veil-server` crate sources. This guards the union
+/// resolution of the `origin/main` (#91 user-scoped `IdentityStore`) vs
+/// story #94 (account-scoped `AccountIdentityStore`/`SessionStore`) merge —
+/// deleting either side of that union must be caught here, not in production.
+/// Marker patterns are assembled at runtime so this guard's own source never
+/// matches them literally.
+#[test]
+fn conf_crate_sources_have_zero_conflict_markers() -> TestResult {
+    let marker_start = concat!("<", "<", "<", "<", "<", "<", "<").to_string();
+    let marker_middle = format!("{}{}{}", "=", "=", "=");
+    let marker_end = format!("{}{}{}{}{}{}{}", ">", ">", ">", ">", ">", ">", ">");
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = manifest_dir.join("src");
+    let mut scanned = 0usize;
+    let mut stack = vec![src_dir];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|err| TestFailure(format!("failed to read crate sources: {err}")))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| TestFailure(format!("failed to read entry: {err}")))?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                scanned += 1;
+                let source = std::fs::read_to_string(&path).map_err(|err| {
+                    TestFailure(format!("failed to read {}: {err}", path.display()))
+                })?;
+                check(
+                    !source.contains(&marker_start)
+                        && !source.contains(&marker_middle)
+                        && !source.contains(&marker_end),
+                    "unresolved merge conflict markers found in crate sources",
+                )?;
+            }
+        }
+    }
+    check(
+        scanned > 0,
+        "conflict-marker guard must scan at least one source file",
+    )?;
+    Ok(())
+}

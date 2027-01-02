@@ -21,9 +21,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use veil_core::{DeviceId, ResourceId, WorkspaceId, MAX_ID_LEN};
-
-use veil_core::UserId;
+use veil_core::{DeviceId, ResourceId, UserId, WorkspaceId, MAX_ID_LEN};
 use veil_crypto::signing::{
     BlobFreshnessCommitment as SignedBlobCommitment, DeviceRosterStatement,
     DeviceStatus as WireDeviceStatus, SignedStatement, WorkspaceAuthorityStatement,

@@ -562,12 +562,15 @@ impl KeyVaultStore for InMemoryKeyVaultStore {
     }
 }
 
-/// In-memory [`AccountIdentityStore`] backend used for tests and local parity
-/// runs.
+/// In-memory [`crate::store::IdentityStore`] backend (main #91 user-scoped
+/// surface: pinned identity root keys + strictly monotonic signed device
+/// rosters keyed by [`UserId`]).
 ///
 /// Uses the same `std::sync::RwLock` discipline as
 /// [`InMemoryKeyVaultStore`]: strict Ed25519 verification runs BEFORE any lock
-/// is acquired, and no lock is ever held across an `.await` point.
+/// is acquired, and no lock is ever held across an `.await` point. Poisoned
+/// locks are rejected fail-closed with [`ErrorCode::Internal`]; state is never
+/// silently rebuilt from a fresh default.
 #[derive(Default)]
 pub struct InMemoryIdentityStore {
     state: RwLock<IdentityMemoryState>,
@@ -660,6 +663,14 @@ impl crate::store::IdentityStore for InMemoryIdentityStore {
         // The caller-supplied expected root key must equal the pinned root for
         // the statement's root generation (fail closed on unbound writes).
         validate_root_pk(expected_root_pk)?;
+        // Shared monotonicity floor (identical to the PostgreSQL backend):
+        // `roster_seq >= 1` and `root_generation >= 1` — generation 0 is
+        // reserved for the "unpinned" state and can never anchor a real
+        // identity chain.
+        check_roster_monotonic(None, statement.roster_seq)?;
+        if statement.root_generation < 1 {
+            return Err(crate::store::invalid_input());
+        }
         let mut state = self.lock_state()?;
         let pinned = state
             .roots
@@ -705,7 +716,8 @@ impl crate::store::IdentityStore for InMemoryIdentityStore {
 // InMemory identity & session stores (story #94)
 // ---------------------------------------------------------------------------
 
-/// In-memory [`AccountIdentityStore`] backend.
+/// In-memory [`AccountIdentityStore`] backend (story #94 account-scoped
+/// surface).
 ///
 /// Shares its [`IdentitySessionState`] with the paired
 /// [`InMemorySessionStore`] (constructed via
